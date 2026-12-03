@@ -1,0 +1,153 @@
+# Notify
+
+## Responsibility
+
+Handles one flush of a group. It removes muted alerts, decides for each webhook whether something new must be sent, delivers it with retries and records the result.
+
+## Interface
+
+```rust
+pub struct Notifier; // implements dispatch::Flusher
+impl Notifier {
+    pub fn new(
+        config: Arc<Config>,
+        silences: Arc<Silences>,
+        inhibitor: Arc<Inhibitor>,
+        store: Arc<dyn StateStore>,
+        clock: Arc<dyn Clock>,
+        external_url: Url,
+        retention: Duration,
+    ) -> Result<Notifier, NotifyError>;
+}
+
+/// Names of the intervals that mute this route now. Also used by the API.
+pub fn muted_by_time(config: &Config, route: &Route, now: DateTime<Utc>) -> Vec<String>;
+
+pub enum Decision {
+    Skip,
+    /// Nothing to send, but these alerts are no longer firing.
+    RecordOnly { firing: BTreeSet<Fingerprint> },
+    Send { alerts: Vec<Arc<Alert>>, firing: BTreeSet<Fingerprint> },
+}
+/// A pure function, so that the rules can be tested alone.
+pub fn decide(input: DecideInput) -> Decision;
+pub struct DecideInput<'a> {
+    pub entry: Option<&'a NotificationEntry>,
+    pub firing: &'a [Arc<Alert>],         // not muted
+    pub resolved: &'a [Arc<Alert>],       // not muted
+    pub muted_resolved: &'a [Arc<Alert>],
+    pub send_resolved: bool,
+    pub repeat_interval: Duration,
+    pub now: DateTime<Utc>,
+}
+
+/// Returned if any webhook of the receiver failed.
+pub struct FlushError { pub failures: Vec<(String, String)> } // integration, reason
+```
+
+### Webhook message
+
+The message is a `POST` with `Content-Type: application/json` and `User-Agent: alertmanager-rs/<version>`. Its format is version 4 of the original webhook, so existing receivers work.
+
+```json
+{
+  "version": "4",
+  "groupKey": "{}:{alertname=\"Down\"}",
+  "truncatedAlerts": 0,
+  "status": "firing",
+  "receiver": "db",
+  "groupLabels": { "alertname": "Down" },
+  "commonLabels": { "alertname": "Down", "cluster": "a" },
+  "commonAnnotations": {},
+  "externalURL": "http://alertmanager.internal:9093",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": { "alertname": "Down", "cluster": "a", "node": "n1" },
+      "annotations": { "summary": "n1 is down" },
+      "startsAt": "2026-01-01T10:00:00.000Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://prometheus.internal/graph",
+      "fingerprint": "a1b2c3d4e5f60718"
+    }
+  ]
+}
+```
+
+- The top-level `status` is `firing` if any alert in the message is firing, otherwise `resolved`.
+- `endsAt` of a firing alert is always the zero time shown above.
+- Common labels and annotations are those with the same value in all alerts.
+- Alerts are ordered with firing ones first, then by start time and fingerprint.
+- `max_alerts` cuts the list after everything else has been computed, including status and common labels. `truncatedAlerts` is the number removed.
+
+## Interactions
+
+- Called by `dispatch` for every flush.
+- Asks [silences](silences.md) and [inhibition](inhibition.md) about each alert.
+- Reads and writes the notification log in [store](store.md). The key has the group key, the receiver name and the integration `webhook[<index>]`.
+
+## Behavior
+
+### Steps of a flush
+
+```mermaid
+flowchart TD
+  A[Flush] --> B[Split by firing and resolved]
+  B --> C{Muted by time?}
+  C -- yes --> D[All alerts are muted]
+  C -- no --> E[Check silences and inhibition]
+  D --> F[Decide for each webhook]
+  E --> F
+  F -- Skip --> G[Done]
+  F -- RecordOnly --> H[Update log]
+  F -- Send --> I[Deliver with retries]
+  I -- ok --> H
+  I -- failed --> J[Error]
+  H --> G
+```
+
+A route is muted by time if any of its `mute_time_intervals` contains `now`, or if it has `active_time_intervals` and none of them contains `now`. In the second case, the result lists the names of all active intervals.
+
+The webhooks of a receiver are handled concurrently and independently. The flush succeeds if none of them fails. A receiver without webhooks always succeeds.
+
+### Decision
+
+`known` is the set `entry.firing`, or empty without an entry. `ended` is the set of alerts in `known` that are now resolved, muted or not. The first matching row applies:
+
+| Condition | Decision |
+|---|---|
+| A firing alert is not in `known` | Send |
+| `send_resolved` is true and a resolved alert that is not muted is in `known` | Send |
+| There are firing alerts, and `notified_at + repeat_interval <= now` | Send |
+| `ended` is not empty | RecordOnly with `known` minus `ended` |
+| Otherwise | Skip |
+
+`Send` contains all firing alerts that are not muted. If `send_resolved` is true, it also contains the resolved alerts that are not muted and are in `known`. The recorded set is exactly the firing alerts sent, before `max_alerts` is applied.
+
+Consequences:
+
+- An alert that fires and resolves before it was ever notified causes no message.
+- An alert that resolves while muted is never reported as resolved, like in the original. It is still removed from the log, so it notifies again if it fires later.
+- If a silence ends while an alert is still firing, the alert is sent at the next flush if a notification without it was sent in the meantime. Otherwise, it is sent when the repeat interval is over.
+- The repeat interval is checked only at flushes, so it is in effect rounded up to the next `group_interval`.
+
+### Recording
+
+After a delivery, `notified_at` is the flush's `now`. `RecordOnly` keeps the old `notified_at`. In both cases, `expires_at` is now plus the longer of the retention time and twice the repeat interval.
+
+If delivery succeeded but recording fails, the webhook counts as failed. The next flush may send a duplicate, which is better than losing track. The error is logged.
+
+### Delivery
+
+| Result of an attempt | Action |
+|---|---|
+| Status 2xx | Success |
+| Status 429 or 5xx, timeout, connection or TLS error | Try again |
+| Any other status, including redirects | Fail at once |
+| A URL or credential file is unreadable, or the URL in it is invalid | Try again |
+
+The wait before a retry starts at 500 ms, doubles up to 30 s, and varies randomly by up to 20 percent. Retries continue until the flush is cancelled by its time limit. A webhook that failed is tried again at the group's next flush, with the then current alerts.
+
+A failed or cancelled webhook does not affect the others. Their results are recorded as soon as they succeed, not at the end of the flush.
+
+There is one HTTP client per webhook, made with the pipeline. It does not follow redirects and honors the usual proxy environment variables. The response body is not read, except for up to 1 KiB to log with a failure.

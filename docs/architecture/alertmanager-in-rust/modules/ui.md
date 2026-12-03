@@ -1,0 +1,57 @@
+# UI
+
+## Responsibility
+
+A web page to see alerts and to manage silences. It uses only the public HTTP API.
+
+## Interface
+
+The server serves the UI at `/` and its files under `/ui/`. Views are addressed by URL fragment, so links can be shared and no server routes are needed.
+
+| Address | View |
+|---|---|
+| `#/alerts?filter=...&receiver=...&silenced=...&inhibited=...` | Alert groups |
+| `#/silences?state=...` | Silences with the state `active` (default), `pending` or `expired` |
+| `#/silences/new?selector=...` | New silence, optionally with a selector |
+| `#/silences/<id>` | One silence |
+| `#/silences/<id>/edit` | Change a silence |
+| `#/status` | Version, start time, configuration |
+
+An empty fragment opens `#/alerts`. An unknown one shows "Not found" with a link to the alerts.
+
+## Interactions
+
+- Calls [api](api.md) on the same origin with relative URLs.
+- [server](server.md) embeds the folder `ui/` in the binary.
+
+## Behavior
+
+### Technology
+
+Plain HTML, CSS and JavaScript modules, with Preact and HTM from one file that is stored in the repository. There is no build step, and Node.js is not needed. The page loads nothing from other servers.
+
+Files: `index.html`, `style.css`, `app.js` (navigation), `api.js` (requests), `views/*.js`, `vendor/htm-preact.js`.
+
+### Alerts
+
+- Groups are shown with their labels, receiver and number of alerts. Opening one shows its alerts with labels, annotations, start time, source link and state. Suppressed alerts name their silences as links, the inhibiting alert, or the time interval.
+- A text field has the CEL filter. It is applied with Enter or a button and kept in the address. An error from the server appears under the field, and the previous results stay visible.
+- Clicking a label adds a condition to the filter: `labels.name == "value"`, joined with `&&`. An existing filter is put in parentheses if it contains `||` or `?`. Names that are not plain identifiers, or are reserved in CEL, use `labels["name"]`. Values are quoted with `JSON.stringify`.
+- Silenced and inhibited alerts are hidden at first and can be shown with two checkboxes.
+- "Silence" on a group or an alert opens a new silence with a selector for its labels. For a group without labels, it starts empty.
+- The list is loaded again every 30 seconds while the page is visible. Opened groups stay open.
+
+### Silences
+
+- The list shows selector, creator, comment, and start and end time. Actions are edit and end, and ending asks for confirmation. Expired silences have "Create again" instead, which opens a new silence with the same selector and comment.
+- The form has selector, start, duration or end, creator and comment. The default is now, for 2 hours. Changing the duration changes the end, and the reverse. The creator is remembered in the browser's local storage.
+- "Preview" lists the current alerts that match the selector, using `GET /api/v2/alerts?filter=...`. It also runs half a second after typing stops. It shows the number and the first 20 alerts, or the selector error. Saving does not require a preview.
+- Errors while saving are shown in the form, and the input is kept. After saving, the silence with the returned ID is shown.
+
+### General
+
+- Times are shown in the browser's time zone, with the UTC time as a tooltip.
+- While loading, and if the server cannot be reached, the view says so. Automatic reloading continues and recovers by itself.
+- All data is inserted as text. Links from alerts are active only if they start with `http://` or `https://`, and have `rel="noopener noreferrer"`.
+- The server sends `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'` for the UI.
+- The page works with a keyboard and on narrow screens. It follows the light or dark preference of the system.

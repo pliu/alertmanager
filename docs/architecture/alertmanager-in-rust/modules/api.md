@@ -1,0 +1,153 @@
+# API
+
+## Responsibility
+
+Offers the HTTP API under `/api/v2`. It converts between JSON and internal types, checks input and combines data from other modules. It has no rules of its own about alerts or silences.
+
+## Interface
+
+```rust
+pub fn router(app: Arc<App>) -> axum::Router;
+```
+
+`App` is defined in [server](server.md).
+
+| Method and path | Purpose | Success |
+|---|---|---|
+| `POST /api/v2/alerts` | Receive alerts | 200, empty |
+| `GET /api/v2/alerts` | List firing alerts | 200, array of alerts |
+| `GET /api/v2/alerts/groups` | List groups with firing alerts | 200, array of groups |
+| `GET /api/v2/silences` | List silences | 200, array of silences |
+| `POST /api/v2/silences` | Create or change a silence | 200, `{"silenceID": "..."}` |
+| `GET /api/v2/silence/{id}` | Get a silence | 200, silence |
+| `DELETE /api/v2/silence/{id}` | End a silence | 200, empty |
+| `GET /api/v2/receivers` | List receivers | 200, `[{"name": "..."}]` |
+| `GET /api/v2/status` | Version, start time and configuration | 200, status |
+
+The paths and most of the JSON are those of the original API. The differences are:
+
+- A silence has `selector` (a string) instead of `matchers`.
+- The `filter` query parameter for alerts and groups is a CEL selector. Silences have no `filter`.
+- Silences have no `annotations`, and receivers and routes have no `labels`.
+
+### Receiving alerts
+
+```json
+[
+  {
+    "labels": { "alertname": "Down", "node": "n1" },
+    "annotations": { "summary": "n1 is down" },
+    "startsAt": "2026-01-01T10:00:00Z",
+    "endsAt": "2026-01-01T10:04:00Z",
+    "generatorURL": "http://prometheus.internal/graph"
+  }
+]
+```
+
+Only `labels` is required. Unknown fields are ignored. A time that is absent, `null` or in year 1 counts as not given, because Go clients send a zero time.
+
+| Given | Result |
+|---|---|
+| Neither time | Starts now, ends after `resolve_timeout` |
+| Only the start | Ends at now plus `resolve_timeout` |
+| Only the end | Starts now, or at the end time if that is earlier |
+| Both | As given. The alert is invalid if it ends before it starts. |
+
+An end time from `resolve_timeout` sets `ends_at_defaulted`. Annotations with empty values are dropped.
+
+An alert is also invalid if it has no non-empty label or an empty label name. Valid alerts in a request are always stored. If some are invalid, the response is 400 and lists the index and reason of each.
+
+### Returned alerts and groups
+
+```json
+{
+  "labels": { "alertname": "Down", "node": "n1" },
+  "annotations": { "summary": "n1 is down" },
+  "startsAt": "2026-01-01T10:00:00.000Z",
+  "endsAt": "2026-01-01T10:04:00.000Z",
+  "updatedAt": "2026-01-01T10:00:05.000Z",
+  "generatorURL": "http://prometheus.internal/graph",
+  "fingerprint": "a1b2c3d4e5f60718",
+  "receivers": [{ "name": "db" }],
+  "status": { "state": "active", "silencedBy": [], "inhibitedBy": [], "mutedBy": [] }
+}
+```
+
+`state` is `suppressed` if any of the three lists is not empty, otherwise `active`. `mutedBy` has names of time intervals. It is filled only in groups, because it depends on the route.
+
+A group is `{"labels": {...}, "receiver": {"name": "db"}, "routeLabels": {}, "alerts": [...]}`. Groups are ordered by labels, then receiver, then group key. Alerts are ordered by fingerprint.
+
+| Parameter | For | Meaning |
+|---|---|---|
+| `filter` | alerts, groups | CEL selector; repeated ones must all match |
+| `receiver` | alerts, groups | Regular expression for the whole receiver name |
+| `active`, `silenced`, `inhibited` | alerts, groups | `false` leaves out alerts in that condition; default `true` |
+| `muted` | groups | `false` leaves out groups whose alerts are all suppressed; default `true` |
+
+For `/alerts`, the `receiver` filter keeps an alert if any of its receivers matches. Groups without remaining alerts are not returned.
+
+### Silences
+
+Request:
+
+```json
+{
+  "id": "optional, to change a silence",
+  "selector": "labels.cluster == \"a\"",
+  "startsAt": "2026-01-01T10:00:00Z",
+  "endsAt": "2026-01-01T12:00:00Z",
+  "createdBy": "sam",
+  "comment": "Maintenance"
+}
+```
+
+`startsAt` is optional, and an empty `id` counts as absent. The rules are in [silences](silences.md). The returned ID can differ from the one sent.
+
+A returned silence has the same fields plus `updatedAt` and `"status": {"state": "active"}`, where the state is `pending`, `active` or `expired`.
+
+`GET /silences` accepts `active`, `pending` and `expired`, all `true` by default. The original's `filter` compared matchers, which has no equivalent for CEL expressions, so a `filter` here gives 400. Order: active by earliest end, then pending by earliest start, then expired by latest end.
+
+### Status
+
+```json
+{
+  "cluster": { "status": "disabled" },
+  "versionInfo": { "version": "0.1.0", "revision": "abc1234" },
+  "config": { "original": "route: ..." },
+  "uptime": "2026-01-01T09:00:00.000Z"
+}
+```
+
+`uptime` is the start time, as in the original. `original` is the effective configuration with secrets redacted.
+
+## Interactions
+
+- Alerts go to `App::ingest`. Everything else reads the current pipeline, [silences](silences.md) and the alert store.
+- Used by Prometheus, [ui](ui.md) and [cli](cli.md).
+
+## Behavior
+
+### Errors
+
+An error response has a JSON string as its body, as in the original, for example `"selector: line 1, column 8: unknown function"`.
+
+| Status | Cause |
+|---|---|
+| 400 | Invalid JSON, parameter, selector, alert, silence or silence ID format |
+| 404 | No such silence or path |
+| 405 | Wrong method |
+| 413 | Body larger than 10 MiB |
+| 415 | `POST` without `Content-Type: application/json` |
+| 500 | The store failed; details are only logged |
+| 503 | Alerts received during shutdown |
+
+If a silence request contains `matchers`, the response is 400 and explains that `selector` is required, with an example. Other unknown fields in a silence request are also an error, so that typing mistakes are noticed.
+
+A filter that looks like an old matcher, such as `team="db"`, is not valid CEL and gives 400. The message adds a hint to use `labels.team == "db"`.
+
+### Consistency and security
+
+- Each request uses one `now` and one pipeline, even if a reload happens in between.
+- Filters that fail at runtime for an alert leave that alert out.
+- There are no CORS headers. Together with the required content type, this keeps other websites from changing silences through a user's browser.
+- There is no authentication. Anyone who can reach the port can create silences.

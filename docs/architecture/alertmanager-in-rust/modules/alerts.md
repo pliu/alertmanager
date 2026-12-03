@@ -1,0 +1,84 @@
+# Alerts
+
+## Responsibility
+
+Defines labels, fingerprints and alerts, and holds the current alerts in memory.
+
+## Interface
+
+```rust
+pub struct LabelSet { /* BTreeMap<String, String>, selector::LabelMap, fingerprint */ }
+impl LabelSet {
+    /// Drops labels with empty values. Fails if a name is empty or no label is left.
+    pub fn new(labels: BTreeMap<String, String>) -> Result<LabelSet, LabelError>;
+    /// The empty set, used for selector checks.
+    pub fn empty() -> LabelSet;
+    /// "" if the label is missing.
+    pub fn get(&self, name: &str) -> &str;
+    pub fn fingerprint(&self) -> Fingerprint;
+}
+
+/// Displayed as 16 lowercase hexadecimal digits.
+pub struct Fingerprint(pub u64);
+
+pub struct Alert {
+    pub labels: Arc<LabelSet>,
+    pub annotations: BTreeMap<String, String>,
+    pub generator_url: String,
+    pub starts_at: DateTime<Utc>,
+    pub ends_at: DateTime<Utc>,
+    /// True if the sender gave no end time.
+    pub ends_at_defaulted: bool,
+    pub updated_at: DateTime<Utc>,
+    /// Set by the store, higher for every accepted change in the process.
+    pub revision: u64,
+}
+impl Alert {
+    pub fn is_firing(&self, now: DateTime<Utc>) -> bool; // ends_at > now
+}
+
+pub struct AlertStore;
+impl AlertStore {
+    pub fn put(&self, alert: Alert, now: DateTime<Utc>) -> Arc<Alert>;
+    pub fn get(&self, fp: Fingerprint) -> Option<Arc<Alert>>;
+    /// Firing alerts, ordered by fingerprint.
+    pub fn firing(&self, now: DateTime<Utc>) -> Vec<Arc<Alert>>;
+    /// Removes resolved alerts and returns them.
+    pub fn collect_garbage(&self, now: DateTime<Utc>) -> Vec<Arc<Alert>>;
+    pub fn fingerprints(&self) -> HashSet<Fingerprint>;
+}
+```
+
+`LabelSet` serializes as a JSON object. Label names may be any non-empty UTF-8 text, as in Prometheus 3.
+
+## Interactions
+
+- `server::ingest` calls `put`, then passes the returned alert to `inhibition` and `dispatch`.
+- `api` lists alerts with `firing`.
+- `server` calls `collect_garbage` every minute and passes the result on to `inhibition`. It gives the remaining fingerprints to `silences` for cache cleanup.
+
+## Behavior
+
+### Fingerprint
+
+The fingerprint is the same as in Prometheus, so that values agree between systems. It is a 64-bit FNV-1a hash (offset `14695981039346656037`, prime `1099511628211`). For each label in byte order of its name, it covers the name, a byte `0xff`, the value and another `0xff`.
+
+Two label sets with the same fingerprint are treated as the same alert. The original does the same, and collisions are negligible.
+
+### Storing an alert
+
+The store is a map from fingerprint to `Arc<Alert>` behind one lock, which is never held while waiting for anything. `put` assigns `updated_at` and the next `revision`. If the store already has the alert, it merges:
+
+| Existing alert | New alert | Result |
+|---|---|---|
+| Resolved | Any | The new alert as sent |
+| Firing | Firing | New alert, with the earlier `starts_at`. `ends_at` is the later of both, unless the existing one was defaulted; then the new one. |
+| Firing | Resolved | New alert with the earlier `starts_at` |
+
+Annotations and the generator URL always come from the new alert.
+
+An alert becomes resolved simply when its `ends_at` passes. There is no event for it. Whoever looks at an alert decides with one fixed `now`.
+
+### Garbage collection
+
+Resolved alerts can be removed at once, because groups hold their own `Arc<Alert>` until they have sent the resolved notification. A resolved alert that arrives for an unknown fingerprint is stored and dispatched as usual. After a restart, this is how a pending resolved notification is still sent.

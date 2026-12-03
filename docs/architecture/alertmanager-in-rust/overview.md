@@ -1,0 +1,157 @@
+# Alertmanager in Rust: Overview
+
+This project is a single-instance reimplementation of Prometheus Alertmanager. It receives alerts from Prometheus, groups them, suppresses those that are silenced, inhibited or outside their allowed time, and sends the rest to webhooks.
+
+It differs from the original in one main way: wherever the original uses label matchers, this version uses a [CEL](https://cel.dev) expression. That covers routes, silences, inhibition rules and alert filters in the API.
+
+```yaml
+route:
+  receiver: default
+  group_by: [alertname, cluster]
+  routes:
+    - selector: labels.severity == "critical" && labels.team in ["db", "storage"]
+      receiver: db-oncall
+inhibit_rules:
+  - name: critical-hides-warning
+    selector: >-
+      source.labels.severity == "critical" && target.labels.severity == "warning"
+      && source.labels.cluster == target.labels.cluster
+receivers:
+  - name: default
+    webhook_configs: [{ url: "http://hooks.internal/default" }]
+  - name: db-oncall
+    webhook_configs: [{ url: "http://hooks.internal/db" }]
+```
+
+## Scope
+
+| Included | Not included |
+|---|---|
+| Alert ingestion compatible with Prometheus (`POST /api/v2/alerts`) | Label matchers in any form; they are rejected with an explanation |
+| Routing tree, grouping, repeat and resolved notifications | Receivers other than webhook |
+| Silences, inhibition, mute and active time intervals | Custom templates; a webhook always gets the standard version 4 JSON |
+| Silences and notification log kept across restarts | Clustering, though the store is ready for it |
+| HTTP API, `amtool` command-line tool, web UI | Authentication and TLS on the server; use a reverse proxy |
+
+Clients that read or write silences or pass filters in matcher form do not work with this version. That includes the original `amtool`, the original UI and Grafana's silence editor. Prometheus only posts alerts, so it works unchanged.
+
+## Modules
+
+The project is one Cargo package (edition 2024) with a library and two binaries. Each module below is a Rust module in `src/`, except where noted.
+
+| Module | Purpose |
+|---|---|
+| [selector](modules/selector.md) | Compiles and evaluates CEL expressions over labels |
+| [alerts](modules/alerts.md) | Alert and label types, fingerprints, in-memory alert store |
+| [config](modules/config.md) | Loads and validates the YAML file; time intervals |
+| [store](modules/store.md) | Persists silences and notification records with merge rules |
+| [silences](modules/silences.md) | Silence lifecycle and matching |
+| [inhibition](modules/inhibition.md) | Decides whether one alert mutes another |
+| [dispatch](modules/dispatch.md) | Routing tree, alert groups and their timers |
+| [notify](modules/notify.md) | Muting, deduplication, webhook delivery and retries |
+| [api](modules/api.md) | HTTP API |
+| [ui](modules/ui.md) | Web UI, static files in `ui/` embedded in the server binary |
+| [cli](modules/cli.md) | The `amtool` binary, `src/bin/amtool.rs` |
+| [server](modules/server.md) | The `alertmanager` binary: startup, reload, shutdown, metrics |
+
+Main dependencies:
+
+| Crate | Used for |
+|---|---|
+| `tokio`, `axum`, `reqwest` (rustls) | Async runtime, HTTP server, HTTP client |
+| `cel` 0.16, `regex`, `lru` | CEL parsing and evaluation, cached regular expressions |
+| `redb` | Embedded database, pure Rust, one file |
+| `serde`, `serde_json`, `serde_yaml_ng` | JSON and YAML |
+| `chrono`, `chrono-tz` | Timestamps and time zones |
+| `clap`, `tracing`, `prometheus`, `rust-embed`, `uuid`, `thiserror`, `async-trait` | CLI, logs, metrics, embedded UI, IDs, errors, async traits |
+
+Pin `cel` to `=0.16.1`. Its minor versions contain breaking changes, and the selector module uses its syntax tree directly.
+
+## Interactions
+
+```mermaid
+flowchart LR
+  P[Prometheus] --> API[api]
+  UI[ui] --> API
+  CLI[cli] --> API
+  API --> A[alerts]
+  API --> S[silences]
+  API --> D[dispatch]
+  D --> N[notify]
+  N --> I[inhibition]
+  N --> S
+  N --> ST[store]
+  S --> ST
+  N --> W[Webhooks]
+```
+
+- `selector` is used by `config`, `silences`, `inhibition`, `dispatch` and `api`. It depends on no other module except the label types in `alerts`.
+- `config` produces one immutable `Config`. `server` builds the configuration-dependent parts from it: routing tree, inhibitor, dispatcher and notifier. Together they are called the **pipeline**. A reload replaces the whole pipeline.
+- The alert store, the state store and silences live for the whole process and survive reloads.
+- Ingestion uses direct calls, not an event bus. The server's `ingest` function writes to the alert store, then the inhibitor, then the dispatcher.
+
+### From alert to notification
+
+```mermaid
+sequenceDiagram
+  participant P as Prometheus
+  participant A as api
+  participant D as dispatch
+  participant N as notify
+  participant W as Webhook
+  P->>A: POST /api/v2/alerts
+  A->>D: insert into matching groups
+  A-->>P: 200
+  Note over D: wait group_wait
+  D->>N: flush group
+  N->>N: drop muted, compare with log
+  N->>W: POST JSON
+  W-->>N: 2xx
+  N->>N: record notification
+  N-->>D: ok, drop resolved alerts
+  Note over D: repeat every group_interval
+```
+
+## Behavior
+
+### Principles
+
+1. **When in doubt, notify.** If a selector fails at runtime, it counts as "does not match". A failing silence silences nothing, a failing inhibition rule inhibits nothing, and a failing route passes the alert to its parent's receiver.
+2. **Reject mistakes early.** Syntax errors, unknown names and functions, invalid regular expressions and non-boolean expressions are reported when a configuration is loaded or a silence is created.
+3. **A missing label equals an empty one**, as everywhere in Prometheus. `labels.team != "db"` is true for an alert without a `team` label. This also means that selectors never fail because a label is absent.
+4. **Delivery is at least once.** A crash after a webhook accepted a notification but before this was recorded causes one duplicate.
+
+### Labels never change
+
+A selector sees only labels, and labels are an alert's identity. An alert's route and the silences that match it are therefore fixed for its lifetime, so both can be cached by fingerprint. Only time and the arrival of new silences or source alerts can change whether an alert is muted.
+
+### State
+
+| State | Where | After a restart |
+|---|---|---|
+| Silences | Store | Kept |
+| Notification log | Store | Kept, so known alerts do not notify again |
+| Alerts | Memory | Sent again by Prometheus, usually within about a minute |
+| Groups and timers | Memory | Rebuilt as alerts arrive; each group waits `group_wait` again |
+
+### Ready for clustering
+
+Only the store would be shared between instances. Its records are whole values with an update time and a deterministic merge rule, so instances can exchange them in any order and more than once. Every local write already uses the same `merge` operation that a remote write would use. A later clustering layer can wrap the store and forward records. This version contains no network code, peer settings or leader logic for it.
+
+### Common conventions
+
+- All times are UTC. JSON uses RFC 3339 with millisecond precision. Input with any offset and precision is accepted and truncated to milliseconds.
+- Durations in configuration, flags and `amtool` use the Prometheus format: one or more number and unit pairs from large to small, such as `1h30m`. The units are `y` (365d), `w`, `d`, `h`, `m`, `s` and `ms`, and a plain `0` is valid.
+- Code that needs the current time takes a `Clock` (`fn now(&self) -> DateTime<Utc>`), so tests can control it. Timers use Tokio time, which tests can pause.
+- Library modules return typed errors made with `thiserror`. They do not panic on input.
+- Logs never contain webhook URLs, credentials or full request bodies.
+
+### Testing
+
+Each module has unit tests for the rules and edge cases in its document. End-to-end tests start the real server on a free port with a temporary data folder and a local webhook receiver, and cover:
+
+- firing, grouping, repeat and resolved notifications
+- silencing through the API, and inhibition
+- restart without duplicate notification
+- reload with a valid and an invalid file
+- a request body as sent by Prometheus
