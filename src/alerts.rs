@@ -6,6 +6,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::selector::LabelMap;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LabelError {
     #[error("label names cannot be empty")]
@@ -14,13 +16,23 @@ pub enum LabelError {
     EmptySet,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(transparent)]
 pub struct LabelSet {
     labels: BTreeMap<String, String>,
     #[serde(skip)]
     fingerprint: Fingerprint,
+    #[serde(skip)]
+    label_map: LabelMap,
 }
+
+impl PartialEq for LabelSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.labels == other.labels
+    }
+}
+
+impl Eq for LabelSet {}
 
 impl LabelSet {
     pub fn new(mut labels: BTreeMap<String, String>) -> Result<Self, LabelError> {
@@ -44,14 +56,17 @@ impl LabelSet {
             }
         }
         Ok(Self {
+            label_map: LabelMap::new(&labels),
             labels,
             fingerprint: Fingerprint(fingerprint),
         })
     }
 
     pub fn empty() -> Self {
+        let labels = BTreeMap::new();
         Self {
-            labels: BTreeMap::new(),
+            label_map: LabelMap::new(&labels),
+            labels,
             fingerprint: Fingerprint(FNV_OFFSET),
         }
     }
@@ -62,6 +77,10 @@ impl LabelSet {
 
     pub fn fingerprint(&self) -> Fingerprint {
         self.fingerprint
+    }
+
+    pub(crate) fn label_map(&self) -> &LabelMap {
+        &self.label_map
     }
 }
 

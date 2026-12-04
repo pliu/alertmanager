@@ -4,11 +4,17 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+cel = { version = "=0.16.1", default-features = false }
 chrono = "0.4"
+lru = "0.16"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
+stacker = "0.1"
 thiserror = "2"
 tokio = { version = "1", features = ["time"] }
+tracing = "0.1"
 
 [dev-dependencies]
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
+tracing-subscriber = "0.3"
