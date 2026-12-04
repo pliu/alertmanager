@@ -1,3 +1,7 @@
+#[cfg(unix)]
+#[path = "support/process.rs"]
+mod process;
+
 use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -105,44 +109,13 @@ fn invalid_flag_uses_clap_exit_code() {
 #[cfg(unix)]
 mod unix {
     use std::path::Path;
-    use std::process::{Child, ExitStatus, Stdio};
+    use std::process::Stdio;
 
     use reqwest::{Client, StatusCode};
     use tokio::time::{sleep, timeout};
 
+    use super::process::ServerProcess;
     use super::*;
-
-    struct ServerProcess(Child);
-
-    impl ServerProcess {
-        fn signal(&self, signal: &str) {
-            let status = Command::new("kill")
-                .args(["-s", signal, &self.0.id().to_string()])
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
-
-        async fn wait(&mut self) -> ExitStatus {
-            timeout(Duration::from_secs(8), async {
-                loop {
-                    if let Some(status) = self.0.try_wait().unwrap() {
-                        return status;
-                    }
-                    sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("server process did not stop")
-        }
-    }
-
-    impl Drop for ServerProcess {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     async fn wait_for_log(log: &Path, message: &str) -> String {
         timeout(Duration::from_secs(8), async {
@@ -215,7 +188,7 @@ mod unix {
         );
 
         server.signal("TERM");
-        assert_eq!(server.wait().await.code(), Some(0));
+        assert_eq!(server.wait(Duration::from_secs(8)).await.code(), Some(0));
         assert!(RedbStore::open(&files.data).is_ok());
     }
 
@@ -254,8 +227,8 @@ mod unix {
 
         server.signal("TERM");
         wait_for_log(&log, "shutting down").await;
-        assert!(server.0.try_wait().unwrap().is_none());
+        assert!(server.try_wait().is_none());
         server.signal("INT");
-        assert_eq!(server.wait().await.code(), Some(1));
+        assert_eq!(server.wait(Duration::from_secs(8)).await.code(), Some(1));
     }
 }
