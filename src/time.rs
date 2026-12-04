@@ -131,7 +131,7 @@ pub mod rfc3339_millis {
 
     use super::truncate_to_millis;
 
-    fn validate_year(time: &DateTime<Utc>) -> Result<(), &'static str> {
+    pub(crate) fn validate_year(time: &DateTime<Utc>) -> Result<(), &'static str> {
         if (0..=9999).contains(&time.year()) {
             Ok(())
         } else {

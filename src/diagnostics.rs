@@ -47,14 +47,12 @@ pub fn report_selector_error(kind: SelectorKind, id: &str, error: &EvalError) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use std::io::{self, Write};
-    use std::sync::Arc;
-
-    use super::*;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
 
     impl Write for Log {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -67,13 +65,12 @@ mod tests {
     }
 
     impl Log {
-        fn text(&self) -> String {
+        pub(crate) fn text(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn reports_at_most_once_a_minute_per_kind_and_id() {
+    pub(crate) fn capture_logs() -> (Log, tracing::subscriber::DefaultGuard) {
         let log = Log::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -81,7 +78,19 @@ mod tests {
             .without_time()
             .with_ansi(false)
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let guard = tracing::subscriber::set_default(subscriber);
+        (log, guard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::capture_logs;
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_at_most_once_a_minute_per_kind_and_id() {
+        let (log, _guard) = capture_logs();
         let error = EvalError {
             message: "conversion failed".into(),
         };
