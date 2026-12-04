@@ -1,14 +1,5 @@
 use super::*;
-
-fn labels(pairs: &[(&str, &str)]) -> LabelSet {
-    LabelSet::new(
-        pairs
-            .iter()
-            .map(|&(name, value)| (name.into(), value.into()))
-            .collect(),
-    )
-    .unwrap()
-}
+use crate::alerts::test_support::labels;
 
 fn assert_matches(source: &str, labels: &LabelSet, expected: bool) {
     let selector = Selector::compile(source).unwrap_or_else(|error| panic!("{source}: {error}"));

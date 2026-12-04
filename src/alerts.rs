@@ -187,6 +187,21 @@ impl AlertStore {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::LabelSet;
+
+    pub(crate) fn labels(pairs: &[(&str, &str)]) -> LabelSet {
+        LabelSet::new(
+            pairs
+                .iter()
+                .map(|&(name, value)| (name.into(), value.into()))
+                .collect(),
+        )
+        .unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Barrier;
     use std::thread;
