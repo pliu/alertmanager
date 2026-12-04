@@ -3,6 +3,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod dispatch;
 pub mod inhibition;
+pub mod notify;
 pub mod selector;
 pub mod silences;
 pub mod store;
