@@ -1,0 +1,376 @@
+mod disk;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::alerts::Fingerprint;
+use crate::time::{rfc3339_millis, truncate_to_millis};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Silence {
+    pub id: Uuid,
+    pub selector: String,
+    #[serde(with = "rfc3339_millis")]
+    pub starts_at: DateTime<Utc>,
+    #[serde(with = "rfc3339_millis")]
+    pub ends_at: DateTime<Utc>,
+    pub created_by: String,
+    pub comment: String,
+    #[serde(with = "rfc3339_millis")]
+    pub updated_at: DateTime<Utc>,
+    /// When the record may be deleted.
+    #[serde(with = "rfc3339_millis")]
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NotificationKey {
+    pub group_key: String,
+    pub receiver: String,
+    pub integration: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationEntry {
+    pub key: NotificationKey,
+    /// Alerts that the receiver currently believes to be firing.
+    pub firing: BTreeSet<Fingerprint>,
+    /// Time of the last delivered notification.
+    #[serde(with = "rfc3339_millis")]
+    pub notified_at: DateTime<Utc>,
+    #[serde(with = "rfc3339_millis")]
+    pub updated_at: DateTime<Utc>,
+    #[serde(with = "rfc3339_millis")]
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Record {
+    Silence(Silence),
+    Notification(NotificationEntry),
+}
+
+impl Record {
+    // Keep the in-memory record at the same precision as the persisted record.
+    fn truncate_timestamps(&mut self) -> DateTime<Utc> {
+        match self {
+            Self::Silence(record) => {
+                record.starts_at = truncate_to_millis(record.starts_at);
+                record.ends_at = truncate_to_millis(record.ends_at);
+                record.updated_at = truncate_to_millis(record.updated_at);
+                record.expires_at = truncate_to_millis(record.expires_at);
+                record.expires_at
+            }
+            Self::Notification(record) => {
+                record.notified_at = truncate_to_millis(record.notified_at);
+                record.updated_at = truncate_to_millis(record.updated_at);
+                record.expires_at = truncate_to_millis(record.expires_at);
+                record.expires_at
+            }
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum StoreError {
+    #[error("state file is already open")]
+    Locked,
+    #[error("unsupported state format version {0}")]
+    UnsupportedVersion(u32),
+    #[error("corrupt state: {0}")]
+    Corrupt(String),
+    #[error("state I/O error: {0}")]
+    Io(String),
+}
+
+#[async_trait]
+pub trait StateStore: Send + Sync {
+    fn silence(&self, id: Uuid) -> Option<Arc<Silence>>;
+    fn silences(&self) -> Vec<Arc<Silence>>;
+    /// Increases whenever any silence changes or is purged.
+    fn silence_revision(&self) -> u64;
+    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>>;
+    /// Merges one record. Returns whether it replaced the stored version.
+    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
+    /// All records, for a full exchange between instances.
+    fn snapshot(&self) -> Vec<Record>;
+    async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
+}
+
+#[derive(Debug)]
+pub struct RedbStore {
+    inner: Arc<Store>,
+}
+
+impl RedbStore {
+    pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
+        let (disk, state) = disk::open(data_dir)?;
+        Ok(Self {
+            inner: Arc::new(Store {
+                state: RwLock::new(state),
+                writer: Arc::new(Mutex::new(Some(disk))),
+            }),
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MemoryStore {
+    inner: Arc<Store>,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+macro_rules! impl_state_store {
+    ($store:ty) => {
+        #[async_trait]
+        impl StateStore for $store {
+            fn silence(&self, id: Uuid) -> Option<Arc<Silence>> {
+                self.inner.state.read().unwrap().silences.get(&id).cloned()
+            }
+
+            fn silences(&self) -> Vec<Arc<Silence>> {
+                self.inner
+                    .state
+                    .read()
+                    .unwrap()
+                    .silences
+                    .values()
+                    .cloned()
+                    .collect()
+            }
+
+            fn silence_revision(&self) -> u64 {
+                self.inner.state.read().unwrap().silence_revision
+            }
+
+            fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
+                self.inner
+                    .state
+                    .read()
+                    .unwrap()
+                    .notifications
+                    .get(key)
+                    .cloned()
+            }
+
+            async fn merge(
+                &self,
+                mut record: Record,
+                now: DateTime<Utc>,
+            ) -> Result<bool, StoreError> {
+                if record.truncate_timestamps() <= now {
+                    return Ok(false);
+                }
+                self.inner
+                    .update(move |store, database| store.merge(database, record))
+                    .await
+            }
+
+            fn snapshot(&self) -> Vec<Record> {
+                self.inner.state.read().unwrap().snapshot()
+            }
+
+            async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
+                self.inner
+                    .update(move |store, database| store.purge(database, now))
+                    .await
+            }
+        }
+    };
+}
+
+impl_state_store!(RedbStore);
+impl_state_store!(MemoryStore);
+
+#[derive(Debug, Default)]
+struct State {
+    silences: BTreeMap<Uuid, Arc<Silence>>,
+    notifications: BTreeMap<NotificationKey, Arc<NotificationEntry>>,
+    silence_revision: u64,
+}
+
+impl State {
+    fn reconcile(&mut self, mut persisted: Self) {
+        let changed_or_removed = self
+            .silences
+            .iter()
+            .filter(|(id, record)| persisted.silences.get(id) != Some(*record))
+            .count();
+        let added = persisted
+            .silences
+            .keys()
+            .filter(|id| !self.silences.contains_key(id))
+            .count();
+        persisted.silence_revision = self.silence_revision + (changed_or_removed + added) as u64;
+        *self = persisted;
+    }
+
+    fn snapshot(&self) -> Vec<Record> {
+        self.silences
+            .values()
+            .map(|record| Record::Silence((**record).clone()))
+            .chain(
+                self.notifications
+                    .values()
+                    .map(|record| Record::Notification((**record).clone())),
+            )
+            .collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Store {
+    state: RwLock<State>,
+    writer: Arc<Mutex<Option<disk::Disk>>>,
+}
+
+impl Store {
+    async fn update<T: Send + 'static>(
+        self: &Arc<Self>,
+        operation: impl FnOnce(&Self, Option<&redb::Database>) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let guard = self.writer.clone().lock_owned().await;
+        if guard.is_none() {
+            let _guard = guard;
+            return operation(self, None);
+        }
+
+        // Once scheduled, the blocking work owns the lock through both the
+        // disk commit and memory update, even if the caller drops the future.
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Drop the worker's store reference before releasing the writer lock.
+            let mut guard = guard;
+            let store = store;
+            let disk = guard.as_mut().expect("redb writer has a disk");
+            if let Some(persisted) = disk.recover()? {
+                // A failed commit may have reached disk. Read back its actual
+                // outcome before evaluating the next merge or purge.
+                store.state.write().unwrap().reconcile(persisted);
+            }
+            let database = disk.database.as_ref().expect("recovered database is open");
+            let result = operation(&store, Some(database));
+            if matches!(&result, Err(StoreError::Io(_))) {
+                disk.needs_reopen = true;
+            }
+            result
+        })
+        .await
+        .map_err(|error| StoreError::Io(error.to_string()))?
+    }
+
+    fn merge(&self, database: Option<&redb::Database>, record: Record) -> Result<bool, StoreError> {
+        let json = {
+            let state = self.state.read().unwrap();
+            match &record {
+                Record::Silence(record) => winning_json(
+                    record,
+                    state.silences.get(&record.id).map(Arc::as_ref),
+                    |record| record.updated_at,
+                ),
+                Record::Notification(record) => winning_json(
+                    record,
+                    state.notifications.get(&record.key).map(Arc::as_ref),
+                    |record| record.updated_at,
+                ),
+            }?
+        };
+        let Some(json) = json else {
+            return Ok(false);
+        };
+
+        if let Some(database) = database {
+            disk::insert(database, &record, &json)?;
+        }
+        let mut state = self.state.write().unwrap();
+        match record {
+            Record::Silence(record) => {
+                state.silences.insert(record.id, Arc::new(record));
+                state.silence_revision += 1;
+            }
+            Record::Notification(record) => {
+                state
+                    .notifications
+                    .insert(record.key.clone(), Arc::new(record));
+            }
+        }
+        Ok(true)
+    }
+
+    fn purge(
+        &self,
+        database: Option<&redb::Database>,
+        now: DateTime<Utc>,
+    ) -> Result<usize, StoreError> {
+        let (silences, notifications) = {
+            let state = self.state.read().unwrap();
+            let silences: Vec<_> = state
+                .silences
+                .iter()
+                .filter(|(_, record)| record.expires_at <= now)
+                .map(|(id, _)| *id)
+                .collect();
+            let notifications: Vec<_> = state
+                .notifications
+                .iter()
+                .filter(|(_, record)| record.expires_at <= now)
+                .map(|(key, _)| key.clone())
+                .collect();
+            (silences, notifications)
+        };
+        let count = silences.len() + notifications.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        if let Some(database) = database {
+            disk::delete(database, &silences, &notifications)?;
+        }
+        let mut state = self.state.write().unwrap();
+        state.silence_revision += silences.len() as u64;
+        for id in silences {
+            state.silences.remove(&id);
+        }
+        for key in notifications {
+            state.notifications.remove(&key);
+        }
+        Ok(count)
+    }
+}
+
+fn winning_json<T: Serialize>(
+    incoming: &T,
+    current: Option<&T>,
+    updated_at: impl Fn(&T) -> DateTime<Utc>,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    if let Some(current) = current {
+        match updated_at(incoming).cmp(&updated_at(current)) {
+            std::cmp::Ordering::Less => return Ok(None),
+            std::cmp::Ordering::Equal => {
+                let json = encode(incoming)?;
+                return Ok((json > encode(current)?).then_some(json));
+            }
+            std::cmp::Ordering::Greater => {}
+        }
+    }
+    encode(incoming).map(Some)
+}
+
+fn encode(record: &impl Serialize) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec(record).map_err(|error| StoreError::Corrupt(error.to_string()))
+}

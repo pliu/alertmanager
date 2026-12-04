@@ -1,0 +1,376 @@
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use redb::backends::FileBackend;
+use redb::{
+    Database, DatabaseError, Durability, ReadableDatabase, ReadableTable, StorageError,
+    TableDefinition, WriteTransaction,
+};
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
+
+use super::{NotificationEntry, NotificationKey, Record, Silence, State, StoreError};
+
+const VERSION: u32 = 1;
+pub(super) const META: TableDefinition<&str, u32> = TableDefinition::new("meta");
+pub(super) const SILENCES: TableDefinition<&str, &[u8]> = TableDefinition::new("silences");
+const NOTIFICATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("notifications");
+pub(super) const INIT_PREFIX: &str = ".state.redb-init-";
+
+#[derive(Debug)]
+pub(super) struct Disk {
+    path: PathBuf,
+    pub(super) database: Option<Database>,
+    pub(super) needs_reopen: bool,
+}
+
+impl Disk {
+    pub(super) fn new(path: PathBuf, database: Database) -> Self {
+        Self {
+            path,
+            database: Some(database),
+            needs_reopen: false,
+        }
+    }
+
+    pub(super) fn recover(&mut self) -> Result<Option<State>, StoreError> {
+        if !self.needs_reopen {
+            return Ok(None);
+        }
+
+        // Keep the file locked until the retry. If reopen fails, the next
+        // writer retries recovery without using the poisoned handle.
+        drop(self.database.take());
+        let database = open_database(&self.path).map_err(open_error)?;
+        let state = load(&database)?;
+        self.database = Some(database);
+        self.needs_reopen = false;
+        Ok(Some(state))
+    }
+}
+
+pub(super) fn open(data_dir: &Path) -> Result<(Disk, State), StoreError> {
+    open_with_directory_sync(data_dir, |dir| fs::File::open(dir))
+}
+
+fn open_with_directory_sync(
+    data_dir: &Path,
+    open_dir: impl FnMut(&Path) -> std::io::Result<fs::File>,
+) -> Result<(Disk, State), StoreError> {
+    let data_dir = std::path::absolute(data_dir).map_err(io_error)?;
+    let created_parents = create_data_dir(&data_dir).map_err(io_error)?;
+    let path = data_dir.join("state.redb");
+    let database = match open_database(&path) {
+        Ok(database) => database,
+        Err(DatabaseError::Storage(StorageError::Io(error)))
+            if error.kind() == ErrorKind::NotFound =>
+        {
+            publish_new_database(&data_dir, &path)?;
+            open_database(&path).map_err(open_error)?
+        }
+        Err(error) => return Err(open_error(error)),
+    };
+    let state = load(&database)?;
+    sync_directory_chain(&data_dir, &created_parents, open_dir)?;
+    Ok((Disk::new(path, database), state))
+}
+
+#[cfg(unix)]
+fn create_data_dir(data_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut missing = Vec::new();
+    for dir in data_dir.ancestors() {
+        match fs::metadata(dir) {
+            Ok(metadata) if metadata.is_dir() => break,
+            Ok(_) => return Err(ErrorKind::NotADirectory.into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => missing.push(dir),
+            Err(error) => return Err(error),
+        }
+    }
+
+    let mut created_parents = Vec::new();
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(dir) {
+            Ok(()) => {
+                if let Some(parent) = dir.parent() {
+                    created_parents.push(parent.canonicalize()?);
+                }
+            }
+            // Another caller may have created this directory in the meantime.
+            Err(_) if dir.is_dir() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(created_parents)
+}
+
+#[cfg(not(unix))]
+fn create_data_dir(data_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    fs::create_dir_all(data_dir)?;
+    Ok(Vec::new())
+}
+
+#[cfg(unix)]
+fn sync_directory_chain(
+    data_dir: &Path,
+    created_parents: &[PathBuf],
+    mut open: impl FnMut(&Path) -> std::io::Result<fs::File>,
+) -> Result<(), StoreError> {
+    let data_dir = fs::canonicalize(data_dir).map_err(io_error)?;
+    let mut sync = |dir: &Path, required: bool| {
+        match open(dir) {
+            Err(error) if !required && error.kind() == ErrorKind::PermissionDenied => return Ok(()),
+            result => result.and_then(|file| file.sync_all()),
+        }
+        .map_err(|error| io_error(format!("sync directory {}: {error}", dir.display())))
+    };
+
+    // Sync the file's entry and any directory entries this call created.
+    // Try existing ancestors too, in case an earlier initializer was interrupted.
+    for dir in data_dir.ancestors() {
+        let required = dir == data_dir || created_parents.iter().any(|parent| parent == dir);
+        sync(dir, required)?;
+    }
+    // A path containing ".." can create a directory outside the final chain.
+    for parent in created_parents.iter().rev() {
+        if !data_dir.starts_with(parent) {
+            sync(parent, true)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_directory_chain(
+    _: &Path,
+    _: &[PathBuf],
+    _: impl FnMut(&Path) -> std::io::Result<fs::File>,
+) -> Result<(), StoreError> {
+    Ok(())
+}
+
+fn open_database(path: &Path) -> Result<Database, DatabaseError> {
+    Database::builder()
+        .set_check_integrity_on_open(true)
+        .open(path)
+}
+
+fn publish_new_database(data_dir: &Path, path: &Path) -> Result<(), StoreError> {
+    let temporary = tempfile::Builder::new()
+        .prefix(INIT_PREFIX)
+        .tempfile_in(data_dir)
+        .map_err(io_error)?;
+    let file = temporary.as_file().try_clone().map_err(io_error)?;
+    let database = Database::builder()
+        .create_with_backend(FileBackend::new(file))
+        .map_err(io_error)?;
+    initialize(&database)?;
+    database.close().map_err(io_error)?;
+
+    // Publish only a complete database. A concurrent initializer may have
+    // published its file first, in which case open uses that file.
+    match temporary.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(io_error(error.error)),
+    }
+}
+
+fn initialize(database: &Database) -> Result<(), StoreError> {
+    let tx = begin_write(database)?;
+    tx.open_table(META)
+        .map_err(io_error)?
+        .insert("version", VERSION)
+        .map_err(io_error)?;
+    tx.open_table(SILENCES).map_err(io_error)?;
+    tx.open_table(NOTIFICATIONS).map_err(io_error)?;
+    tx.commit().map_err(io_error)
+}
+
+fn load(database: &Database) -> Result<State, StoreError> {
+    let tx = database.begin_read().map_err(corrupt)?;
+    let meta = tx.open_table(META).map_err(corrupt)?;
+    let version = meta
+        .get("version")
+        .map_err(corrupt)?
+        .ok_or_else(|| corrupt("missing state format version"))?
+        .value();
+    if version != VERSION {
+        return Err(StoreError::UnsupportedVersion(version));
+    }
+
+    let mut state = State::default();
+    let silences = tx.open_table(SILENCES).map_err(corrupt)?;
+    for entry in silences.iter().map_err(corrupt)? {
+        let (key, value) = entry.map_err(corrupt)?;
+        let record: Silence = decode(value.value(), "silences")?;
+        if key.value() != record.id.to_string() {
+            return Err(corrupt("silence ID does not match its table key"));
+        }
+        state.silences.insert(record.id, Arc::new(record));
+    }
+
+    let notifications = tx.open_table(NOTIFICATIONS).map_err(corrupt)?;
+    for entry in notifications.iter().map_err(corrupt)? {
+        let (key, value) = entry.map_err(corrupt)?;
+        let record: NotificationEntry = decode(value.value(), "notifications")?;
+        if key.value() != notification_key(&record.key)? {
+            return Err(corrupt("notification key does not match its table key"));
+        }
+        state
+            .notifications
+            .insert(record.key.clone(), Arc::new(record));
+    }
+    Ok(state)
+}
+
+fn notification_key(key: &NotificationKey) -> Result<String, StoreError> {
+    serde_json::to_string(&[&key.group_key, &key.receiver, &key.integration]).map_err(corrupt)
+}
+
+pub(super) fn insert(database: &Database, record: &Record, json: &[u8]) -> Result<(), StoreError> {
+    let (table, key) = match record {
+        Record::Silence(record) => (SILENCES, record.id.to_string()),
+        Record::Notification(record) => (NOTIFICATIONS, notification_key(&record.key)?),
+    };
+    let tx = begin_write(database)?;
+    tx.open_table(table)
+        .map_err(io_error)?
+        .insert(key.as_str(), json)
+        .map_err(io_error)?;
+    tx.commit().map_err(io_error)
+}
+
+pub(super) fn delete(
+    database: &Database,
+    silences: &[Uuid],
+    notifications: &[NotificationKey],
+) -> Result<(), StoreError> {
+    let tx = begin_write(database)?;
+    if !silences.is_empty() {
+        let mut table = tx.open_table(SILENCES).map_err(io_error)?;
+        for id in silences {
+            table.remove(id.to_string().as_str()).map_err(io_error)?;
+        }
+    }
+    if !notifications.is_empty() {
+        let mut table = tx.open_table(NOTIFICATIONS).map_err(io_error)?;
+        for key in notifications {
+            table
+                .remove(notification_key(key)?.as_str())
+                .map_err(io_error)?;
+        }
+    }
+    tx.commit().map_err(io_error)
+}
+
+fn begin_write(database: &Database) -> Result<WriteTransaction, StoreError> {
+    let mut tx = database.begin_write().map_err(io_error)?;
+    tx.set_durability(Durability::Immediate).map_err(io_error)?;
+    tx.set_two_phase_commit(true);
+    Ok(tx)
+}
+
+fn decode<T: DeserializeOwned>(value: &[u8], table: &str) -> Result<T, StoreError> {
+    serde_json::from_slice(value).map_err(|error| corrupt(format!("{table} record: {error}")))
+}
+
+fn open_error(error: DatabaseError) -> StoreError {
+    match error {
+        DatabaseError::DatabaseAlreadyOpen | DatabaseError::LockProtocolMismatch => {
+            StoreError::Locked
+        }
+        error => corrupt(error),
+    }
+}
+
+fn corrupt(error: impl ToString) -> StoreError {
+    StoreError::Corrupt(error.to_string())
+}
+
+fn io_error(error: impl ToString) -> StoreError {
+    StoreError::Io(error.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn startup_syncs_the_published_path_and_retries_an_interrupted_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let existing_parent = root.path().canonicalize().unwrap();
+        let data_dir = existing_parent.join("parent").join("data");
+        let mut attempted = Vec::new();
+        let result = open_with_directory_sync(&data_dir, |dir| {
+            assert!(data_dir.join("state.redb").is_file());
+            attempted.push(dir.to_owned());
+            if dir == existing_parent {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "injected failure opening a required parent",
+                ));
+            }
+            fs::File::open(dir)
+        });
+        assert!(matches!(
+            result,
+            Err(StoreError::Io(message)) if message.contains("injected failure opening a required parent")
+        ));
+        let canonical = data_dir.canonicalize().unwrap();
+        assert_eq!(attempted, canonical.ancestors().take(3).collect::<Vec<_>>());
+
+        let mut retried = Vec::new();
+        let (_, state) = open_with_directory_sync(&data_dir, |dir| {
+            retried.push(dir.to_owned());
+            fs::File::open(dir)
+        })
+        .unwrap();
+        assert_eq!(retried, canonical.ancestors().collect::<Vec<_>>());
+        assert!(state.snapshot().is_empty());
+    }
+
+    #[test]
+    fn startup_accepts_an_existing_search_only_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().canonicalize().unwrap().join("parent");
+        let data_dir = parent.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o111)).unwrap();
+
+        let mut attempted = Vec::new();
+        let first = open_with_directory_sync(&data_dir, |dir| {
+            attempted.push(dir.to_owned());
+            if dir == parent {
+                // Exercise the permission error even when tests run as root.
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            fs::File::open(dir)
+        });
+        let first = first.map(|(_, state)| state);
+        let reopened = open(&data_dir);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(first.unwrap().snapshot().is_empty());
+        assert!(reopened.unwrap().1.snapshot().is_empty());
+        assert_eq!(attempted, data_dir.ancestors().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn startup_requires_a_readable_data_directory_for_syncing() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let result = open_with_directory_sync(data_dir.path(), |_| {
+            Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "injected failure opening the data directory",
+            ))
+        });
+        assert!(matches!(
+            result,
+            Err(StoreError::Io(message)) if message.contains("injected failure opening the data directory")
+        ));
+    }
+}
