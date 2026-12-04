@@ -1,4 +1,5 @@
 pub mod alerts;
+pub mod api;
 pub mod config;
 pub mod diagnostics;
 pub mod dispatch;

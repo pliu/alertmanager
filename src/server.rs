@@ -114,7 +114,19 @@ impl App {
         self.runtime.pipeline.read().await.clone()
     }
 
+    pub(crate) async fn read_pipeline<T>(&self, read: impl FnOnce(&Arc<Pipeline>) -> T) -> T {
+        let pipeline = self.runtime.pipeline.read().await;
+        read(&pipeline)
+    }
+
     pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), ShuttingDown> {
+        self.ingest_with(|_, _| alerts).await
+    }
+
+    pub(crate) async fn ingest_with(
+        &self,
+        prepare: impl FnOnce(&Config, DateTime<Utc>) -> Vec<Alert>,
+    ) -> Result<(), ShuttingDown> {
         if !self.is_ready() {
             return Err(ShuttingDown);
         }
@@ -124,6 +136,7 @@ impl App {
         }
 
         let now = self.clock.now();
+        let alerts = prepare(&pipeline.config, now);
         let stored: Vec<_> = alerts
             .into_iter()
             .map(|alert| self.alerts.put(alert, now))
@@ -323,7 +336,8 @@ pub fn routes(app: Arc<App>) -> HttpRouter {
         .route("/-/healthy", get(|| async { StatusCode::OK }))
         .route("/-/ready", get(ready))
         .route("/-/reload", post(reload))
-        .with_state(app)
+        .with_state(app.clone())
+        .merge(crate::api::router(app))
 }
 
 async fn ready(State(app): State<Arc<App>>) -> StatusCode {

@@ -145,13 +145,16 @@ pub mod rfc3339_millis {
         }
     }
 
+    pub(crate) fn format(time: &DateTime<Utc>) -> String {
+        time.to_rfc3339_opts(SecondsFormat::Millis, true)
+    }
+
     pub fn serialize<S>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         validate_year(value).map_err(ser::Error::custom)?;
-        let formatted = value.to_rfc3339_opts(SecondsFormat::Millis, true);
-        serializer.serialize_str(&formatted)
+        serializer.serialize_str(&format(value))
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<DateTime<Utc>, D::Error>
