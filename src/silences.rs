@@ -45,6 +45,18 @@ pub enum SilenceState {
     Expired,
 }
 
+impl SilenceState {
+    pub(crate) const ALL: [Self; 3] = [Self::Pending, Self::Active, Self::Expired];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Active => "active",
+            Self::Expired => "expired",
+        }
+    }
+}
+
 pub fn state(silence: &Silence, now: DateTime<Utc>) -> SilenceState {
     if now >= silence.ends_at {
         SilenceState::Expired

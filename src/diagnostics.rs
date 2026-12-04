@@ -14,7 +14,9 @@ pub enum SelectorKind {
 }
 
 impl SelectorKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) const ALL: [Self; 3] = [Self::Route, Self::Silence, Self::InhibitRule];
+
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Route => "route",
             Self::Silence => "silence",
@@ -29,6 +31,7 @@ static REPORTS: LazyLock<Mutex<Reports>> = LazyLock::new(|| Mutex::new(HashMap::
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 pub fn report_selector_error(kind: SelectorKind, id: &str, error: &EvalError) {
+    crate::metrics::selector_error(kind);
     let should_log = {
         let mut reports = REPORTS.lock().expect("selector diagnostics lock poisoned");
         let now = Instant::now();

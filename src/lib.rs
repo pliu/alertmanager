@@ -4,6 +4,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod dispatch;
 pub mod inhibition;
+mod metrics;
 pub mod notify;
 pub mod selector;
 pub mod server;

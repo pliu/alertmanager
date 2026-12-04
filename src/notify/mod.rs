@@ -15,10 +15,11 @@ use reqwest::Client;
 use url::Url;
 
 use crate::{
-    alerts::{Alert, Fingerprint},
+    alerts::{Alert, Fingerprint, LabelSet},
     config::{Config, Receiver},
     dispatch::{Flush, Flusher, Route},
     inhibition::Inhibitor,
+    metrics::Delivery,
     silences::Silences,
     store::{NotificationEntry, NotificationKey, Record, StateStore, next_updated_at},
     time::{Clock, rfc3339_millis},
@@ -97,14 +98,7 @@ impl Notifier {
         for batch in flush.alerts.chunks(64) {
             for alert in batch {
                 let muted = time_muted
-                    || !self
-                        .silences
-                        .silenced_by(&alert.labels, flush.now)
-                        .is_empty()
-                    || self
-                        .inhibitor
-                        .inhibited_by(&alert.labels, flush.now)
-                        .is_some();
+                    || is_suppressed(&self.silences, &self.inhibitor, &alert.labels, flush.now);
                 match (alert.is_firing(flush.now), muted) {
                     (true, false) => classified.firing.push(alert.clone()),
                     (false, false) => classified.resolved.push(alert.clone()),
@@ -134,7 +128,7 @@ impl Notifier {
         };
         let entry = self.store.notification(&key);
         let webhook = &receiver.webhooks[index];
-        let (firing, notified_at) = match decide(DecideInput {
+        let (firing, notified_at, delivery) = match decide(DecideInput {
             entry: entry.as_deref(),
             firing: &alerts.firing,
             resolved: &alerts.resolved,
@@ -146,7 +140,7 @@ impl Notifier {
             Decision::Skip => return Ok(()),
             Decision::RecordOnly { firing } => {
                 let entry = entry.expect("RecordOnly requires an existing entry");
-                (firing, entry.notified_at)
+                (firing, entry.notified_at, None)
             }
             Decision::Send { alerts, firing } => {
                 let message = message::WebhookMessage::new(
@@ -155,15 +149,20 @@ impl Notifier {
                     self.external_url.as_str(),
                     webhook.max_alerts,
                 );
+                let delivery = Delivery::start(&key.receiver);
                 delivery::send(client, receiver, index, &key, &message).await?;
-                (firing, flush.now)
+                (firing, flush.now, Some(delivery))
             }
         };
         let retention = self
             .retention
             .max(flush.route.repeat_interval.saturating_mul(2));
         self.record(key, firing, notified_at, flush.now, retention)
-            .await
+            .await?;
+        if let Some(delivery) = delivery {
+            delivery.succeed();
+        }
+        Ok(())
     }
 
     async fn record(
@@ -231,6 +230,15 @@ impl Flusher for Notifier {
             Err(FlushError { failures })
         }
     }
+}
+
+pub(crate) fn is_suppressed(
+    silences: &Silences,
+    inhibitor: &Inhibitor,
+    labels: &LabelSet,
+    now: DateTime<Utc>,
+) -> bool {
+    !silences.silenced_by(labels, now).is_empty() || inhibitor.inhibited_by(labels, now).is_some()
 }
 
 /// Names of the intervals that mute this route now.

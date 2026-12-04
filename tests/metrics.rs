@@ -1,0 +1,402 @@
+#[allow(dead_code)]
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use alertmanager::config;
+use alertmanager::dispatch::{Flush, Flusher};
+use alertmanager::notify::Notifier;
+use alertmanager::server::{self, App};
+use alertmanager::silences::SilenceInput;
+use alertmanager::store::MemoryStore;
+use alertmanager::time::Clock;
+use axum::Router;
+use axum::body::to_bytes;
+use axum::http::{Method, StatusCode, header::CONTENT_TYPE};
+use axum::routing::post;
+use chrono::{DateTime, TimeDelta, Utc};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+
+use common::{decode, empty_ok, now, request};
+
+const RETENTION: Duration = Duration::from_secs(3600);
+const DEADLINE: Duration = Duration::from_secs(5);
+const WEBHOOK: &str = r#"{integration="webhook",receiver="test"}"#;
+const LATENCY_COUNT: &str = r#"notification_latency_seconds_count{integration="webhook"}"#;
+
+#[derive(Default)]
+struct TestClock(AtomicI64);
+
+impl Clock for TestClock {
+    fn now(&self) -> DateTime<Utc> {
+        now() + TimeDelta::seconds(self.0.load(Ordering::Relaxed))
+    }
+}
+
+struct Scrape {
+    types: BTreeMap<String, String>,
+    samples: BTreeMap<String, f64>,
+}
+
+impl Scrape {
+    async fn get(router: &Router) -> Self {
+        let response = request(router, Method::GET, "/metrics", None, "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "text/plain; version=0.0.4"
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let mut types = BTreeMap::new();
+        let mut samples = BTreeMap::new();
+        for line in std::str::from_utf8(&body).unwrap().lines() {
+            if let Some(declaration) = line.strip_prefix("# TYPE alertmanager_") {
+                let (name, kind) = declaration.split_once(' ').unwrap();
+                assert!(types.insert(name.to_owned(), kind.to_owned()).is_none());
+            } else if !line.starts_with('#') {
+                let (series, value) = line
+                    .strip_prefix("alertmanager_")
+                    .unwrap()
+                    .rsplit_once(' ')
+                    .unwrap();
+                assert!(
+                    samples
+                        .insert(series.to_owned(), value.parse().unwrap())
+                        .is_none()
+                );
+            }
+        }
+        Self { types, samples }
+    }
+
+    fn delivery_delta(&self, previous: &Self, failed: f64, attempts: f64) {
+        for (series, expected) in [
+            (format!("notifications_total{WEBHOOK}"), 1.0),
+            (format!("notifications_failed_total{WEBHOOK}"), failed),
+            (LATENCY_COUNT.to_owned(), attempts),
+        ] {
+            assert_eq!(self.samples[&series] - previous.samples[&series], expected);
+        }
+    }
+}
+
+fn assert_initial_metrics(scrape: &Scrape) {
+    let build = format!(
+        r#"{{revision="{}",version="{}"}}"#,
+        env!("ALERTMANAGER_REVISION"),
+        env!("CARGO_PKG_VERSION")
+    );
+    let specs: [(&str, &str, &[&str]); 12] = [
+        (
+            "alerts",
+            "gauge",
+            &[r#"{state="active"}"#, r#"{state="suppressed"}"#],
+        ),
+        (
+            "alerts_received_total",
+            "counter",
+            &[r#"{status="firing"}"#, r#"{status="resolved"}"#],
+        ),
+        ("alerts_invalid_total", "counter", &[""]),
+        (
+            "silences",
+            "gauge",
+            &[
+                r#"{state="active"}"#,
+                r#"{state="expired"}"#,
+                r#"{state="pending"}"#,
+            ],
+        ),
+        ("dispatcher_aggregation_groups", "gauge", &[""]),
+        ("notifications_total", "counter", &[WEBHOOK]),
+        ("notifications_failed_total", "counter", &[WEBHOOK]),
+        ("notification_latency_seconds", "histogram", &[]),
+        (
+            "selector_errors_total",
+            "counter",
+            &[
+                r#"{kind="route"}"#,
+                r#"{kind="silence"}"#,
+                r#"{kind="inhibit_rule"}"#,
+            ],
+        ),
+        ("config_last_reload_successful", "gauge", &[""]),
+        (
+            "config_last_reload_success_timestamp_seconds",
+            "gauge",
+            &[""],
+        ),
+        ("build_info", "gauge", &[&build]),
+    ];
+    assert_eq!(scrape.types.len(), specs.len());
+    for (name, kind, labels) in specs {
+        assert_eq!(scrape.types[name], kind, "{name}");
+        let expected = labels.iter().map(|suffix| format!("{name}{suffix}"));
+        let actual = scrape.samples.keys().filter(|series| {
+            series.as_str() == name || series.split_once('{').is_some_and(|(base, _)| base == name)
+        });
+        let mut expected: Vec<_> = expected.collect();
+        expected.sort_unstable();
+        assert!(actual.eq(&expected), "{name} has unexpected series");
+        for series in expected {
+            let value = match name {
+                "config_last_reload_successful" | "build_info" => 1.0,
+                "config_last_reload_success_timestamp_seconds" => now().timestamp() as f64,
+                _ => 0.0,
+            };
+            assert_eq!(scrape.samples[&series], value, "{series}");
+        }
+    }
+
+    let buckets: Vec<_> = scrape
+        .samples
+        .iter()
+        .filter_map(|(series, value)| {
+            let bound = series
+                .strip_prefix(r#"notification_latency_seconds_bucket{integration="webhook",le=""#)?
+                .strip_suffix(r#""}"#)?;
+            assert_eq!(*value, 0.0);
+            Some(bound)
+        })
+        .collect();
+    assert!(buckets.contains(&"+Inf"));
+    assert_eq!(scrape.samples[LATENCY_COUNT], 0.0);
+    assert_eq!(
+        scrape.samples[r#"notification_latency_seconds_sum{integration="webhook"}"#],
+        0.0
+    );
+}
+
+#[tokio::test]
+async fn metrics_report_current_state_and_lifecycle_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(Notify::new());
+    let webhook = {
+        let in_flight = in_flight.clone();
+        let attempts = attempts.clone();
+        Router::new().route(
+            "/",
+            post(move || async move {
+                match attempts.fetch_add(1, Ordering::Relaxed) {
+                    0 | 2 => StatusCode::NO_CONTENT,
+                    1 => StatusCode::SERVICE_UNAVAILABLE,
+                    3 => StatusCode::BAD_REQUEST,
+                    4 => {
+                        in_flight.notify_one();
+                        std::future::pending().await
+                    }
+                    attempt => panic!("unexpected attempt {attempt}"),
+                }
+            }),
+        )
+    };
+    let webhook = tokio::spawn(async move { axum::serve(listener, webhook).await.unwrap() });
+
+    let yaml = format!(
+        r#"
+route:
+  receiver: test
+  group_by: [alertname]
+  group_wait: 1h
+  routes:
+    - selector: 'has(labels.port) && int(labels.port) > 80'
+    - selector: 'labels.alertname == "scheduled"'
+      mute_time_intervals: [always]
+inhibit_rules:
+  - selector: 'source.labels.alertname == "source" && target.labels.alertname == "inhibited"'
+time_intervals:
+  - name: always
+    time_intervals: [{{}}]
+receivers:
+  - name: test
+    webhook_configs:
+      - url: http://{address}/
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config_file = dir.path().join("alertmanager.yml");
+    fs::write(&config_file, &yaml).unwrap();
+    let clock = Arc::new(TestClock::default());
+    let external_url = "http://localhost:9093".parse::<url::Url>().unwrap();
+    let app = Arc::new(
+        App::new(
+            config_file.clone(),
+            config::load(&config_file).unwrap(),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+            external_url.clone(),
+            RETENTION,
+        )
+        .unwrap(),
+    );
+    let router = server::routes(app.clone());
+    let initial = Scrape::get(&router).await;
+    assert_initial_metrics(&initial);
+
+    for (start, end) in [(0, 5), (30, 40)] {
+        app.silences
+            .set(SilenceInput {
+                id: None,
+                selector: r#"labels.alertname == "silenced""#.into(),
+                starts_at: Some(now() + TimeDelta::seconds(start)),
+                ends_at: now() + TimeDelta::seconds(end),
+                created_by: "test".into(),
+                comment: "test".into(),
+            })
+            .await
+            .unwrap();
+    }
+    decode(
+        request(
+            &router,
+            Method::POST,
+            "/api/v2/alerts",
+            Some("application/json"),
+            r#"[
+                {"labels":{"alertname":"plain","port":"bad"}},
+                {"labels":{"alertname":"source","port":"also bad"}},
+                {"labels":{"alertname":"failed"}},
+                {"labels":{"alertname":"cancelled"}},
+                {"labels":{"alertname":"scheduled"}},
+                {"labels":{"alertname":"silenced"}},
+                {"labels":{"alertname":"inhibited"}},
+                {"labels":{"alertname":"resolved"},"endsAt":"2026-01-01T09:59:00Z"},
+                {"labels":{}},
+                false
+            ]"#,
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let ingested = Scrape::get(&router).await;
+    for (series, delta) in [
+        (r#"alerts{state="active"}"#, 5.0),
+        (r#"alerts{state="suppressed"}"#, 2.0),
+        (r#"alerts_received_total{status="firing"}"#, 7.0),
+        (r#"alerts_received_total{status="resolved"}"#, 1.0),
+        ("alerts_invalid_total", 2.0),
+        ("dispatcher_aggregation_groups", 8.0),
+        (r#"silences{state="active"}"#, 1.0),
+        (r#"silences{state="pending"}"#, 1.0),
+        // Both alerts hit the same failing route, including the rate-limited report.
+        (r#"selector_errors_total{kind="route"}"#, 2.0),
+    ] {
+        assert_eq!(
+            ingested.samples[series] - initial.samples[series],
+            delta,
+            "{series}"
+        );
+    }
+
+    let pipeline = app.pipeline().await;
+    let notifier = Notifier::new(
+        pipeline.config.clone(),
+        app.silences.clone(),
+        pipeline.inhibitor.clone(),
+        app.store.clone(),
+        clock.clone(),
+        external_url,
+        RETENTION,
+    )
+    .unwrap();
+    let flush = |name: &str| {
+        let group = pipeline
+            .dispatcher
+            .groups()
+            .into_iter()
+            .find(|group| group.labels["alertname"] == name)
+            .unwrap();
+        Flush {
+            group_key: group.key,
+            route: group.route,
+            group_labels: group.labels,
+            alerts: group.alerts,
+            now: clock.now(),
+        }
+    };
+
+    let mut previous = ingested;
+    for (name, failed, attempts) in [
+        ("plain", 0.0, 1.0),
+        ("source", 0.0, 2.0),
+        ("failed", 1.0, 1.0),
+    ] {
+        let result = timeout(DEADLINE, notifier.flush(flush(name)))
+            .await
+            .unwrap();
+        assert_eq!(result.is_err(), failed == 1.0);
+        let scrape = Scrape::get(&router).await;
+        scrape.delivery_delta(&previous, failed, attempts);
+        previous = scrape;
+    }
+    // A skipped flush must not change the counters or histogram.
+    notifier.flush(flush("plain")).await.unwrap();
+    assert_eq!(Scrape::get(&router).await.samples, previous.samples);
+
+    {
+        let delivery = notifier.flush(flush("cancelled"));
+        tokio::pin!(delivery);
+        timeout(DEADLINE, async {
+            tokio::select! {
+                result = &mut delivery => panic!("delivery ended unexpectedly: {result:?}"),
+                _ = in_flight.notified() => {}
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let cancelled = Scrape::get(&router).await;
+    cancelled.delivery_delta(&previous, 1.0, 1.0);
+    assert_eq!(attempts.load(Ordering::Relaxed), 5);
+
+    clock.0.store(10, Ordering::Relaxed);
+    fs::write(&config_file, "route: {receiver: missing}").unwrap();
+    let reload = request(&router, Method::POST, "/-/reload", None, "").await;
+    assert_eq!(reload.status(), StatusCode::BAD_REQUEST);
+    let failed_reload = Scrape::get(&router).await;
+    let timestamp = "config_last_reload_success_timestamp_seconds";
+    let success = "config_last_reload_successful";
+    assert_eq!(
+        failed_reload.samples[success] - cancelled.samples[success],
+        -1.0
+    );
+    assert_eq!(
+        failed_reload.samples[timestamp],
+        cancelled.samples[timestamp]
+    );
+    for (series, delta) in [
+        (r#"alerts{state="active"}"#, 1.0),
+        (r#"alerts{state="suppressed"}"#, -1.0),
+        (r#"silences{state="active"}"#, -1.0),
+        (r#"silences{state="expired"}"#, 1.0),
+    ] {
+        assert_eq!(
+            failed_reload.samples[series] - cancelled.samples[series],
+            delta
+        );
+    }
+
+    fs::write(&config_file, &yaml).unwrap();
+    empty_ok(request(&router, Method::POST, "/-/reload", None, "").await).await;
+    let successful_reload = Scrape::get(&router).await;
+    assert_eq!(
+        successful_reload.samples[success] - failed_reload.samples[success],
+        1.0
+    );
+    assert_eq!(
+        successful_reload.samples[timestamp] - failed_reload.samples[timestamp],
+        10.0
+    );
+
+    app.shutdown().await;
+    webhook.abort();
+}

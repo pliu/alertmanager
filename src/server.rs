@@ -18,6 +18,7 @@ use crate::alerts::{Alert, AlertStore};
 use crate::config::{self, Config, ConfigError, Problem};
 use crate::dispatch::{Dispatcher, Router, keep_latest};
 use crate::inhibition::Inhibitor;
+use crate::metrics;
 use crate::notify::{Notifier, NotifyError};
 use crate::silences::Silences;
 use crate::store::StateStore;
@@ -86,6 +87,7 @@ impl App {
             retention,
         });
         let pipeline = resources.build(config)?;
+        metrics::config_loaded(&pipeline.config, started_at);
         let runtime = Arc::new(PipelineRuntime {
             config_file,
             resources,
@@ -226,6 +228,7 @@ impl PipelineRuntime {
     async fn reload(&self, alerts: &AlertStore) -> Result<(), ConfigError> {
         let _lifecycle = self.lifecycle.lock().await;
         if *self.stopping.borrow() {
+            metrics::config_load_failed();
             return Err(Problem {
                 path: String::new(),
                 message: ShuttingDown.to_string(),
@@ -242,6 +245,7 @@ impl PipelineRuntime {
         let replacement = match replacement {
             Ok(pipeline) => pipeline,
             Err(error) => {
+                metrics::config_load_failed();
                 log_config_error("configuration reload failed", &error);
                 return Err(error);
             }
@@ -260,6 +264,7 @@ impl PipelineRuntime {
         replacement.seed(latest.into_values().collect());
         log_config_warnings(&replacement.config);
         *pipeline = replacement;
+        metrics::config_loaded(&pipeline.config, self.resources.clock.now());
         tracing::info!("configuration reloaded");
         Ok(())
     }
@@ -336,6 +341,7 @@ pub fn routes(app: Arc<App>) -> HttpRouter {
         .route("/-/healthy", get(|| async { StatusCode::OK }))
         .route("/-/ready", get(ready))
         .route("/-/reload", post(reload))
+        .route("/metrics", get(metrics::scrape))
         .with_state(app.clone())
         .merge(crate::api::router(app))
 }

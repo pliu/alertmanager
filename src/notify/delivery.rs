@@ -10,6 +10,7 @@ use rustls::pki_types::PrivateKeyDer;
 
 use crate::{
     config::{Receiver, WebhookConfig, WebhookValueError},
+    metrics,
     store::NotificationKey,
 };
 
@@ -150,7 +151,10 @@ async fn attempt(
         .json(message)
         .build()
         .map_err(|error| AttemptFailure::local(false, error.without_url().to_string()))?;
-    let response = client.execute(request).await.map_err(|error| {
+    let timer = metrics::time_http_attempt();
+    let response = client.execute(request).await;
+    timer.observe_duration();
+    let response = response.map_err(|error| {
         let error = error.without_url();
         let reason = if error.is_timeout() {
             "webhook request timed out"

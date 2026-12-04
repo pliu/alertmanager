@@ -122,6 +122,10 @@ impl Dispatcher {
             .collect()
     }
 
+    pub(crate) fn group_count(&self) -> usize {
+        self.state.groups().len()
+    }
+
     /// Stops all timers, gives running flushes up to `grace` to finish, and
     /// returns the remaining alerts once per fingerprint.
     pub async fn stop(&self, grace: Duration) -> Vec<Arc<Alert>> {

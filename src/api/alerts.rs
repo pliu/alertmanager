@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::alerts::{Alert, LabelSet};
 use crate::config::Config;
+use crate::metrics;
 use crate::notify::muted_by_time;
 use crate::server::{App, Pipeline};
 use crate::time::rfc3339_millis;
@@ -97,8 +98,14 @@ pub(super) async fn receive(
         let mut alerts = Vec::new();
         for (index, input) in inputs.into_iter().enumerate() {
             match input.and_then(|input| input.into_alert(config, now)) {
-                Ok(alert) => alerts.push(alert),
-                Err(reason) => errors.push(format!("alert[{index}]: {reason}")),
+                Ok(alert) => {
+                    metrics::alert_received(alert.is_firing(now));
+                    alerts.push(alert);
+                }
+                Err(reason) => {
+                    metrics::invalid_alert();
+                    errors.push(format!("alert[{index}]: {reason}"));
+                }
             }
         }
         alerts

@@ -147,11 +147,6 @@ enum ListOrder {
 }
 
 fn silence_json(silence: &Silence, now: DateTime<Utc>) -> Value {
-    let state = match state(silence, now) {
-        SilenceState::Active => "active",
-        SilenceState::Pending => "pending",
-        SilenceState::Expired => "expired",
-    };
     json!({
         "id": silence.id,
         "selector": silence.selector,
@@ -160,7 +155,7 @@ fn silence_json(silence: &Silence, now: DateTime<Utc>) -> Value {
         "createdBy": silence.created_by,
         "comment": silence.comment,
         "updatedAt": rfc3339_millis::format(&silence.updated_at),
-        "status": { "state": state },
+        "status": { "state": state(silence, now).as_str() },
     })
 }
 
