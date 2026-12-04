@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -53,6 +53,10 @@ pub struct NotificationEntry {
     pub updated_at: DateTime<Utc>,
     #[serde(with = "rfc3339_millis")]
     pub expires_at: DateTime<Utc>,
+}
+
+pub(crate) fn next_updated_at(now: DateTime<Utc>, stored: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    stored.map_or(now, |stored| now.max(stored + TimeDelta::milliseconds(1)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

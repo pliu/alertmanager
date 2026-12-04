@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::alerts::{Fingerprint, LabelSet};
 use crate::diagnostics::{SelectorKind, report_selector_error};
 use crate::selector::Selector;
-use crate::store::{Record, Silence, StateStore, StoreError};
+use crate::store::{Record, Silence, StateStore, StoreError, next_updated_at};
 use crate::time::{Clock, rfc3339_millis, truncate_to_millis};
 
 #[cfg(test)]
@@ -184,7 +184,7 @@ impl Inner {
                 ends_at,
                 created_by: input.created_by,
                 comment: input.comment,
-                updated_at: updated_at(now, in_place)?,
+                updated_at: next_updated_at(now, in_place.map(|old| old.updated_at)),
                 expires_at: self.expires_at(ends_at)?,
             },
             now,
@@ -204,7 +204,7 @@ impl Inner {
             SilenceState::Active => {}
         }
         silence.ends_at = now;
-        silence.updated_at = updated_at(now, Some(old))?;
+        silence.updated_at = next_updated_at(now, Some(old.updated_at));
         silence.expires_at = self.expires_at(now)?;
         self.write(silence, now).await
     }
@@ -226,16 +226,6 @@ impl Inner {
         }
         Ok(())
     }
-}
-
-fn updated_at(now: DateTime<Utc>, old: Option<&Silence>) -> Result<DateTime<Utc>, SilenceError> {
-    let Some(old) = old else {
-        return Ok(now);
-    };
-    old.updated_at
-        .checked_add_signed(TimeDelta::milliseconds(1))
-        .map(|next| now.max(next))
-        .ok_or_else(|| StoreError::Corrupt("silence updated_at is out of range".into()).into())
 }
 
 #[derive(Default)]

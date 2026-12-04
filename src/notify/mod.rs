@@ -1,11 +1,237 @@
 pub mod decision;
+mod delivery;
 pub mod message;
 
-use chrono::{DateTime, Utc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
-use crate::{config::Config, dispatch::Route};
+use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
+use futures_util::future::join_all;
+use reqwest::Client;
+use url::Url;
 
+use crate::{
+    alerts::{Alert, Fingerprint},
+    config::{Config, Receiver},
+    dispatch::{Flush, Flusher, Route},
+    inhibition::Inhibitor,
+    silences::Silences,
+    store::{NotificationEntry, NotificationKey, Record, StateStore, next_updated_at},
+    time::{Clock, rfc3339_millis},
+};
+
+pub use crate::dispatch::FlushError;
 pub use decision::{DecideInput, Decision, decide};
+
+#[derive(Debug, thiserror::Error)]
+#[error("receiver {receiver:?} webhook[{index}]: {reason}")]
+pub struct NotifyError {
+    pub receiver: String,
+    pub index: usize,
+    pub reason: String,
+}
+
+pub struct Notifier {
+    config: Arc<Config>,
+    clients: BTreeMap<String, Vec<Client>>,
+    silences: Arc<Silences>,
+    inhibitor: Arc<Inhibitor>,
+    store: Arc<dyn StateStore>,
+    clock: Arc<dyn Clock>,
+    external_url: Url,
+    retention: Duration,
+}
+
+#[derive(Default)]
+struct FlushAlerts {
+    firing: Vec<Arc<Alert>>,
+    resolved: Vec<Arc<Alert>>,
+    muted_resolved: Vec<Arc<Alert>>,
+}
+
+impl Notifier {
+    pub fn new(
+        config: Arc<Config>,
+        silences: Arc<Silences>,
+        inhibitor: Arc<Inhibitor>,
+        store: Arc<dyn StateStore>,
+        clock: Arc<dyn Clock>,
+        external_url: Url,
+        retention: Duration,
+    ) -> Result<Self, NotifyError> {
+        let mut clients = BTreeMap::new();
+        for (receiver, settings) in &config.receivers {
+            let webhooks = settings
+                .webhooks
+                .iter()
+                .enumerate()
+                .map(|(index, webhook)| {
+                    delivery::client(webhook).map_err(|error| NotifyError {
+                        receiver: receiver.clone(),
+                        index,
+                        reason: error.without_url().to_string(),
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            clients.insert(receiver.clone(), webhooks);
+        }
+        Ok(Self {
+            config,
+            clients,
+            silences,
+            inhibitor,
+            store,
+            clock,
+            external_url,
+            retention,
+        })
+    }
+
+    async fn classify(&self, flush: &Flush) -> FlushAlerts {
+        let mut classified = FlushAlerts::default();
+        let time_muted = !muted_by_time(&self.config, &flush.route, flush.now).is_empty();
+        for batch in flush.alerts.chunks(64) {
+            for alert in batch {
+                let muted = time_muted
+                    || !self
+                        .silences
+                        .silenced_by(&alert.labels, flush.now)
+                        .is_empty()
+                    || self
+                        .inhibitor
+                        .inhibited_by(&alert.labels, flush.now)
+                        .is_some();
+                match (alert.is_firing(flush.now), muted) {
+                    (true, false) => classified.firing.push(alert.clone()),
+                    (false, false) => classified.resolved.push(alert.clone()),
+                    (false, true) => classified.muted_resolved.push(alert.clone()),
+                    (true, true) => {}
+                }
+            }
+            if batch.len() == 64 {
+                tokio::task::yield_now().await;
+            }
+        }
+        classified
+    }
+
+    async fn flush_webhook(
+        &self,
+        flush: &Flush,
+        alerts: &FlushAlerts,
+        receiver: &Arc<Receiver>,
+        index: usize,
+        client: &Client,
+    ) -> Result<(), String> {
+        let key = NotificationKey {
+            group_key: flush.group_key.clone(),
+            receiver: flush.route.receiver.clone(),
+            integration: format!("webhook[{index}]"),
+        };
+        let entry = self.store.notification(&key);
+        let webhook = &receiver.webhooks[index];
+        let (firing, notified_at) = match decide(DecideInput {
+            entry: entry.as_deref(),
+            firing: &alerts.firing,
+            resolved: &alerts.resolved,
+            muted_resolved: &alerts.muted_resolved,
+            send_resolved: webhook.send_resolved,
+            repeat_interval: flush.route.repeat_interval,
+            now: flush.now,
+        }) {
+            Decision::Skip => return Ok(()),
+            Decision::RecordOnly { firing } => {
+                let entry = entry.expect("RecordOnly requires an existing entry");
+                (firing, entry.notified_at)
+            }
+            Decision::Send { alerts, firing } => {
+                let message = message::WebhookMessage::new(
+                    flush,
+                    &alerts,
+                    self.external_url.as_str(),
+                    webhook.max_alerts,
+                );
+                delivery::send(client, receiver, index, &key, &message).await?;
+                (firing, flush.now)
+            }
+        };
+        let retention = self
+            .retention
+            .max(flush.route.repeat_interval.saturating_mul(2));
+        self.record(key, firing, notified_at, flush.now, retention)
+            .await
+    }
+
+    async fn record(
+        &self,
+        key: NotificationKey,
+        firing: BTreeSet<Fingerprint>,
+        notified_at: DateTime<Utc>,
+        flush_now: DateTime<Utc>,
+        retention: Duration,
+    ) -> Result<(), String> {
+        let now = self.clock.now();
+        let old = self.store.notification(&key);
+        let expires_at = TimeDelta::from_std(retention)
+            .ok()
+            .and_then(|duration| flush_now.checked_add_signed(duration))
+            .unwrap_or(rfc3339_millis::MAX)
+            .min(rfc3339_millis::MAX);
+        let entry = NotificationEntry {
+            key: key.clone(),
+            firing,
+            notified_at,
+            updated_at: next_updated_at(now, old.map(|entry| entry.updated_at)),
+            expires_at,
+        };
+        let reason = match self.store.merge(Record::Notification(entry), now).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => "notification log write was rejected by the store",
+            Err(_) => "notification log write failed",
+        };
+        tracing::error!(receiver = %key.receiver, integration = %key.integration, reason,
+            "Failed to record webhook notification");
+        Err(reason.to_owned())
+    }
+}
+
+#[async_trait]
+impl Flusher for Notifier {
+    async fn flush(&self, flush: Flush) -> Result<(), FlushError> {
+        let Some(receiver) = self.config.receivers.get(&flush.route.receiver) else {
+            return Ok(());
+        };
+        let clients = &self.clients[&flush.route.receiver];
+        if clients.is_empty() {
+            return Ok(());
+        }
+
+        let alerts = self.classify(&flush).await;
+        let results =
+            join_all(clients.iter().enumerate().map(|(index, client)| {
+                self.flush_webhook(&flush, &alerts, receiver, index, client)
+            }))
+            .await;
+        let failures: Vec<_> = results
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, result)| {
+                result
+                    .err()
+                    .map(|reason| (format!("webhook[{index}]"), reason))
+            })
+            .collect();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(FlushError { failures })
+        }
+    }
+}
 
 /// Names of the intervals that mute this route now.
 pub fn muted_by_time(config: &Config, route: &Route, now: DateTime<Utc>) -> Vec<String> {

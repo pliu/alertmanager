@@ -126,10 +126,16 @@ pub fn truncate_to_millis(time: DateTime<Utc>) -> DateTime<Utc> {
 /// Serde adapter for UTC timestamps with millisecond precision.
 /// The UTC year must be in the RFC 3339 range `0000` through `9999`.
 pub mod rfc3339_millis {
-    use chrono::{DateTime, Datelike, SecondsFormat, Utc};
+    use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
     use serde::{Deserialize, Deserializer, Serializer, de, ser};
 
     use super::truncate_to_millis;
+
+    pub(crate) const MAX: DateTime<Utc> = NaiveDate::from_ymd_opt(9999, 12, 31)
+        .unwrap()
+        .and_hms_milli_opt(23, 59, 59, 999)
+        .unwrap()
+        .and_utc();
 
     pub(crate) fn validate_year(time: &DateTime<Utc>) -> Result<(), &'static str> {
         if (0..=9999).contains(&time.year()) {

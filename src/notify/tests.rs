@@ -406,3 +406,5 @@ time_intervals:
     assert_eq!(muted_by_time(&config, &route, at(0)), ["morning"]);
     assert!(muted_by_time(&config, &route, at(3600)).is_empty());
 }
+
+mod delivery;
