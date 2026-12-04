@@ -35,7 +35,7 @@ pub struct Harness {
     child: Option<ServerProcess>,
     files: TempDir,
     client: Client,
-    server_url: String,
+    pub server_url: String,
     webhook_url: String,
     webhook: JoinHandle<()>,
     deliveries: mpsc::UnboundedReceiver<Delivery>,
