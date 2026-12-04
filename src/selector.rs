@@ -16,6 +16,9 @@ use thiserror::Error;
 
 use crate::alerts::LabelSet;
 
+mod pair;
+pub use pair::PairSelector;
+
 const MAX_SOURCE_BYTES: usize = 4096;
 // CEL's recursive syntax recovery can use more stack than its nesting limit suggests.
 const PARSER_STACK_BYTES: usize = 64 * 1024 * 1024;
@@ -25,6 +28,8 @@ const EVAL_STACK_BYTES: usize = 32 * 1024 * 1024;
 const EVAL_STACK_PER_LEVEL: usize = 128 * 1024;
 const NESTING_ERROR: &str = "selector is nested too deeply";
 const LABEL_LOOKUP: &str = "@label";
+const SOURCE_LABELS: &str = "@source";
+const TARGET_LABELS: &str = "@target";
 const CHARGE_VALUE: &str = "@charge_value";
 // Charge estimated allocation work across the evaluation, before CEL copies values.
 const VALUE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
@@ -269,44 +274,11 @@ pub struct Selector {
 
 impl Selector {
     pub fn compile(source: &str) -> Result<Self, SelectorError> {
-        if source.len() > MAX_SOURCE_BYTES {
-            return Err(SelectorError::new("selector exceeds 4096 bytes"));
-        }
-        if source.trim().is_empty() {
-            return Err(SelectorError::new("selector is empty"));
-        }
-
-        let (mut expression, info) = parse(source)?;
-        let allowed = ["labels"];
-        let mut depth = 0;
-        check(&expression, &allowed, &mut Vec::new(), &info, 0, &mut depth)?;
-        rewrite(&mut expression, &allowed);
+        let (mut expression, info, depth) = prepare(source, LabelScope::Single)?;
         guard_value(&mut expression);
 
         let empty = LabelSet::empty();
-        match evaluate(&expression, &AlertLabels(empty.label_map()), depth) {
-            Ok(Value::Bool(_)) => {}
-            Ok(_) => {
-                return Err(SelectorError::at(
-                    "selector must return a boolean",
-                    expression.id,
-                    &info,
-                ));
-            }
-            Err(
-                error @ (ExecutionError::NoSuchOverload(_)
-                | ExecutionError::UndeclaredReference(_)
-                | ExecutionError::UnexpectedType { .. }
-                | ExecutionError::Interrupted),
-            ) => {
-                return Err(SelectorError::at(
-                    evaluation_message(error),
-                    expression.id,
-                    &info,
-                ));
-            }
-            Err(_) => {}
-        }
+        validate_result(&expression, &AlertLabels(empty.label_map()), depth, &info)?;
 
         Ok(Self {
             source: info.source,
@@ -320,20 +292,36 @@ impl Selector {
     }
 
     pub fn matches(&self, labels: &LabelSet) -> Result<bool, EvalError> {
-        match evaluate(
+        evaluate_bool(
             &self.expression,
             &AlertLabels(labels.label_map()),
             self.depth,
-        ) {
-            Ok(Value::Bool(result)) => Ok(result),
-            Ok(_) => Err(EvalError {
-                message: "selector must return a boolean".into(),
-            }),
-            Err(error) => Err(EvalError {
-                message: evaluation_message(error),
-            }),
-        }
+        )
     }
+}
+
+#[derive(Clone, Copy)]
+enum LabelScope {
+    Single,
+    Pair,
+}
+
+fn prepare(
+    source: &str,
+    scope: LabelScope,
+) -> Result<(IdedExpr, SourceInfo, usize), SelectorError> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(SelectorError::new("selector exceeds 4096 bytes"));
+    }
+    if source.trim().is_empty() {
+        return Err(SelectorError::new("selector is empty"));
+    }
+
+    let (mut expression, info) = parse(source)?;
+    let mut depth = 0;
+    check(&expression, scope, &mut Vec::new(), &info, 0, &mut depth)?;
+    rewrite(&mut expression, scope);
+    Ok((expression, info, depth))
 }
 
 fn parse(source: &str) -> Result<(IdedExpr, SourceInfo), SelectorError> {
@@ -365,6 +353,39 @@ fn evaluate(
     })
 }
 
+fn validate_result(
+    expression: &IdedExpr,
+    resolver: &dyn VariableResolver,
+    depth: usize,
+    info: &SourceInfo,
+) -> Result<(), SelectorError> {
+    let message = match evaluate(expression, resolver, depth) {
+        Ok(Value::Bool(_)) => return Ok(()),
+        Ok(_) => "selector must return a boolean".into(),
+        Err(
+            error @ (ExecutionError::NoSuchOverload(_)
+            | ExecutionError::UndeclaredReference(_)
+            | ExecutionError::UnexpectedType { .. }
+            | ExecutionError::Interrupted),
+        ) => evaluation_message(error),
+        Err(_) => return Ok(()),
+    };
+    Err(SelectorError::at(message, expression.id, info))
+}
+
+fn evaluate_bool(
+    expression: &IdedExpr,
+    resolver: &dyn VariableResolver,
+    depth: usize,
+) -> Result<bool, EvalError> {
+    let message = match evaluate(expression, resolver, depth) {
+        Ok(Value::Bool(result)) => return Ok(result),
+        Ok(_) => "selector must return a boolean".into(),
+        Err(error) => evaluation_message(error),
+    };
+    Err(EvalError { message })
+}
+
 fn evaluation_message(error: ExecutionError) -> String {
     match error {
         // The value budget is the only source of interruption for this context.
@@ -374,17 +395,13 @@ fn evaluation_message(error: ExecutionError) -> String {
 }
 
 // Match the source spellings of the allowed maps and return their runtime variable names.
-fn label_variable(expression: &Expr, allowed: &[&str]) -> Option<&'static str> {
-    match expression {
-        Expr::Ident(name) if name == "labels" && allowed.contains(&"labels") => Some("labels"),
-        Expr::Select(select) if !select.test && select.field == "labels" => {
+fn label_variable(expression: &Expr, scope: LabelScope) -> Option<&'static str> {
+    match (scope, expression) {
+        (LabelScope::Single, Expr::Ident(name)) if name == "labels" => Some("labels"),
+        (LabelScope::Pair, Expr::Select(select)) if !select.test && select.field == "labels" => {
             match &select.operand.expr {
-                Expr::Ident(name) if name == "source" && allowed.contains(&"source.labels") => {
-                    Some("@source")
-                }
-                Expr::Ident(name) if name == "target" && allowed.contains(&"target.labels") => {
-                    Some("@target")
-                }
+                Expr::Ident(name) if name == "source" => Some(SOURCE_LABELS),
+                Expr::Ident(name) if name == "target" => Some(TARGET_LABELS),
                 _ => None,
             }
         }
@@ -394,7 +411,7 @@ fn label_variable(expression: &Expr, allowed: &[&str]) -> Option<&'static str> {
 
 fn check<'a>(
     node: &'a IdedExpr,
-    allowed: &[&str],
+    scope: LabelScope,
     bound: &mut Vec<&'a str>,
     info: &SourceInfo,
     depth: usize,
@@ -406,28 +423,52 @@ fn check<'a>(
         return Err(error(NESTING_ERROR));
     }
     *max_depth = (*max_depth).max(depth);
-    if label_variable(&node.expr, allowed).is_some() {
+    if label_variable(&node.expr, scope).is_some() {
         return Ok(());
     }
     let depth = depth + 1;
     match &node.expr {
         Expr::Ident(name) => {
             if !bound.contains(&name.as_str()) {
-                return Err(error(&format!(
-                    "unknown variable `{name}`. Use `labels.{name}` to read a label."
-                )));
+                let hint = match scope {
+                    LabelScope::Single => format!("Use `labels.{name}` to read a label."),
+                    LabelScope::Pair if matches!(name.as_str(), "source" | "target") => {
+                        format!("Use `{name}.labels` to access this alert's labels.")
+                    }
+                    LabelScope::Pair if name == "labels" => {
+                        "Use `source.labels` or `target.labels` to access labels.".into()
+                    }
+                    LabelScope::Pair => {
+                        format!(
+                            "Use `source.labels.{name}` or `target.labels.{name}` to read a label."
+                        )
+                    }
+                };
+                return Err(error(&format!("unknown variable `{name}`. {hint}")));
             }
         }
         Expr::Call(call) => {
             check_call(call, node.id, info)?;
             for child in call.target.iter().map(Box::as_ref).chain(&call.args) {
-                check(child, allowed, bound, info, depth, max_depth)?;
+                check(child, scope, bound, info, depth, max_depth)?;
             }
         }
-        Expr::Select(select) => check(&select.operand, allowed, bound, info, depth, max_depth)?,
+        Expr::Select(select) => {
+            if matches!(scope, LabelScope::Pair)
+                && select.test
+                && select.field == "labels"
+                && let Expr::Ident(name) = &select.operand.expr
+                && matches!(name.as_str(), "source" | "target")
+            {
+                return Err(error(&format!(
+                    "has requires a label field, such as has({name}.labels.team)"
+                )));
+            }
+            check(&select.operand, scope, bound, info, depth, max_depth)?;
+        }
         Expr::List(list) => {
             for child in &list.elements {
-                check(child, allowed, bound, info, depth, max_depth)?;
+                check(child, scope, bound, info, depth, max_depth)?;
             }
         }
         Expr::Comprehension(comp) => {
@@ -439,17 +480,17 @@ fn check<'a>(
             {
                 return Err(error(&format!("macro variable `{name}` is reserved")));
             }
-            check(&comp.iter_range, allowed, bound, info, depth, max_depth)?;
-            check(&comp.accu_init, allowed, bound, info, depth, max_depth)?;
+            check(&comp.iter_range, scope, bound, info, depth, max_depth)?;
+            check(&comp.accu_init, scope, bound, info, depth, max_depth)?;
 
             let outer_scope = bound.len();
             bound.push(&comp.accu_var);
             bound.push(&comp.iter_var);
             bound.extend(comp.iter_var2.as_deref());
-            check(&comp.loop_cond, allowed, bound, info, depth, max_depth)?;
-            check(&comp.loop_step, allowed, bound, info, depth, max_depth)?;
+            check(&comp.loop_cond, scope, bound, info, depth, max_depth)?;
+            check(&comp.loop_step, scope, bound, info, depth, max_depth)?;
             bound.truncate(outer_scope + 1);
-            check(&comp.result, allowed, bound, info, depth, max_depth)?;
+            check(&comp.result, scope, bound, info, depth, max_depth)?;
             bound.truncate(outer_scope);
         }
         Expr::Map(_) | Expr::Struct(_) => {
@@ -506,15 +547,15 @@ fn check_call(call: &CallExpr, id: u64, info: &SourceInfo) -> Result<(), Selecto
     }
 }
 
-fn rewrite(node: &mut IdedExpr, allowed: &[&str]) {
-    if let Some(name) = label_variable(&node.expr, allowed) {
+fn rewrite(node: &mut IdedExpr, scope: LabelScope) {
+    if let Some(name) = label_variable(&node.expr, scope) {
         node.expr = Expr::Ident(name.into());
         return;
     }
     match &mut node.expr {
         Expr::Select(select) => {
-            let read = !select.test && label_variable(&select.operand.expr, allowed).is_some();
-            rewrite(&mut select.operand, allowed);
+            let read = !select.test && label_variable(&select.operand.expr, scope).is_some();
+            rewrite(&mut select.operand, scope);
             if read {
                 node.expr = Expr::Call(CallExpr {
                     func_name: LABEL_LOOKUP.into(),
@@ -541,15 +582,15 @@ fn rewrite(node: &mut IdedExpr, allowed: &[&str]) {
             let charge_operands = call.func_name == operators::ADD && !macro_append;
             if call.func_name == operators::INDEX
                 && let [map, _] = &call.args[..]
-                && label_variable(&map.expr, allowed).is_some()
+                && label_variable(&map.expr, scope).is_some()
             {
                 call.func_name = LABEL_LOOKUP.into();
             }
             if let Some(target) = &mut call.target {
-                rewrite(target, allowed);
+                rewrite(target, scope);
             }
             for child in &mut call.args {
-                rewrite(child, allowed);
+                rewrite(child, scope);
                 if charge_operands {
                     guard_value(child);
                 }
@@ -557,7 +598,7 @@ fn rewrite(node: &mut IdedExpr, allowed: &[&str]) {
         }
         Expr::List(list) => {
             for child in &mut list.elements {
-                rewrite(child, allowed);
+                rewrite(child, scope);
                 guard_value(child);
             }
         }
@@ -569,7 +610,7 @@ fn rewrite(node: &mut IdedExpr, allowed: &[&str]) {
                 &mut comp.loop_step,
                 &mut comp.result,
             ] {
-                rewrite(child, allowed);
+                rewrite(child, scope);
             }
             // CEL clones entries as it binds them and may reserve collection
             // space based on the range before checking the iteration budget.
