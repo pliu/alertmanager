@@ -344,6 +344,7 @@ pub fn routes(app: Arc<App>) -> HttpRouter {
         .route("/metrics", get(metrics::scrape))
         .with_state(app.clone())
         .merge(crate::api::router(app))
+        .merge(crate::ui::router())
 }
 
 async fn ready(State(app): State<Arc<App>>) -> StatusCode {

@@ -11,3 +11,4 @@ pub mod server;
 pub mod silences;
 pub mod store;
 pub mod time;
+mod ui;
