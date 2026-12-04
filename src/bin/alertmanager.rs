@@ -1,0 +1,328 @@
+use std::future::IntoFuture;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use alertmanager::config::{self, ConfigError};
+use alertmanager::server::{self, App, SHUTDOWN_GRACE};
+use alertmanager::store::{RedbStore, StoreError};
+use alertmanager::time::{SystemClock, parse_duration};
+use clap::{Parser, ValueEnum};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::oneshot;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::prelude::*;
+use url::{Host, Url};
+
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (revision ",
+    env!("ALERTMANAGER_REVISION"),
+    ")"
+);
+
+#[derive(Parser)]
+#[command(version = VERSION)]
+struct Flags {
+    #[arg(long, default_value = "alertmanager.yml")]
+    config_file: PathBuf,
+    #[arg(long, default_value = "data")]
+    data_dir: PathBuf,
+    #[arg(long, default_value = "120h", value_parser = retention)]
+    retention: Duration,
+    #[arg(long, default_value = "0.0.0.0:9093")]
+    listen_address: SocketAddr,
+    #[arg(long, value_parser = external_url)]
+    external_url: Option<Url>,
+    #[arg(long, value_enum, default_value = "info")]
+    log_level: LogLevel,
+    #[arg(long, value_enum, default_value = "text")]
+    log_format: LogFormat,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+fn retention(value: &str) -> Result<Duration, String> {
+    let duration = parse_duration(value).map_err(|error| error.to_string())?;
+    if duration.is_zero() {
+        return Err("retention must be positive".into());
+    }
+    Ok(duration)
+}
+
+fn external_url(value: &str) -> Result<Url, String> {
+    let url = Url::parse(value).map_err(|error| error.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err("expected an HTTP or HTTPS URL with a host".into());
+    }
+    Ok(url)
+}
+
+fn default_external_url(port: u16) -> Url {
+    let host = hostname::get()
+        .ok()
+        .and_then(|name| Host::parse(name.to_str()?).ok())
+        .filter(|host| !matches!(host, Host::Domain(domain) if domain.is_empty()))
+        .unwrap_or_else(|| Host::Domain("localhost".into()));
+    Url::parse(&format!("http://{host}:{port}")).expect("valid host and port")
+}
+
+fn init_logs(flags: &Flags, writer: impl for<'a> MakeWriter<'a> + Send + Sync + 'static) {
+    let level = match flags.log_level {
+        LogLevel::Debug => tracing::Level::DEBUG,
+        LogLevel::Info => tracing::Level::INFO,
+        LogLevel::Warn => tracing::Level::WARN,
+        LogLevel::Error => tracing::Level::ERROR,
+    };
+    // HTTP dependencies emit webhook destinations in connection diagnostics.
+    let targets = Targets::new()
+        .with_default(level.min(tracing::Level::WARN))
+        .with_target(env!("CARGO_CRATE_NAME"), level);
+    let logs = tracing_subscriber::fmt::layer()
+        .with_writer(writer)
+        .with_ansi(false);
+    let subscriber = tracing_subscriber::registry().with(targets);
+    match flags.log_format {
+        LogFormat::Text => subscriber.with(logs).init(),
+        LogFormat::Json => subscriber.with(logs.json()).init(),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ServerError {
+    #[error("cannot configure process signals: {0}")]
+    Signals(io::Error),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("cannot open state store: {0}")]
+    Store(#[from] StoreError),
+    #[error("cannot listen on {address}: {source}")]
+    Listen {
+        address: SocketAddr,
+        source: io::Error,
+    },
+    #[error("HTTP server failed: {0}")]
+    Http(io::Error),
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let flags = Flags::parse();
+    init_logs(&flags, io::stderr);
+    match run(flags).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(ServerError::Config(error)) => {
+            server::log_config_error("configuration startup failed", &error);
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            tracing::error!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(flags: Flags) -> Result<(), ServerError> {
+    let mut signals = signals::Signals::new().map_err(ServerError::Signals)?;
+    let config = config::load(&flags.config_file)?;
+    server::log_config_warnings(&config);
+    let store = Arc::new(RedbStore::open(&flags.data_dir)?);
+    let listen_error = |source| ServerError::Listen {
+        address: flags.listen_address,
+        source,
+    };
+    let socket = match flags.listen_address {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }
+    .map_err(listen_error)?;
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true).map_err(listen_error)?;
+    socket.bind(flags.listen_address).map_err(listen_error)?;
+    let address = socket.local_addr().map_err(listen_error)?;
+    let external_url = flags
+        .external_url
+        .unwrap_or_else(|| default_external_url(address.port()));
+    let app = Arc::new(App::new(
+        flags.config_file,
+        config,
+        store,
+        Arc::new(SystemClock),
+        external_url,
+        flags.retention,
+    )?);
+    let listener = socket.listen(1024).map_err(listen_error)?;
+    tracing::info!(%address, "HTTP server listening");
+
+    let (listening, stopped_accepting) = oneshot::channel();
+    let listener = HttpListener {
+        socket: listener,
+        _listening: listening,
+    };
+    let shutdown_app = app.clone();
+    let mut http = Box::pin(
+        axum::serve(listener, server::routes(app.clone()))
+            .with_graceful_shutdown(async move { shutdown_app.wait_for_shutdown().await })
+            .into_future(),
+    );
+    let result = tokio::select! {
+        biased;
+        result = signals.wait(&app) => result.map_err(ServerError::Signals),
+        result = &mut http => {
+            app.shutdown().await;
+            return result.map_err(ServerError::Http);
+        }
+    };
+
+    app.begin_shutdown();
+    tracing::info!("shutting down");
+    let (http_result, ()) = tokio::join!(tokio::time::timeout(SHUTDOWN_GRACE, http), async {
+        let _ = stopped_accepting.await;
+        app.shutdown().await;
+    });
+    if let Ok(result) = http_result {
+        result.map_err(ServerError::Http)?;
+    }
+    result
+}
+
+struct HttpListener {
+    socket: TcpListener,
+    // Axum drops the listener before waiting for open connections to drain.
+    _listening: oneshot::Sender<()>,
+}
+
+impl axum::serve::Listener for HttpListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        axum::serve::Listener::accept(&mut self.socket).await
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.socket.local_addr()
+    }
+}
+
+#[cfg(unix)]
+mod signals {
+    use std::sync::atomic::AtomicBool;
+
+    use signal_hook::{consts::signal, flag};
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+
+    use super::*;
+
+    pub struct Signals {
+        terminate: Signal,
+        interrupt: Signal,
+        hangup: Signal,
+    }
+
+    impl Signals {
+        pub fn new() -> io::Result<Self> {
+            // These handlers also cover the time Tokio spends joining store writes.
+            let stopping = Arc::new(AtomicBool::new(false));
+            for signo in [signal::SIGTERM, signal::SIGINT] {
+                flag::register_conditional_shutdown(signo, 1, stopping.clone())?;
+                flag::register(signo, stopping.clone())?;
+            }
+            Ok(Self {
+                terminate: signal(SignalKind::terminate())?,
+                interrupt: signal(SignalKind::interrupt())?,
+                hangup: signal(SignalKind::hangup())?,
+            })
+        }
+
+        pub async fn wait(&mut self, app: &Arc<App>) -> io::Result<()> {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = self.terminate.recv() => return Ok(()),
+                    _ = self.interrupt.recv() => return Ok(()),
+                    _ = self.hangup.recv() => {
+                        let app = app.clone();
+                        tokio::spawn(async move { let _ = app.reload().await; });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod signals {
+    use super::*;
+
+    pub struct Signals;
+
+    impl Signals {
+        pub fn new() -> io::Result<Self> {
+            Ok(Self)
+        }
+
+        pub async fn wait(&mut self, _: &Arc<App>) -> io::Result<()> {
+            tokio::signal::ctrl_c().await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use axum::http::StatusCode;
+    use axum::routing::post;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn debug_logging_omits_webhook_destination() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        init_logs(
+            &Flags::parse_from(["alertmanager", "--log-level", "debug"]),
+            log.reopen().unwrap(),
+        );
+        tracing::debug!("project debug message");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let webhook = tokio::spawn(async move {
+            let router = axum::Router::new().route("/", post(|| async { StatusCode::NO_CONTENT }));
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .post(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        webhook.abort();
+
+        let captured = fs::read_to_string(log.path()).unwrap();
+        assert!(captured.contains("DEBUG") && captured.contains("project debug message"));
+        assert!(!captured.contains(&address.to_string()), "{captured}");
+    }
+}

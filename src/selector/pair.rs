@@ -9,7 +9,7 @@ use super::{
 use crate::alerts::LabelSet;
 
 /// A CEL selector over the labels of a source alert and a target alert.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PairSelector {
     source: String,
     expression: IdedExpr,
@@ -134,7 +134,7 @@ impl VariableResolver for PairLabels<'_> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct PartialExpressions {
     source: Option<IdedExpr>,
     target: Option<IdedExpr>,

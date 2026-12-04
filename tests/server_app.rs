@@ -1,0 +1,367 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use alertmanager::alerts::{Alert, LabelSet};
+use alertmanager::config;
+use alertmanager::server::{self, App};
+use alertmanager::store::{MemoryStore, NotificationEntry, NotificationKey, Record, StateStore};
+use alertmanager::time::{SystemClock, TokioClock};
+use axum::http::StatusCode;
+use axum::routing::post;
+use axum::{Json, Router};
+use chrono::{DateTime, TimeDelta, Utc};
+use reqwest::Client;
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+use url::Url;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+const EXTERNAL_URL: &str = "http://alertmanager.example:9093/";
+
+struct HttpServer {
+    url: String,
+    task: JoinHandle<()>,
+}
+
+impl HttpServer {
+    async fn start(router: Router) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Self { url, task }
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct TestApp {
+    app: Arc<App>,
+    config_file: PathBuf,
+    _dir: TempDir,
+    webhook: HttpServer,
+    deliveries: mpsc::UnboundedReceiver<Value>,
+}
+
+impl TestApp {
+    async fn start() -> Self {
+        Self::start_with_delivery_gate(None).await
+    }
+
+    async fn start_with_delivery_gate(gate: Option<Arc<Notify>>) -> Self {
+        let (sender, deliveries) = mpsc::unbounded_channel();
+        let webhook = HttpServer::start(Router::new().route(
+            "/",
+            post(move |Json(body): Json<Value>| {
+                let sender = sender.clone();
+                let gate = gate.clone();
+                async move {
+                    sender.send(body).unwrap();
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        ))
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_file = dir.path().join("alertmanager.yml");
+        std::fs::write(&config_file, yaml(&webhook.url)).unwrap();
+        let app = Arc::new(
+            App::new(
+                config_file.clone(),
+                config::load(&config_file).unwrap(),
+                Arc::new(MemoryStore::new()),
+                Arc::new(SystemClock),
+                Url::parse(EXTERNAL_URL).unwrap(),
+                Duration::from_secs(3600),
+            )
+            .unwrap(),
+        );
+        Self {
+            app,
+            config_file,
+            _dir: dir,
+            webhook,
+            deliveries,
+        }
+    }
+
+    async fn deliver(&mut self) -> Value {
+        timeout(TEST_TIMEOUT, self.deliveries.recv())
+            .await
+            .expect("webhook delivery timed out")
+            .unwrap()
+    }
+}
+
+fn yaml(webhook: &str) -> String {
+    format!(
+        "route:\n  receiver: db\n  group_by: [alertname]\n  group_wait: 10ms\n  group_interval: 1h\n\
+         receivers:\n- name: db\n  webhook_configs:\n  - url: {webhook}\n"
+    )
+}
+
+fn firing_alert(name: &str) -> Alert {
+    let now = Utc::now();
+    Alert {
+        labels: Arc::new(LabelSet::new([("alertname".into(), name.into())].into()).unwrap()),
+        annotations: Default::default(),
+        generator_url: String::new(),
+        starts_at: now - TimeDelta::minutes(1),
+        ends_at: now + TimeDelta::hours(1),
+        ends_at_defaulted: false,
+        updated_at: now,
+        revision: 0,
+    }
+}
+
+async fn wait_for_notification_record(store: &dyn StateStore) {
+    timeout(TEST_TIMEOUT, async {
+        while store.snapshot().is_empty() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("delivery was not recorded");
+}
+
+#[tokio::test]
+async fn reload_keeps_pending_resolved_notification() {
+    let mut server = TestApp::start().await;
+    let mut alert = firing_alert("DatabaseDown");
+    server.app.ingest(vec![alert.clone()]).await.unwrap();
+    let body = server.deliver().await;
+    assert_eq!(body["status"], "firing");
+    assert_eq!(body["receiver"], "db");
+    assert_eq!(body["externalURL"], EXTERNAL_URL);
+    assert_eq!(body["alerts"][0]["labels"]["alertname"], "DatabaseDown");
+    wait_for_notification_record(&*server.app.store).await;
+
+    alert.ends_at = Utc::now() - TimeDelta::seconds(1);
+    server.app.ingest(vec![alert]).await.unwrap();
+    assert!(server.app.alerts.firing(Utc::now()).is_empty());
+    server.app.reload().await.unwrap();
+
+    let body = server.deliver().await;
+    assert_eq!(body["status"], "resolved");
+    assert_eq!(body["alerts"][0]["labels"]["alertname"], "DatabaseDown");
+    server.app.shutdown().await;
+    assert!(
+        server
+            .app
+            .ingest(vec![firing_alert("AfterShutdown")])
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_working() {
+    let mut server = TestApp::start().await;
+    let http = HttpServer::start(server::routes(server.app.clone())).await;
+    let client = Client::builder().no_proxy().build().unwrap();
+    let reload = format!("{}/-/reload", http.url);
+    server
+        .app
+        .ingest(vec![firing_alert("DatabaseDown")])
+        .await
+        .unwrap();
+    assert_eq!(server.deliver().await["status"], "firing");
+    wait_for_notification_record(&*server.app.store).await;
+
+    let original = server.app.pipeline().await;
+    assert_eq!(
+        client.post(&reload).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let reloaded = server.app.pipeline().await;
+    assert!(!Arc::ptr_eq(&original, &reloaded));
+    assert_eq!(reloaded.dispatcher.groups().len(), 1);
+    assert!(
+        timeout(Duration::from_millis(150), server.deliveries.recv())
+            .await
+            .is_err()
+    );
+
+    std::fs::write(
+        &server.config_file,
+        r#"route:
+  receiver: missing
+  group_interval: 0s
+  routes:
+  - selector: 'labels.alertname.matches("[")'
+receivers: []
+"#,
+    )
+    .unwrap();
+    let error = config::load(&server.config_file).unwrap_err();
+    let response = client.post(&reload).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.text().await.unwrap();
+    assert_eq!(body.lines().count(), error.problems.len());
+    assert!(body.contains("route.receiver: undefined receiver"));
+    assert!(body.contains("route.group_interval"));
+    assert!(body.contains("invalid regular expression"));
+    assert!(Arc::ptr_eq(&reloaded, &server.app.pipeline().await));
+
+    server
+        .app
+        .ingest(vec![firing_alert("SecondDatabaseDown")])
+        .await
+        .unwrap();
+    assert_eq!(
+        server.deliver().await["alerts"][0]["labels"]["alertname"],
+        "SecondDatabaseDown"
+    );
+    server.app.shutdown().await;
+    let response = client
+        .get(format!("{}/-/ready", http.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        client.post(&reload).send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn reload_reports_client_creation_failure_at_named_webhook() {
+    let server = TestApp::start().await;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let dir = server.config_file.parent().unwrap();
+    std::fs::write(dir.join("client.crt"), cert.cert.pem()).unwrap();
+    std::fs::write(dir.join("client.key"), key.serialize_pem()).unwrap();
+
+    let url = &server.webhook.url;
+    let mut config = yaml(url);
+    config.push_str(&format!(
+        "  - url: {url}\n    http_config:\n      tls_config:\n        cert_file: client.crt\n        key_file: client.key\n"
+    ));
+    std::fs::write(&server.config_file, config).unwrap();
+    assert!(config::load(&server.config_file).is_ok());
+    let original = server.app.pipeline().await;
+
+    let http = HttpServer::start(server::routes(server.app.clone())).await;
+    let response = Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{}/-/reload", http.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.text().await.unwrap();
+    assert_eq!(body.lines().count(), 1);
+    assert!(
+        body.starts_with(r#"receivers["db"].webhook_configs[1]: "#),
+        "{body}"
+    );
+    assert!(Arc::ptr_eq(&original, &server.app.pipeline().await));
+    server.app.shutdown().await;
+}
+
+#[tokio::test]
+async fn disconnected_reload_finishes_after_old_flush() {
+    let gate = Arc::new(Notify::new());
+    let mut server = TestApp::start_with_delivery_gate(Some(gate.clone())).await;
+    let http = HttpServer::start(server::routes(server.app.clone())).await;
+    let original = server.app.pipeline().await;
+    server
+        .app
+        .ingest(vec![firing_alert("DatabaseDown")])
+        .await
+        .unwrap();
+    assert_eq!(server.deliver().await["status"], "firing");
+
+    let mut connection = TcpStream::connect(http.url.strip_prefix("http://").unwrap())
+        .await
+        .unwrap();
+    connection
+        .write_all(b"POST /-/reload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    timeout(TEST_TIMEOUT, async {
+        // The write lock is held while the old dispatcher waits for the webhook.
+        while timeout(Duration::from_millis(20), server.app.pipeline())
+            .await
+            .is_ok()
+        {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("reload did not start");
+
+    drop(connection);
+    gate.notify_one();
+    let replacement = timeout(TEST_TIMEOUT, server.app.pipeline()).await.unwrap();
+    assert!(!Arc::ptr_eq(&original, &replacement));
+    assert_eq!(replacement.dispatcher.groups().len(), 1);
+    server.app.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
+    let now = DateTime::UNIX_EPOCH;
+    let store = Arc::new(MemoryStore::new());
+    let record = NotificationEntry {
+        key: NotificationKey {
+            group_key: "group".into(),
+            receiver: "db".into(),
+            integration: "webhook[0]".into(),
+        },
+        firing: Default::default(),
+        notified_at: now,
+        updated_at: now,
+        expires_at: now + TimeDelta::minutes(2),
+    };
+    assert!(
+        store
+            .merge(Record::Notification(record.clone()), now)
+            .await
+            .unwrap()
+    );
+    let app = App::new(
+        PathBuf::from("alertmanager.yml"),
+        config::parse(
+            "route: {receiver: db}\nreceivers: [{name: db}]",
+            std::path::Path::new("."),
+        )
+        .unwrap(),
+        store.clone(),
+        Arc::new(TokioClock::new(now)),
+        Url::parse(EXTERNAL_URL).unwrap(),
+        Duration::from_secs(3600),
+    )
+    .unwrap();
+    let mut resolved = firing_alert("DatabaseDown");
+    resolved.starts_at = now - TimeDelta::seconds(10);
+    resolved.ends_at = now;
+    let fingerprint = resolved.labels.fingerprint();
+    app.ingest(vec![resolved]).await.unwrap();
+    assert!(app.alerts.get(fingerprint).is_some());
+
+    sleep(Duration::from_secs(61)).await;
+    assert!(app.alerts.get(fingerprint).is_none());
+    assert!(store.notification(&record.key).is_some());
+
+    sleep(Duration::from_secs(14 * 60)).await;
+    assert!(store.notification(&record.key).is_none());
+    app.shutdown().await;
+}

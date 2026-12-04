@@ -266,7 +266,7 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
-fn keep_latest(alerts: &mut Alerts, alert: Arc<Alert>) {
+pub(crate) fn keep_latest(alerts: &mut Alerts, alert: Arc<Alert>) {
     let latest = alerts
         .entry(alert.labels.fingerprint())
         .or_insert_with(|| Arc::clone(&alert));

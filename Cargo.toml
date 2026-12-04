@@ -5,11 +5,14 @@ edition = "2024"
 
 [dependencies]
 async-trait = "0.1.92"
+axum = "0.8"
 base64 = "0.22"
 cel = { version = "=0.16.1", default-features = false }
 chrono = "0.4"
 chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+hostname = "0.4"
 lru = "0.16"
 rand = "0.10"
 redb = "5.0.1"
@@ -23,12 +26,15 @@ serde_yaml_ng = "0.10"
 stacker = "0.1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json"] }
 url = "2"
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4"
 
 [dev-dependencies]
 rcgen = "0.14"
 tokio = { version = "1", features = ["io-util", "net", "test-util"] }
-tracing-subscriber = "0.3"

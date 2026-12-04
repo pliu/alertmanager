@@ -5,6 +5,7 @@ pub mod dispatch;
 pub mod inhibition;
 pub mod notify;
 pub mod selector;
+pub mod server;
 pub mod silences;
 pub mod store;
 pub mod time;
