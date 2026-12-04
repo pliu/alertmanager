@@ -265,7 +265,7 @@ pub struct EvalError {
 }
 
 /// A CEL selector over the labels of one alert.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Selector {
     source: String,
     expression: IdedExpr,

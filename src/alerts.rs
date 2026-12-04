@@ -79,6 +79,10 @@ impl LabelSet {
         self.fingerprint
     }
 
+    pub(crate) fn as_map(&self) -> &BTreeMap<String, String> {
+        &self.labels
+    }
+
     pub(crate) fn label_map(&self) -> &LabelMap {
         &self.label_map
     }

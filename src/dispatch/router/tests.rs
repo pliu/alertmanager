@@ -1,0 +1,191 @@
+use std::path::Path;
+
+use super::*;
+use crate::alerts::test_support::labels;
+use crate::config;
+use crate::diagnostics::test_support::capture_logs;
+
+fn route_ids(routes: &[Arc<Route>]) -> Vec<&str> {
+    routes.iter().map(|route| route.id.as_str()).collect()
+}
+
+fn parse(yaml: &str) -> Router {
+    let config = config::parse(yaml, Path::new(".")).unwrap();
+    Router::new(&config.route)
+}
+
+#[test]
+fn finds_deepest_matches_in_order_and_respects_continue_at_each_level() {
+    let router = parse(
+        r#"
+route:
+  receiver: default
+  routes:
+    - selector: 'labels.team == "db"'
+      continue: true
+      routes:
+        - selector: 'labels.cluster == "a"'
+        - selector: 'labels.cluster != ""'
+    - selector: 'labels.team.startsWith("d")'
+      routes:
+        - selector: 'labels.cluster == "a"'
+          continue: true
+    - selector: 'labels.team.endsWith("b")'
+receivers: [{name: default}]
+"#,
+    );
+
+    assert_eq!(
+        route_ids(&router.find(&labels(&[("team", "db"), ("cluster", "a")]))),
+        [
+            r#"{}/{labels.team == "db"}/{labels.cluster == "a"}"#,
+            r#"{}/{labels.team.startsWith("d")}/{labels.cluster == "a"}"#,
+        ]
+    );
+    assert_eq!(
+        route_ids(&router.find(&labels(&[("team", "db")]))),
+        [
+            r#"{}/{labels.team == "db"}"#,
+            r#"{}/{labels.team.startsWith("d")}"#
+        ]
+    );
+    assert_eq!(route_ids(&router.find(&LabelSet::empty())), ["{}"]);
+}
+
+#[test]
+fn numbers_duplicate_selectors_per_parent_and_preserves_configured_text() {
+    let router = parse(
+        r#"
+route:
+  receiver: default
+  routes:
+    - selector: 'true'
+      continue: true
+      routes:
+        - selector: 'true'
+          continue: true
+        - selector: 'true'
+    - selector: ' true '
+      continue: true
+    - selector: 'true'
+      continue: true
+      routes:
+        - selector: 'true'
+    - selector: 'true'
+receivers: [{name: default}]
+"#,
+    );
+
+    assert_eq!(
+        route_ids(&router.find(&LabelSet::empty())),
+        [
+            "{}/{true}/{true}",
+            "{}/{true}/{true}#2",
+            "{}/{ true }",
+            "{}/{true}#2/{true}",
+            "{}/{true}#3",
+        ]
+    );
+}
+
+#[test]
+fn reports_a_failing_selector_with_its_route_id_and_tries_later_siblings() {
+    let router = parse(
+        r#"
+route:
+  receiver: default
+  routes:
+    - selector: 'int(labels.port) > 80'
+    - selector: 'has(labels.port)'
+receivers: [{name: default}]
+"#,
+    );
+    let (log, _guard) = capture_logs();
+
+    assert_eq!(
+        route_ids(&router.find(&labels(&[("port", "bad")]))),
+        ["{}/{has(labels.port)}"]
+    );
+    assert!(
+        log.text()
+            .contains(r#"kind="route" id="{}/{int(labels.port) > 80}""#)
+    );
+}
+
+#[test]
+fn uses_inherited_grouping_and_formats_the_design_keys() {
+    let router = parse(
+        r#"
+route:
+  receiver: default
+  group_by: [cluster, missing, alertname]
+  group_wait: 7s
+  group_interval: 2m
+  repeat_interval: 20m
+  routes:
+    - selector: 'labels.team == "db"'
+      mute_time_intervals: [weekends]
+      active_time_intervals: [business-hours]
+receivers: [{name: default}]
+time_intervals:
+  - name: weekends
+    time_intervals: [{weekdays: [saturday, sunday]}]
+  - name: business-hours
+    time_intervals: [{weekdays: ['monday:friday']}]
+"#,
+    );
+    let labels = labels(&[("cluster", "a"), ("team", "db"), ("alertname", "Down")]);
+    let routes = router.find(&labels);
+    let route = &routes[0];
+    assert_eq!(route.id, r#"{}/{labels.team == "db"}"#);
+    assert_eq!(route.receiver, "default");
+    assert_eq!(route.group_wait, Duration::from_secs(7));
+    assert_eq!(route.group_interval, Duration::from_secs(120));
+    assert_eq!(route.repeat_interval, Duration::from_secs(1200));
+    assert_eq!(route.mute_time_intervals, ["weekends"]);
+    assert_eq!(route.active_time_intervals, ["business-hours"]);
+    let group_labels = route.group_labels(&labels);
+    assert_eq!(
+        group_labels,
+        BTreeMap::from([
+            ("alertname".into(), "Down".into()),
+            ("cluster".into(), "a".into()),
+        ])
+    );
+    assert_eq!(
+        route.group_key(&group_labels),
+        r#"{}/{labels.team == "db"}:{alertname="Down", cluster="a"}"#
+    );
+}
+
+#[test]
+fn groups_by_all_or_no_labels_and_quotes_values_as_json() {
+    let router = parse(
+        r#"
+route:
+  receiver: default
+  group_by: ['...']
+  routes:
+    - selector: 'has(labels.ungrouped)'
+      group_by: []
+receivers: [{name: default}]
+"#,
+    );
+    let all = labels(&[("z", "last"), ("a", "quote\"\nline\\")]);
+    let routes = router.find(&all);
+    let group_labels = routes[0].group_labels(&all);
+    assert_eq!(&group_labels, all.as_map());
+    assert_eq!(
+        routes[0].group_key(&group_labels),
+        r#"{}:{a="quote\"\nline\\", z="last"}"#
+    );
+
+    let ungrouped = labels(&[("ungrouped", "yes")]);
+    let routes = router.find(&ungrouped);
+    let group_labels = routes[0].group_labels(&ungrouped);
+    assert!(group_labels.is_empty());
+    assert_eq!(
+        routes[0].group_key(&group_labels),
+        "{}/{has(labels.ungrouped)}:{}"
+    );
+}
