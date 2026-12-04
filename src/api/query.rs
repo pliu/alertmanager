@@ -54,7 +54,7 @@ impl AlertQuery {
     }
 }
 
-fn parse_bool(name: &str, value: &str) -> Result<bool, ApiError> {
+pub(super) fn parse_bool(name: &str, value: &str) -> Result<bool, ApiError> {
     value
         .parse()
         .map_err(|_| ApiError::bad_request(format!("{name}: expected true or false")))

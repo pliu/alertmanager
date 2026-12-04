@@ -1,0 +1,455 @@
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use alertmanager::store::{
+    MemoryStore, NotificationEntry, NotificationKey, Record, Silence, StateStore, StoreError,
+};
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, StatusCode};
+use axum::response::Response;
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use common::{NOW, app_and_router, decode, empty_ok, now, request};
+
+const SILENCES: &str = "/api/v2/silences";
+const SILENCE: &str = "/api/v2/silence";
+const ALERTS: &str = "/api/v2/alerts";
+const END: &str = "2026-01-01T12:00:00.000Z";
+const SELECTOR: &str = r#"labels.cluster == "a""#;
+
+fn setup(store: Arc<dyn StateStore>) -> Router {
+    let (_, router) = app_and_router(
+        "route: {receiver: db, group_wait: 1h}\nreceivers: [{name: db}]",
+        store,
+    );
+    router
+}
+
+async fn get(router: &Router, path: &str, status: StatusCode) -> Value {
+    decode(
+        request(router, Method::GET, path, None, Body::empty()).await,
+        status,
+    )
+    .await
+}
+
+async fn post(router: &Router, path: &str, body: &Value) -> Response {
+    request(
+        router,
+        Method::POST,
+        path,
+        Some("application/json"),
+        body.to_string(),
+    )
+    .await
+}
+
+async fn delete(router: &Router, path: &str) -> Response {
+    request(router, Method::DELETE, path, None, Body::empty()).await
+}
+
+fn input(ends_at: &str) -> Value {
+    json!({
+        "selector": SELECTOR,
+        "endsAt": ends_at,
+        "createdBy": "sam",
+        "comment": "Maintenance",
+    })
+}
+
+async fn set(router: &Router, body: &Value) -> Uuid {
+    let result = decode(post(router, SILENCES, body).await, StatusCode::OK).await;
+    let id = result["silenceID"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    assert_eq!(result, json!({"silenceID": id}));
+    id
+}
+
+fn returned(id: Uuid, body: &Value, starts_at: &str, updated_at: &str, state: &str) -> Value {
+    json!({
+        "id": id,
+        "selector": body["selector"],
+        "startsAt": starts_at,
+        "endsAt": body["endsAt"],
+        "createdBy": body["createdBy"],
+        "comment": body["comment"],
+        "updatedAt": updated_at,
+        "status": {"state": state},
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn creates_updates_replaces_and_ends_a_silence() {
+    let router = setup(Arc::new(MemoryStore::new()));
+    let mut body = input(END);
+    body["id"] = json!("");
+    let id = set(&router, &body).await;
+    let path = format!("{SILENCE}/{id}");
+    let initial = returned(id, &body, NOW, NOW, "active");
+    assert_eq!(get(&router, &path, StatusCode::OK).await, initial);
+    assert_eq!(
+        get(&router, SILENCES, StatusCode::OK).await,
+        json!([initial])
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let changed_at = "2026-01-01T10:00:01.000Z";
+    body["id"] = json!(id);
+    body["comment"] = json!("Extended maintenance");
+    assert_eq!(set(&router, &body).await, id);
+    assert_eq!(
+        get(&router, &path, StatusCode::OK).await,
+        returned(id, &body, NOW, changed_at, "active")
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let replaced_at = "2026-01-01T10:00:02.000Z";
+    let mut old = body.clone();
+    old["endsAt"] = json!(replaced_at);
+    body["selector"] = json!(r#"labels.cluster == "b""#);
+    let new_id = set(&router, &body).await;
+    assert_ne!(new_id, id);
+    assert_eq!(
+        get(&router, &path, StatusCode::OK).await,
+        returned(id, &old, NOW, replaced_at, "expired")
+    );
+    let new_path = format!("{SILENCE}/{new_id}");
+    assert_eq!(
+        get(&router, &new_path, StatusCode::OK).await,
+        returned(new_id, &body, replaced_at, replaced_at, "active")
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let ended_at = "2026-01-01T10:00:03.000Z";
+    empty_ok(delete(&router, &new_path).await).await;
+    body["endsAt"] = json!(ended_at);
+    let ended = returned(new_id, &body, replaced_at, ended_at, "expired");
+    assert_eq!(get(&router, &new_path, StatusCode::OK).await, ended);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    empty_ok(delete(&router, &new_path).await).await;
+    assert_eq!(get(&router, &new_path, StatusCode::OK).await, ended);
+}
+
+#[tokio::test(start_paused = true)]
+async fn creates_a_pending_silence_with_an_explicit_start() {
+    let router = setup(Arc::new(MemoryStore::new()));
+    let starts_at = "2026-01-01T11:00:00.000Z";
+    let mut body = input(END);
+    body["startsAt"] = json!(starts_at);
+
+    let id = set(&router, &body).await;
+    let path = format!("{SILENCE}/{id}");
+    assert_eq!(
+        get(&router, &path, StatusCode::OK).await,
+        returned(id, &body, starts_at, NOW, "pending")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lists_two_silences_in_each_state_in_order_and_applies_state_filters() {
+    let store = Arc::new(MemoryStore::new());
+    let now = now();
+    let mut expected = Vec::new();
+    let times = [
+        (NOW, "2026-01-01T10:02:00.000Z", "active"),
+        (NOW, "2026-01-01T10:03:00.000Z", "active"),
+        ("2026-01-01T10:02:00.000Z", END, "pending"),
+        (
+            "2026-01-01T10:03:00.000Z",
+            "2026-01-01T11:00:00.000Z",
+            "pending",
+        ),
+        (NOW, "2026-01-01T10:01:00.000Z", "expired"),
+        (NOW, "2026-01-01T10:00:30.000Z", "expired"),
+    ];
+    for (index, (start, end, state)) in times.into_iter().enumerate() {
+        let id = Uuid::from_u128((times.len() - index) as u128);
+        let ends_at = end.parse::<DateTime<Utc>>().unwrap();
+        assert!(
+            store
+                .merge(
+                    Record::Silence(Silence {
+                        id,
+                        selector: SELECTOR.into(),
+                        starts_at: start.parse().unwrap(),
+                        ends_at,
+                        created_by: "sam".into(),
+                        comment: "Maintenance".into(),
+                        updated_at: now,
+                        expires_at: ends_at + TimeDelta::hours(1),
+                    }),
+                    now,
+                )
+                .await
+                .unwrap()
+        );
+        expected.push(returned(id, &input(end), start, NOW, state));
+    }
+    let router = setup(store);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(
+        get(&router, SILENCES, StatusCode::OK).await,
+        json!(expected)
+    );
+
+    for (query, range) in [
+        ("active=true&pending=false&expired=false", 0..2),
+        ("active=false&pending=true&expired=false", 2..4),
+        ("active=false&pending=false&expired=true", 4..6),
+        ("active=false&pending=false&expired=false", 0..0),
+    ] {
+        assert_eq!(
+            get(&router, &format!("{SILENCES}?{query}"), StatusCode::OK).await,
+            json!(expected[range])
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn creating_and_ending_a_silence_changes_matching_alert_status() {
+    let router = setup(Arc::new(MemoryStore::new()));
+    empty_ok(post(&router, ALERTS, &json!([{"labels": {"cluster": "a"}}])).await).await;
+    let id = set(&router, &input(END)).await;
+
+    let alerts = get(&router, ALERTS, StatusCode::OK).await;
+    assert_eq!(alerts.as_array().unwrap().len(), 1);
+    assert_eq!(
+        alerts[0]["status"],
+        json!({"state": "suppressed", "silencedBy": [id], "inhibitedBy": [], "mutedBy": []})
+    );
+    empty_ok(delete(&router, &format!("{SILENCE}/{id}")).await).await;
+    let alerts = get(&router, ALERTS, StatusCode::OK).await;
+    assert_eq!(alerts.as_array().unwrap().len(), 1);
+    assert_eq!(
+        alerts[0]["status"],
+        json!({"state": "active", "silencedBy": [], "inhibitedBy": [], "mutedBy": []})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_invalid_silence_requests_with_specific_messages() {
+    let router = setup(Arc::new(MemoryStore::new()));
+    let invalid = [
+        (json!({"matchers": []}), "matchers"),
+        (json!({"selector": SELECTOR, "matchers": []}), "matchers"),
+        (
+            json!({"selector": SELECTOR, "status": {"state": "active"}}),
+            "status",
+        ),
+        (json!({"selector": SELECTOR, "updatedAt": NOW}), "updatedAt"),
+        (
+            json!({"selector": SELECTOR, "annotation": "typo"}),
+            "annotation",
+        ),
+        (json!({"selector": SELECTOR}), "endsAt"),
+        (json!({"startsAt": "yesterday"}), "startsAt"),
+    ];
+    for (body, field) in invalid {
+        let result = decode(
+            post(&router, SILENCES, &body).await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        let message = result.as_str().unwrap();
+        assert!(message.contains(field), "{message}");
+        if field == "matchers" {
+            assert!(
+                message.contains(r#""selector":"labels.cluster == \"a\"""#),
+                "{message}"
+            );
+        }
+    }
+
+    for (field, value, reason) in [
+        ("id", "invalid", "id: expected a UUID"),
+        ("selector", "labels.cluster ==", "selector: line "),
+        (
+            "selector",
+            "true",
+            "selector: at least one condition must require a label",
+        ),
+        (
+            "endsAt",
+            NOW,
+            "ends_at must be after starts_at and in the future",
+        ),
+        ("createdBy", " ", "created_by must not be empty"),
+        ("comment", "", "comment must not be empty"),
+    ] {
+        let mut body = input(END);
+        body[field] = json!(value);
+        let result = decode(
+            post(&router, SILENCES, &body).await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert!(result.as_str().unwrap().starts_with(reason), "{result}");
+    }
+    assert_eq!(get(&router, SILENCES, StatusCode::OK).await, json!([]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_invalid_paths_queries_and_missing_silences() {
+    let router = setup(Arc::new(MemoryStore::new()));
+    for id in ["not-a-uuid", "%FF"] {
+        let path = format!("{SILENCE}/{id}");
+        let expected = json!("id: expected a UUID");
+        assert_eq!(get(&router, &path, StatusCode::BAD_REQUEST).await, expected);
+        assert_eq!(
+            decode(delete(&router, &path).await, StatusCode::BAD_REQUEST).await,
+            expected
+        );
+    }
+
+    let id = Uuid::nil();
+    let path = format!("{SILENCE}/{id}");
+    let mut body = input(END);
+    body["id"] = json!(id);
+    let expected = json!("silence not found");
+    assert_eq!(get(&router, &path, StatusCode::NOT_FOUND).await, expected);
+    assert_eq!(
+        decode(delete(&router, &path).await, StatusCode::NOT_FOUND).await,
+        expected
+    );
+    assert_eq!(
+        decode(post(&router, SILENCES, &body).await, StatusCode::NOT_FOUND).await,
+        expected
+    );
+
+    for flag in ["active", "pending", "expired"] {
+        assert_eq!(
+            get(
+                &router,
+                &format!("{SILENCES}?{flag}=yes"),
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            json!(format!("{flag}: expected true or false"))
+        );
+    }
+    for query in ["filter", "filter=labels.cluster%20%3D%3D%20%22a%22"] {
+        let result = get(
+            &router,
+            &format!("{SILENCES}?{query}"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(
+            result,
+            json!("filter: matcher comparisons are unavailable for CEL silence selectors")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_malformed_json_wrong_media_types_and_oversized_bodies() {
+    let router = setup(Arc::new(MemoryStore::new()));
+    for (content_type, body, status) in [
+        (Some("application/json"), "{", StatusCode::BAD_REQUEST),
+        (Some("application/json"), "[]", StatusCode::BAD_REQUEST),
+        (None, "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        (
+            Some("application/other+json"),
+            "{}",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+    ] {
+        let response = request(&router, Method::POST, SILENCES, content_type, body).await;
+        assert!(decode(response, status).await.is_string());
+    }
+    let response = request(
+        &router,
+        Method::POST,
+        SILENCES,
+        Some("application/json"),
+        vec![b' '; 10 * 1024 * 1024 + 1],
+    )
+    .await;
+    assert_eq!(
+        decode(response, StatusCode::PAYLOAD_TOO_LARGE).await,
+        json!("body exceeds 10 MiB")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_silence_writes_return_generic_server_errors() {
+    let store = Arc::new(FailingStore::default());
+    let router = setup(store.clone());
+    let body = input(END);
+    let id = set(&router, &body).await;
+    let path = format!("{SILENCE}/{id}");
+    store.fail.store(true, Ordering::Relaxed);
+
+    let expected = json!("internal server error");
+    assert_eq!(
+        decode(
+            post(&router, SILENCES, &body).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        )
+        .await,
+        expected
+    );
+    assert_eq!(
+        decode(
+            delete(&router, &path).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        )
+        .await,
+        expected
+    );
+    assert_eq!(
+        get(&router, SILENCES, StatusCode::OK).await,
+        json!([returned(id, &body, NOW, NOW, "active")])
+    );
+}
+
+#[derive(Default)]
+struct FailingStore {
+    inner: MemoryStore,
+    fail: AtomicBool,
+}
+
+#[async_trait]
+impl StateStore for FailingStore {
+    fn silence(&self, id: Uuid) -> Option<Arc<Silence>> {
+        self.inner.silence(id)
+    }
+
+    fn silences(&self) -> Vec<Arc<Silence>> {
+        self.inner.silences()
+    }
+
+    fn silence_revision(&self) -> u64 {
+        self.inner.silence_revision()
+    }
+
+    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
+        self.inner.notification(key)
+    }
+
+    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        if self.fail.load(Ordering::Relaxed) {
+            Err(StoreError::Io("private store error details".into()))
+        } else {
+            self.inner.merge(record, now).await
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Record> {
+        self.inner.snapshot()
+    }
+
+    async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
+        self.inner.purge(now).await
+    }
+}

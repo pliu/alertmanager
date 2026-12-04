@@ -140,10 +140,10 @@ impl Inner {
         };
 
         let selector = Selector::compile(&input.selector)
-            .map_err(|error| SilenceError::Invalid(error.to_string()))?;
+            .map_err(|error| SilenceError::Invalid(format!("selector: {error}")))?;
         if selector.matches(&LabelSet::empty()).unwrap_or(false) {
             return Err(SilenceError::Invalid(
-                "at least one condition must require a label".into(),
+                "selector: at least one condition must require a label".into(),
             ));
         }
         if input.created_by.trim().is_empty() {

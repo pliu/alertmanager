@@ -1,23 +1,23 @@
-use std::path::Path;
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use alertmanager::alerts::LabelSet;
-use alertmanager::server::{self, App};
+use alertmanager::server::App;
 use alertmanager::silences::SilenceInput;
 use alertmanager::store::MemoryStore;
-use alertmanager::time::TokioClock;
 use axum::Router;
-use axum::body::{Body, to_bytes};
-use axum::http::{Method, Request, StatusCode, header::CONTENT_TYPE};
+use axum::body::Body;
+use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
-use tower::ServiceExt;
+
+use common::{NOW, app_and_router, decode, empty_ok, now, request};
 
 const ALERTS: &str = "/api/v2/alerts";
 const GROUPS: &str = "/api/v2/alerts/groups";
-const NOW: &str = "2026-01-01T10:00:00.000Z";
 const DEFAULT_END: &str = "2026-01-01T10:07:00.000Z";
 const BASIC: &str = r#"
 global: {resolve_timeout: 7m}
@@ -25,53 +25,12 @@ route: {receiver: db, group_by: [alertname], group_wait: 1h}
 receivers: [{name: db}]
 "#;
 
-fn now() -> DateTime<Utc> {
-    NOW.parse().unwrap()
-}
-
 fn setup(yaml: &str) -> (Arc<App>, Router) {
-    let app = Arc::new(
-        App::new(
-            "alertmanager.yml".into(),
-            alertmanager::config::parse(yaml, Path::new(".")).unwrap(),
-            Arc::new(MemoryStore::new()),
-            Arc::new(TokioClock::new(now())),
-            "http://localhost:9093".parse().unwrap(),
-            Duration::from_secs(3600),
-        )
-        .unwrap(),
-    );
-    let router = server::routes(app.clone());
-    (app, router)
-}
-
-async fn request(
-    router: &Router,
-    method: Method,
-    path: &str,
-    content_type: Option<&str>,
-    body: impl Into<Body>,
-) -> Response {
-    let mut request = Request::builder().method(method).uri(path);
-    if let Some(content_type) = content_type {
-        request = request.header(CONTENT_TYPE, content_type);
-    }
-    router
-        .clone()
-        .oneshot(request.body(body.into()).unwrap())
-        .await
-        .unwrap()
+    app_and_router(yaml, Arc::new(MemoryStore::new()))
 }
 
 async fn post(router: &Router, body: impl Into<Body>) -> Response {
     request(router, Method::POST, ALERTS, Some("application/json"), body).await
-}
-
-async fn decode(response: Response, status: StatusCode) -> Value {
-    assert_eq!(response.status(), status);
-    assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    serde_json::from_slice(&body).unwrap()
 }
 
 async fn get(router: &Router, path: &str, params: &[(&str, &str)], status: StatusCode) -> Value {
@@ -84,16 +43,6 @@ async fn get(router: &Router, path: &str, params: &[(&str, &str)], status: Statu
         status,
     )
     .await
-}
-
-async fn success(response: Response) {
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(
-        to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .is_empty()
-    );
 }
 
 fn fingerprint(labels: &Value) -> String {
@@ -147,7 +96,7 @@ route:
 receivers: [{name: web}, {name: db}, {name: unused}]
 "#,
     );
-    success(
+    empty_ok(
         request(
             &router,
             Method::POST,
@@ -293,7 +242,7 @@ async fn applies_every_time_default_with_missing_null_and_go_zero_times() {
             input
         })
         .collect();
-    success(post(&router, json!(inputs).to_string()).await).await;
+    empty_ok(post(&router, json!(inputs).to_string()).await).await;
     for (index, (_, _, start, end, defaulted)) in cases.into_iter().enumerate() {
         let labels = LabelSet::new([("alertname".into(), index.to_string())].into()).unwrap();
         let stored = app.alerts.get(labels.fingerprint()).unwrap();
@@ -313,7 +262,7 @@ async fn applies_every_time_default_with_missing_null_and_go_zero_times() {
 #[tokio::test(start_paused = true)]
 async fn truncates_received_times_before_validation_and_storage() {
     let (app, router) = setup(BASIC);
-    success(
+    empty_ok(
         post(
             &router,
             r#"[{"labels":{"alertname":"MillisecondBoundary"},
@@ -382,7 +331,7 @@ async fn rejects_bad_elements_individually_and_never_stores_a_malformed_document
         let error = decode(post(&router, invalid).await, StatusCode::BAD_REQUEST).await;
         assert!(error.as_str().unwrap().contains("invalid alert array"));
     }
-    success(post(&router, "[]").await).await;
+    empty_ok(post(&router, "[]").await).await;
     assert_eq!(app.alerts.fingerprints().len(), 2);
     assert_eq!(
         get(&router, ALERTS, &[], StatusCode::OK).await,
@@ -438,7 +387,7 @@ time_intervals:
         .iter()
         .map(|&(name, bucket)| json!({"labels":labels(name, bucket)}))
         .collect();
-    success(post(&router, json!(input).to_string()).await).await;
+    empty_ok(post(&router, json!(input).to_string()).await).await;
 
     let [source, mut inhibited, mut silenced, timed, plain] =
         alerts.map(|(name, bucket)| alert(labels(name, bucket), json!([{"name":"db"}])));
@@ -648,7 +597,7 @@ async fn invalid_queries_and_http_errors_use_json_strings() {
 
     let mut exact_limit = Vec::from(b"[]");
     exact_limit.resize(10 * 1024 * 1024, b' ');
-    success(post(&router, exact_limit.clone()).await).await;
+    empty_ok(post(&router, exact_limit.clone()).await).await;
     // Exercise the limit while streaming without a declared Content-Length.
     let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(exact_limit), Ok(vec![b' '])]);
     assert!(

@@ -2,9 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
-use axum::body::Bytes;
-use axum::extract::{FromRequest, RawQuery, Request, State};
-use axum::http::{StatusCode, header::CONTENT_TYPE};
+use axum::extract::{RawQuery, Request, State};
+use axum::http::StatusCode;
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -18,6 +17,7 @@ use crate::time::rfc3339_millis;
 
 use super::error::ApiError;
 use super::query::AlertQuery;
+use super::{Timestamp, read_json_body};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,9 +76,6 @@ impl AlertInput {
 fn given_time<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<DateTime<Utc>>, D::Error> {
-    #[derive(Deserialize)]
-    struct Timestamp(#[serde(with = "rfc3339_millis")] DateTime<Utc>);
-
     Ok(Option::<Timestamp>::deserialize(deserializer)?
         .map(|timestamp| timestamp.0)
         .filter(|time| time.year() != 1))
@@ -91,28 +88,7 @@ pub(super) async fn receive(
     if !app.is_ready() {
         return Err(ApiError::shutting_down());
     }
-    let media_type = request
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<mime::Mime>().ok());
-    if !media_type.is_some_and(|media_type| {
-        media_type.type_() == mime::APPLICATION
-            && media_type.subtype() == mime::JSON
-            && media_type.suffix().is_none()
-    }) {
-        return Err(ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "expected Content-Type: application/json",
-        ));
-    }
-    let body = Bytes::from_request(request, &app).await.map_err(|error| {
-        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "body exceeds 10 MiB")
-        } else {
-            ApiError::bad_request("could not read request body")
-        }
-    })?;
+    let body = read_json_body(request).await?;
     let raw_alerts: Vec<&RawValue> = serde_json::from_slice(&body)
         .map_err(|error| ApiError::bad_request(format!("invalid alert array: {error}")))?;
     let inputs: Vec<_> = raw_alerts.into_iter().map(AlertInput::parse).collect();
