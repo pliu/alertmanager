@@ -19,12 +19,12 @@ serde_yaml_ng = "0.10"
 stacker = "0.1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 url = "2"
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
 
 [dev-dependencies]
 rcgen = "0.14"
-tokio = { version = "1", features = ["macros", "rt", "test-util"] }
+tokio = { version = "1", features = ["test-util"] }
 tracing-subscriber = "0.3"
