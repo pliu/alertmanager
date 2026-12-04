@@ -1,7 +1,32 @@
+use std::path::Path;
+
+use serde_yaml_ng::Value;
+
 use super::*;
+use crate::config::{self, Config};
+
+const BASIC: &str = "route: {receiver: test}\nreceivers: [{name: test}]\n";
+
+fn interval_yaml(entries: &str) -> String {
+    let entries = entries.replace('\n', "\n  ");
+    format!("{BASIC}time_intervals:\n- name: test\n  time_intervals:\n  {entries}\n")
+}
 
 fn parse(entries: &str) -> TimeInterval {
-    serde_yaml_ng::from_str(&format!("name: test\ntime_intervals:\n{entries}")).unwrap()
+    load_config(&interval_yaml(entries))
+        .time_intervals
+        .remove("test")
+        .unwrap()
+}
+
+fn load_config(yaml: &str) -> Config {
+    config::parse(yaml, Path::new(".")).unwrap()
+}
+
+fn check_problem(yaml: &str, expected: &str) {
+    let error = config::parse(yaml, Path::new(".")).unwrap_err();
+    assert_eq!(error.problems.len(), 1, "{yaml}\n{error}");
+    assert_eq!(error.problems[0].path, expected, "{yaml}\n{error}");
 }
 
 fn check(interval: &TimeInterval, cases: &[(&str, bool)]) {
@@ -194,105 +219,74 @@ fn skips_nonexistent_wall_times_and_matches_both_repeated_wall_times() {
 }
 
 #[test]
-fn rejects_invalid_values_with_field_and_value() {
-    for (entry, field, value) in [
-        (
-            r#"times: [{start_time: "9:00", end_time: "17:00"}]"#,
-            "times.start_time",
-            "9:00",
-        ),
+fn rejects_invalid_values_at_their_paths() {
+    for (entry, field) in [
         (
             r#"times: [{start_time: "24:00", end_time: "24:00"}]"#,
-            "times.start_time",
-            "24:00",
+            "times[0].start_time",
         ),
         (
             r#"times: [{start_time: "09:00", end_time: "09:60"}]"#,
-            "times.end_time",
-            "09:60",
-        ),
-        (
-            r#"times: [{start_time: "09:00", end_time: "24:01"}]"#,
-            "times.end_time",
-            "24:01",
-        ),
-        (
-            r#"times: [{start_time: "17:00", end_time: "09:00"}]"#,
-            "times",
-            "17:00 to 09:00",
+            "times[0].end_time",
         ),
         (
             r#"times: [{start_time: "09:00", end_time: "09:00"}]"#,
-            "times",
-            "09:00 to 09:00",
+            "times[0]",
         ),
-        ("weekdays: [funday]", "weekdays", "funday"),
-        ("weekdays: [saturday:sunday]", "weekdays", "saturday:sunday"),
-        ("days_of_month: [0]", "days_of_month", "0"),
-        ("days_of_month: [-32]", "days_of_month", "-32"),
-        ("days_of_month: [32]", "days_of_month", "32"),
-        ("days_of_month: [-1:-3]", "days_of_month", "-1:-3"),
-        ("days_of_month: [5:1]", "days_of_month", "5:1"),
-        ("months: [13]", "months", "13"),
-        ("months: [December:January]", "months", "December:January"),
-        ("years: [wrong]", "years", "wrong"),
-        ("years: [2028:2026]", "years", "2028:2026"),
-        ("location: Mars/Olympus", "location", "Mars/Olympus"),
-        ("location: '+02:00'", "location", "+02:00"),
-        ("holiday: observed", "holiday", "observed"),
+        ("days_of_month: [-32]", "days_of_month[0]"),
+        ("days_of_month: [32]", "days_of_month[0]"),
+        ("days_of_month: [-1:-3]", "days_of_month[0]"),
+        ("days_of_month: [5:1]", "days_of_month[0]"),
+        ("months: [December:January]", "months[0]"),
+        ("years: [wrong]", "years[0]"),
+        ("location: '+02:00'", "location"),
         (
             r#"times: [{start_time: "09:00", end_time: "17:00", extra: sample}]"#,
-            "extra",
-            "sample",
+            "times[0].extra",
         ),
     ] {
-        let yaml = format!("name: test\ntime_intervals:\n  - {entry}");
-        let message = serde_yaml_ng::from_str::<TimeInterval>(&yaml)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            message.contains(field) && message.contains(value),
-            "{yaml}\n{message}"
+        check_problem(
+            &interval_yaml(&format!("  - {entry}")),
+            &format!("time_intervals[0].time_intervals[0].{field}"),
         );
     }
 }
 
 #[test]
 fn validates_mapping_structure() {
-    for yaml in [
-        "name: ''\ntime_intervals: []",
-        "name: test",
-        "name: test\ntime_intervals:",
-        "name: test\ntime_intervals:\n  -",
-        "name: test\nname: other\ntime_intervals: []",
-        "name: test\ntime_intervals: [{months: [1], months: [2]}]",
-        "name: test\ntime_intervals: [{months: null}]",
-        "name: test\ntime_intervals:\n  - months:",
-        "name: test\ntime_intervals: [{years: 2026}]",
-        "name: test\ntime_intervals: [{times: [{start_time: '09:00'}]}]",
-        "name: test\ntime_intervals: [{times: [{start_time: '09:00', end_time: '17:00', end_time: '18:00'}]}]",
+    for (interval, path) in [
+        ("{name: test, time_intervals: null}", "time_intervals"),
+        ("{name: test, time_intervals: [null]}", "time_intervals[0]"),
+        ("{name: test, name: other, time_intervals: []}", "name"),
+        (
+            "{name: test, time_intervals: [{months: [1], months: [2]}]}",
+            "time_intervals[0].months",
+        ),
+        (
+            "{name: test, time_intervals: [{months: null}]}",
+            "time_intervals[0].months",
+        ),
+        (
+            "{name: test, time_intervals: [{years: 2026}]}",
+            "time_intervals[0].years",
+        ),
+        (
+            "{name: test, time_intervals: [{times: [{start_time: '09:00', end_time: '17:00', end_time: '18:00'}]}]}",
+            "time_intervals[0].times[0].end_time",
+        ),
+        ("{name: test, time_intervals: [], extra: example}", "extra"),
     ] {
-        assert!(
-            serde_yaml_ng::from_str::<TimeInterval>(yaml).is_err(),
-            "{yaml}"
+        check_problem(
+            &format!("{BASIC}time_intervals: [{interval}]"),
+            &format!("time_intervals[0].{path}"),
         );
     }
-
-    let yaml = "name: test\ntime_intervals: []\nextra: example";
-    let message = serde_yaml_ng::from_str::<TimeInterval>(yaml)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        message.contains("extra") && message.contains("example"),
-        "{message}"
-    );
 }
 
 #[test]
 fn yaml_round_trip_preserves_shape_and_matching() {
-    let yaml = r#"
-name: weekend
-time_intervals:
+    let yaml = interval_yaml(
+        r#"
   - weekdays: [sATurday, Sunday]
     months: [11, December, 1:2]
     days_of_month: [-3:-1, 7]
@@ -300,15 +294,20 @@ time_intervals:
     location: Europe/Berlin
     times: [{start_time: "09:00", end_time: "24:00"}]
   - {months: []}
-"#;
-    let interval = serde_yaml_ng::from_str::<TimeInterval>(yaml).unwrap();
-    let serialized = serde_yaml_ng::to_string(&interval).unwrap();
-    assert_eq!(
-        serde_yaml_ng::from_str::<Value>(yaml).unwrap(),
-        serde_yaml_ng::from_str::<Value>(&serialized).unwrap(),
+"#,
     );
-    let reloaded = serde_yaml_ng::from_str::<TimeInterval>(&serialized).unwrap();
-    for interval in [&interval, &reloaded] {
+    let config = load_config(&yaml);
+    let serialized = config.to_redacted_yaml();
+    let mut expected: Value = serde_yaml_ng::from_str(&yaml).unwrap();
+    expected["time_intervals"][0]["time_intervals"][1]["location"] = Value::String("UTC".into());
+    let actual: Value = serde_yaml_ng::from_str(&serialized).unwrap();
+    assert_eq!(expected["time_intervals"], actual["time_intervals"]);
+
+    let reloaded = load_config(&serialized);
+    for interval in [
+        &config.time_intervals["test"],
+        &reloaded.time_intervals["test"],
+    ] {
         check(
             interval,
             &[

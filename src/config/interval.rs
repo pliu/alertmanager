@@ -1,17 +1,13 @@
-use std::{
-    collections::BTreeMap,
-    ops::{Range, RangeInclusive},
-};
+use std::ops::{Range, RangeInclusive};
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use chrono_tz::Tz;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_yaml_ng::Value;
-use thiserror::Error;
+use serde::{Serialize, Serializer};
+
+use super::{Validation, yaml::Node};
 
 /// A named union of local-time calendar entries.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "NamedInterval")]
+#[derive(Clone, Debug, Serialize)]
 pub struct TimeInterval {
     name: String,
     time_intervals: Vec<Entry>,
@@ -22,36 +18,24 @@ impl TimeInterval {
         &self.name
     }
 
+    pub(super) fn compile(name: String, entries: &Node<'_>, validation: &mut Validation) -> Self {
+        let time_intervals = entries
+            .items()
+            .map(|entry| {
+                let yaml = EntryYaml::from_node(&entry);
+                Entry::compile(yaml, |path, reason| {
+                    validation.problem(entry.field(path), reason);
+                })
+            })
+            .collect();
+        Self {
+            name,
+            time_intervals,
+        }
+    }
+
     pub fn contains(&self, at: DateTime<Utc>) -> bool {
         self.time_intervals.iter().any(|entry| entry.contains(at))
-    }
-}
-
-#[derive(Deserialize)]
-struct NamedInterval {
-    name: String,
-    #[serde(deserialize_with = "non_null")]
-    time_intervals: Vec<Entry>,
-    #[serde(flatten)]
-    unknown: BTreeMap<String, Value>,
-}
-
-impl TryFrom<NamedInterval> for TimeInterval {
-    type Error = IntervalError;
-
-    fn try_from(raw: NamedInterval) -> Result<Self, Self::Error> {
-        reject_unknown(&raw.unknown)?;
-        if raw.name.is_empty() {
-            return Err(IntervalError::Invalid {
-                field: "name",
-                value: raw.name,
-                reason: "expected a nonempty name",
-            });
-        }
-        Ok(Self {
-            name: raw.name,
-            time_intervals: raw.time_intervals,
-        })
     }
 }
 
@@ -97,65 +81,51 @@ fn matches_field<T>(field: &Option<Vec<T>>, matches: impl FnMut(&T) -> bool) -> 
 
 // Keep the original scalar spellings and omitted fields for YAML serialization.
 // Matching uses only the parsed ranges and time zone.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct EntryYaml {
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     times: Option<Vec<TimeRangeYaml>>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     weekdays: Option<Vec<RangeYaml>>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     days_of_month: Option<Vec<RangeYaml>>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     months: Option<Vec<RangeYaml>>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     years: Option<Vec<RangeYaml>>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    location: Option<String>,
-    #[serde(flatten, skip_serializing)]
-    unknown: BTreeMap<String, Value>,
+    location: String,
 }
 
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    non_null(deserializer).map(Some)
-}
-
-fn non_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<T, D::Error> {
-    Option::<T>::deserialize(deserializer)?
-        .ok_or_else(|| serde::de::Error::custom("expected a non-null value"))
-}
-
-impl<'de> Deserialize<'de> for Entry {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let yaml: EntryYaml = non_null(deserializer)?;
-        Self::try_from(yaml).map_err(serde::de::Error::custom)
+impl EntryYaml {
+    fn from_node(entry: &Node<'_>) -> Self {
+        let ranges = |key| {
+            entry.get(key).map(|list| {
+                list.items()
+                    .map(|node| {
+                        if let Some(number) = node.value.as_i64() {
+                            RangeYaml::Number(number)
+                        } else {
+                            RangeYaml::Text(node.value.as_str().unwrap().to_owned())
+                        }
+                    })
+                    .collect()
+            })
+        };
+        Self {
+            times: entry.get("times").map(|list| {
+                list.items()
+                    .map(|range| TimeRangeYaml {
+                        start_time: range.text("start_time").map(str::to_owned),
+                        end_time: range.text("end_time").map(str::to_owned),
+                    })
+                    .collect()
+            }),
+            weekdays: ranges("weekdays"),
+            days_of_month: ranges("days_of_month"),
+            months: ranges("months"),
+            years: ranges("years"),
+            location: entry.text("location").unwrap_or("UTC").to_owned(),
+        }
     }
 }
 
@@ -165,32 +135,46 @@ impl Serialize for Entry {
     }
 }
 
-impl TryFrom<EntryYaml> for Entry {
-    type Error = IntervalError;
-
-    fn try_from(yaml: EntryYaml) -> Result<Self, Self::Error> {
-        reject_unknown(&yaml.unknown)?;
-        let location = yaml.location.as_deref().unwrap_or("UTC");
-        let location = location.parse().map_err(|_| IntervalError::Invalid {
-            field: "location",
-            value: location.into(),
-            reason: "expected an IANA time zone name",
-        })?;
-        let times = parse_field(&yaml.times, TimeRangeYaml::parse)?;
-        let weekdays = parse_field(&yaml.weekdays, |range| {
-            range.parse("weekdays", |value| named_index(&WEEKDAYS, value), false)
-        })?;
-        let days_of_month = parse_field(&yaml.days_of_month, |range| {
-            range.parse("days_of_month", parse_day, true)
-        })?;
-        let months = parse_field(&yaml.months, |range| {
-            range.parse("months", parse_month, false)
-        })?;
-        let years = parse_field(&yaml.years, |range| {
-            range.parse("years", |value| value.parse().ok(), false)
-        })?;
-
-        Ok(Self {
+impl Entry {
+    fn compile(yaml: EntryYaml, mut report: impl FnMut(&str, &'static str)) -> Self {
+        let location = yaml.location.parse().unwrap_or_else(|_| {
+            report("location", "expected an IANA time zone name");
+            chrono_tz::UTC
+        });
+        let times = yaml.times.as_ref().map(|ranges| {
+            ranges
+                .iter()
+                .enumerate()
+                .filter_map(|(index, range)| {
+                    range.parse(|field, reason| {
+                        report(&format!("times[{index}]{field}"), reason);
+                    })
+                })
+                .collect()
+        });
+        let weekdays = parse_field(
+            &yaml.weekdays,
+            "weekdays",
+            |value| named_index(&WEEKDAYS, value),
+            false,
+            &mut report,
+        );
+        let days_of_month = parse_field(
+            &yaml.days_of_month,
+            "days_of_month",
+            parse_day,
+            true,
+            &mut report,
+        );
+        let months = parse_field(&yaml.months, "months", parse_month, false, &mut report);
+        let years = parse_field(
+            &yaml.years,
+            "years",
+            |value| value.parse().ok(),
+            false,
+            &mut report,
+        );
+        Self {
             yaml,
             location,
             times,
@@ -198,51 +182,64 @@ impl TryFrom<EntryYaml> for Entry {
             days_of_month,
             months,
             years,
-        })
+        }
     }
 }
 
-fn parse_field<T, U>(
-    field: &Option<Vec<T>>,
-    parse: impl FnMut(&T) -> Result<U, IntervalError>,
-) -> Result<Option<Vec<U>>, IntervalError> {
-    field
-        .as_ref()
-        .map(|values| values.iter().map(parse).collect())
-        .transpose()
+fn parse_field(
+    field: &Option<Vec<RangeYaml>>,
+    name: &'static str,
+    parse_bound: impl Fn(&str) -> Option<i32>,
+    allow_mixed_signs: bool,
+    report: &mut impl FnMut(&str, &'static str),
+) -> Option<Vec<RangeInclusive<i32>>> {
+    field.as_ref().map(|values| {
+        values
+            .iter()
+            .enumerate()
+            .filter_map(
+                |(index, value)| match value.parse(&parse_bound, allow_mixed_signs) {
+                    Ok(range) => Some(range),
+                    Err(reason) => {
+                        report(&format!("{name}[{index}]"), reason);
+                        None
+                    }
+                },
+            )
+            .collect()
+    })
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct TimeRangeYaml {
-    start_time: String,
-    end_time: String,
-    #[serde(flatten, skip_serializing)]
-    unknown: BTreeMap<String, Value>,
+    start_time: Option<String>,
+    end_time: Option<String>,
 }
 
 impl TimeRangeYaml {
-    fn parse(&self) -> Result<Range<u32>, IntervalError> {
-        reject_unknown(&self.unknown)?;
-        let start =
-            parse_minute(&self.start_time, false).ok_or_else(|| IntervalError::Invalid {
-                field: "times.start_time",
-                value: self.start_time.clone(),
-                reason: "expected HH:MM from 00:00 through 23:59",
-            })?;
-        let end = parse_minute(&self.end_time, true).ok_or_else(|| IntervalError::Invalid {
-            field: "times.end_time",
-            value: self.end_time.clone(),
-            reason: "expected HH:MM from 00:00 through 24:00",
-        })?;
+    fn parse(&self, mut report: impl FnMut(&str, &'static str)) -> Option<Range<u32>> {
+        let start = checked_minute(self.start_time.as_deref(), false)
+            .map_err(|reason| report(".start_time", reason))
+            .ok();
+        let end = checked_minute(self.end_time.as_deref(), true)
+            .map_err(|reason| report(".end_time", reason))
+            .ok();
+        let (start, end) = (start?, end?);
         if start >= end {
-            return Err(IntervalError::Invalid {
-                field: "times",
-                value: format!("{} to {}", self.start_time, self.end_time),
-                reason: "start_time must be before end_time",
-            });
+            report("", "start_time must be before end_time");
+            return None;
         }
-        Ok(start..end)
+        Some(start..end)
     }
+}
+
+fn checked_minute(value: Option<&str>, end: bool) -> Result<u32, &'static str> {
+    let value = value.ok_or("required field")?;
+    parse_minute(value, end).ok_or(if end {
+        "expected HH:MM from 00:00 through 24:00"
+    } else {
+        "expected HH:MM from 00:00 through 23:59"
+    })
 }
 
 fn parse_minute(value: &str, end: bool) -> Option<u32> {
@@ -261,7 +258,7 @@ fn parse_minute(value: &str, end: bool) -> Option<u32> {
     ((hour < 24 && minute < 60) || (end && hour == 24 && minute == 0)).then_some(hour * 60 + minute)
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 enum RangeYaml {
     Number(i64),
@@ -271,24 +268,22 @@ enum RangeYaml {
 impl RangeYaml {
     fn parse(
         &self,
-        field: &'static str,
         parse_bound: impl Fn(&str) -> Option<i32>,
         allow_mixed_signs: bool,
-    ) -> Result<RangeInclusive<i32>, IntervalError> {
+    ) -> Result<RangeInclusive<i32>, &'static str> {
+        let number;
         let value = match self {
-            Self::Number(number) => number.to_string(),
-            Self::Text(text) => text.clone(),
+            Self::Number(value) => {
+                number = value.to_string();
+                number.as_str()
+            }
+            Self::Text(text) => text.as_str(),
         };
-        let invalid = |reason| IntervalError::Invalid {
-            field,
-            value: value.clone(),
-            reason,
-        };
-        let (start, end) = value.split_once(':').unwrap_or((&value, &value));
-        let start = parse_bound(start).ok_or_else(|| invalid("invalid range bound"))?;
-        let end = parse_bound(end).ok_or_else(|| invalid("invalid range bound"))?;
+        let (start, end) = value.split_once(':').unwrap_or((value, value));
+        let start = parse_bound(start).ok_or("invalid range bound")?;
+        let end = parse_bound(end).ok_or("invalid range bound")?;
         if start > end && !(allow_mixed_signs && start.signum() != end.signum()) {
-            return Err(invalid("range start is after its end"));
+            return Err("range start is after its end");
         }
         Ok(start..=end)
     }
@@ -336,28 +331,6 @@ fn parse_day(value: &str) -> Option<i32> {
         .parse::<i32>()
         .ok()
         .filter(|day| *day != 0 && (-31..=31).contains(day))
-}
-
-#[derive(Debug, Error)]
-enum IntervalError {
-    #[error("invalid {field} value {value:?}: {reason}")]
-    Invalid {
-        field: &'static str,
-        value: String,
-        reason: &'static str,
-    },
-    #[error("unknown field {field:?} with value {value:?}")]
-    Unknown { field: String, value: Value },
-}
-
-fn reject_unknown(unknown: &BTreeMap<String, Value>) -> Result<(), IntervalError> {
-    if let Some((field, value)) = unknown.first_key_value() {
-        return Err(IntervalError::Unknown {
-            field: field.clone(),
-            value: value.clone(),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]

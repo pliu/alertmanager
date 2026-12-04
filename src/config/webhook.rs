@@ -1,0 +1,385 @@
+use std::{
+    fmt, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use rustls::{
+    RootCertStore,
+    crypto::ring::sign::any_supported_type,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+};
+use serde::{Serialize, Serializer};
+use url::Url;
+
+use super::{Validation, serialize_duration, yaml::Node};
+
+const REDACTED: &str = "<secret>";
+
+#[derive(Clone)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED)
+    }
+}
+
+impl fmt::Display for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED)
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(REDACTED)
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct WebhookConfig {
+    #[serde(flatten)]
+    url: SecretSource,
+    pub send_resolved: bool,
+    pub max_alerts: usize,
+    #[serde(serialize_with = "serialize_duration")]
+    pub timeout: Duration,
+    pub http_config: HttpConfig,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct HttpConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<Authorization>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basic_auth: Option<BasicAuth>,
+    pub tls_config: TlsConfig,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Authorization {
+    #[serde(rename = "type")]
+    pub scheme: String,
+    #[serde(flatten)]
+    credentials: SecretSource,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BasicAuth {
+    pub username: String,
+    #[serde(flatten)]
+    password: SecretSource,
+}
+
+#[derive(Default, Serialize)]
+pub struct TlsConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cert_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_file: Option<String>,
+    pub insecure_skip_verify: bool,
+    #[serde(skip)]
+    pub ca_certificates: Vec<CertificateDer<'static>>,
+    #[serde(skip)]
+    pub client_certificates: Vec<CertificateDer<'static>>,
+    #[serde(skip)]
+    pub client_key: Option<PrivateKeyDer<'static>>,
+}
+
+impl fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsConfig")
+            .field("ca_file", &self.ca_file)
+            .field("cert_file", &self.cert_file)
+            .field("key_file", &self.key_file)
+            .field("insecure_skip_verify", &self.insecure_skip_verify)
+            .finish()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WebhookValueError {
+    #[error("cannot read webhook secret file: {0}")]
+    Read(std::io::ErrorKind),
+    #[error("expected an absolute HTTP or HTTPS URL")]
+    InvalidUrl,
+}
+
+impl WebhookConfig {
+    /// Returns the current URL, rereading its file when configured.
+    pub fn read_url(&self) -> Result<Secret, WebhookValueError> {
+        let url = self.url.read()?;
+        validate_url(url.expose())?;
+        Ok(url)
+    }
+
+    /// Returns the current authorization credentials, if configured.
+    pub fn read_credentials(&self) -> Result<Option<Secret>, WebhookValueError> {
+        self.http_config
+            .authorization
+            .as_ref()
+            .map(|auth| auth.credentials.read())
+            .transpose()
+    }
+
+    /// Returns the current basic authentication password, if configured.
+    pub fn read_password(&self) -> Result<Option<Secret>, WebhookValueError> {
+        self.http_config
+            .basic_auth
+            .as_ref()
+            .map(|auth| auth.password.read())
+            .transpose()
+    }
+}
+
+#[derive(Debug)]
+struct SecretSource {
+    key: &'static str,
+    file_key: &'static str,
+    value: SecretValue,
+}
+
+#[derive(Debug)]
+enum SecretValue {
+    Inline(Secret),
+    File {
+        configured: String,
+        resolved: PathBuf,
+    },
+}
+
+impl SecretSource {
+    fn read(&self) -> Result<Secret, WebhookValueError> {
+        match &self.value {
+            SecretValue::Inline(secret) => Ok(secret.clone()),
+            SecretValue::File { resolved, .. } => fs::read_to_string(resolved)
+                .map(|content| Secret::new(content.trim()))
+                .map_err(|error| WebhookValueError::Read(error.kind())),
+        }
+    }
+}
+
+impl Serialize for SecretSource {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(1))?;
+        match &self.value {
+            SecretValue::Inline(secret) => map.serialize_entry(self.key, secret)?,
+            SecretValue::File { configured, .. } => {
+                map.serialize_entry(self.file_key, configured)?
+            }
+        }
+        map.end()
+    }
+}
+
+fn secret_source(
+    node: &Node<'_>,
+    key: &'static str,
+    file_key: &'static str,
+    base: &Path,
+    validation: &mut Validation,
+) -> Option<SecretSource> {
+    let value = match (node.text(key), node.text(file_key)) {
+        (Some(text), None) => SecretValue::Inline(Secret::new(text)),
+        (None, Some(path)) => SecretValue::File {
+            configured: path.to_owned(),
+            resolved: base.join(path),
+        },
+        _ => {
+            validation.problem(
+                node.field(key),
+                format!("specify exactly one of {key} and {file_key}"),
+            );
+            return None;
+        }
+    };
+    Some(SecretSource {
+        key,
+        file_key,
+        value,
+    })
+}
+
+fn validate_url(text: &str) -> Result<(), WebhookValueError> {
+    let has_authority = text
+        .split_once("://")
+        .is_some_and(|(_, tail)| !tail.is_empty() && !tail.starts_with(['/', '?', '#']));
+    if has_authority
+        && !text.contains(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '\\')
+        && Url::parse(text)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+    {
+        Ok(())
+    } else {
+        Err(WebhookValueError::InvalidUrl)
+    }
+}
+
+pub(super) fn compile(
+    node: &Node<'_>,
+    base: &Path,
+    validation: &mut Validation,
+) -> Option<WebhookConfig> {
+    let url = secret_source(node, "url", "url_file", base, validation);
+    if let Some(text) = node.text("url")
+        && let Err(error) = validate_url(text)
+    {
+        validation.problem(node.field("url"), error.to_string());
+    }
+    let send_resolved = node.boolean("send_resolved", true);
+    let max_alerts = node
+        .value
+        .get("max_alerts")
+        .and_then(serde_yaml_ng::Value::as_u64)
+        .map_or(0, |limit| match usize::try_from(limit) {
+            Ok(limit) => limit,
+            Err(_) => {
+                validation.problem(
+                    node.field("max_alerts"),
+                    "value exceeds supported alert limit",
+                );
+                0
+            }
+        });
+    let timeout = validation.duration(node, "timeout", Duration::from_secs(10), false);
+    let http_config = node
+        .get("http_config")
+        .map_or_else(HttpConfig::default, |node| {
+            compile_http(&node, base, validation)
+        });
+    Some(WebhookConfig {
+        url: url?,
+        send_resolved,
+        max_alerts,
+        timeout,
+        http_config,
+    })
+}
+
+fn compile_http(node: &Node<'_>, base: &Path, validation: &mut Validation) -> HttpConfig {
+    let auth = node.get("authorization");
+    let basic = node.get("basic_auth");
+    if auth.is_some() && basic.is_some() {
+        validation.problem(
+            &node.path,
+            "authorization and basic_auth are mutually exclusive",
+        );
+    }
+    let authorization = auth.and_then(|node| {
+        let credentials =
+            secret_source(&node, "credentials", "credentials_file", base, validation)?;
+        Some(Authorization {
+            scheme: node.text("type").unwrap_or("Bearer").to_owned(),
+            credentials,
+        })
+    });
+    let basic_auth = basic.and_then(|node| {
+        let password = secret_source(&node, "password", "password_file", base, validation);
+        let username = node.text("username").unwrap_or_default().to_owned();
+        Some(BasicAuth {
+            username,
+            password: password?,
+        })
+    });
+    let tls_config = node
+        .get("tls_config")
+        .map_or_else(TlsConfig::default, |node| {
+            compile_tls(&node, base, validation)
+        });
+    HttpConfig {
+        authorization,
+        basic_auth,
+        tls_config,
+    }
+}
+
+fn compile_tls(node: &Node<'_>, base: &Path, validation: &mut Validation) -> TlsConfig {
+    let ca_file = node.text("ca_file");
+    let cert_file = node.text("cert_file");
+    let key_file = node.text("key_file");
+    if cert_file.is_some() != key_file.is_some() {
+        let missing = if cert_file.is_none() {
+            "cert_file"
+        } else {
+            "key_file"
+        };
+        validation.problem(
+            node.field(missing),
+            "cert_file and key_file must be configured together",
+        );
+    }
+    let ca_certificates =
+        load_tls_file(node, "ca_file", base, certificates, validation).unwrap_or_default();
+    let client_certificates =
+        load_tls_file(node, "cert_file", base, certificates, validation).unwrap_or_default();
+    let client_key = load_tls_file(node, "key_file", base, private_key, validation);
+    TlsConfig {
+        ca_file: ca_file.map(str::to_owned),
+        cert_file: cert_file.map(str::to_owned),
+        key_file: key_file.map(str::to_owned),
+        ca_certificates,
+        client_certificates,
+        client_key,
+        insecure_skip_verify: node.boolean("insecure_skip_verify", false),
+    }
+}
+
+fn load_tls_file<T>(
+    node: &Node<'_>,
+    field: &str,
+    base: &Path,
+    parse: impl FnOnce(&[u8]) -> Option<T>,
+    validation: &mut Validation,
+) -> Option<T> {
+    let file = match fs::read(base.join(node.text(field)?)) {
+        Ok(file) => file,
+        Err(error) => {
+            validation.problem(
+                node.field(field),
+                format!("cannot read TLS file: {}", error.kind()),
+            );
+            return None;
+        }
+    };
+    let result = parse(&file);
+    if result.is_none() {
+        validation.problem(node.field(field), "cannot parse TLS file");
+    }
+    result
+}
+
+fn certificates(bytes: &[u8]) -> Option<Vec<CertificateDer<'static>>> {
+    let mut certificates = Vec::new();
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(bytes) {
+        let cert = cert.ok()?;
+        roots.add(cert.clone()).ok()?;
+        certificates.push(cert);
+    }
+    (!certificates.is_empty()).then_some(certificates)
+}
+
+fn private_key(bytes: &[u8]) -> Option<PrivateKeyDer<'static>> {
+    let mut first_key = None;
+    for key in PrivateKeyDer::pem_slice_iter(bytes) {
+        let key = key.ok()?;
+        any_supported_type(&key).ok()?;
+        first_key.get_or_insert(key);
+    }
+    first_key
+}

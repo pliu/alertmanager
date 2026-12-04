@@ -1,3 +1,286 @@
 pub mod interval;
+mod route;
+mod webhook;
+mod yaml;
 
 pub use interval::TimeInterval;
+pub use route::{GroupBy, RouteConfig};
+pub use webhook::{
+    Authorization, BasicAuth, HttpConfig, Secret, TlsConfig, WebhookConfig, WebhookValueError,
+};
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, fs,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+use serde::{Serialize, Serializer};
+
+use crate::{
+    selector::PairSelector,
+    time::{format_duration, parse_duration},
+};
+
+use yaml::Node;
+
+#[derive(Debug)]
+pub struct Config {
+    pub resolve_timeout: Duration,
+    pub route: RouteConfig,
+    pub receivers: BTreeMap<String, Arc<Receiver>>,
+    pub inhibit_rules: Vec<InhibitRule>,
+    pub time_intervals: BTreeMap<String, TimeInterval>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InhibitRule {
+    pub name: String,
+    #[serde(serialize_with = "serialize_pair_selector")]
+    pub selector: PairSelector,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Receiver {
+    pub name: String,
+    #[serde(rename = "webhook_configs")]
+    pub webhooks: Vec<WebhookConfig>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub struct ConfigError {
+    pub problems: Vec<Problem>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub path: String,
+    pub message: String,
+}
+
+impl Problem {
+    fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl From<Problem> for ConfigError {
+    fn from(problem: Problem) -> Self {
+        Self {
+            problems: vec![problem],
+        }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, problem) in self.problems.iter().enumerate() {
+            if index != 0 {
+                writeln!(f)?;
+            }
+            if !problem.path.is_empty() {
+                write!(f, "{}: ", problem.path)?;
+            }
+            f.write_str(&problem.message)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn load(path: &Path) -> Result<Config, ConfigError> {
+    let yaml = fs::read_to_string(path).map_err(|error| {
+        Problem::new("", format!("cannot read configuration: {}", error.kind()))
+    })?;
+    parse(&yaml, path.parent().unwrap_or_else(|| Path::new("")))
+}
+
+/// Resolves relative file references against `base`.
+pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
+    let value = yaml::read(yaml)?;
+    let mut validation = Validation {
+        problems: yaml::check(&value)?,
+        warnings: Vec::new(),
+    };
+    let root = Node::root(&value);
+    let resolve_timeout = root.get("global").map_or(DEFAULT_RESOLVE, |global| {
+        validation.duration(&global, "resolve_timeout", DEFAULT_RESOLVE, false)
+    });
+
+    validation.required(&root, "receivers");
+    let mut receivers = BTreeMap::new();
+    let mut receiver_names = BTreeSet::new();
+    for node in root.list("receivers") {
+        let name = validation.name(&node, None, &mut receiver_names);
+        let webhooks = node
+            .list("webhook_configs")
+            .iter()
+            .filter_map(|node| webhook::compile(node, base, &mut validation))
+            .collect();
+        if let Some(name) = name {
+            receivers.insert(name.clone(), Arc::new(Receiver { name, webhooks }));
+        }
+    }
+
+    let mut time_intervals = BTreeMap::new();
+    let mut interval_names = BTreeSet::new();
+    for node in root.list("time_intervals") {
+        let name = validation.name(&node, None, &mut interval_names);
+        if let Some(entries) = validation.required(&node, "time_intervals") {
+            let interval =
+                TimeInterval::compile(name.clone().unwrap_or_default(), &entries, &mut validation);
+            if let Some(name) = name {
+                time_intervals.insert(name, interval);
+            }
+        }
+    }
+
+    let mut rule_names = BTreeSet::new();
+    let mut inhibit_rules = Vec::new();
+    for (index, node) in root.list("inhibit_rules").iter().enumerate() {
+        let name = validation.name(node, Some(format!("rule-{}", index + 1)), &mut rule_names);
+        if let Some(source) = validation.required(node, "selector") {
+            match PairSelector::compile(source.value.as_str().unwrap()) {
+                Ok(selector) => {
+                    if let Some(name) = name {
+                        if selector.join_labels().is_empty() {
+                            validation.warnings.push(format!(
+                                "inhibition rule {name:?} compares every pair of alerts"
+                            ));
+                        }
+                        inhibit_rules.push(InhibitRule { name, selector });
+                    }
+                }
+                Err(error) => validation.problem(source.path, error.to_string()),
+            }
+        }
+    }
+
+    let route = validation
+        .required(&root, "route")
+        .map(|node| route::compile_tree(&node, &receiver_names, &interval_names, &mut validation));
+    if !validation.problems.is_empty() {
+        return Err(ConfigError {
+            problems: validation.problems,
+        });
+    }
+    Ok(Config {
+        resolve_timeout,
+        route: route.expect("validated configuration has a root route"),
+        receivers,
+        inhibit_rules,
+        time_intervals,
+        warnings: validation.warnings,
+    })
+}
+
+const DEFAULT_RESOLVE: Duration = Duration::from_secs(300);
+
+struct Validation {
+    problems: Vec<Problem>,
+    warnings: Vec<String>,
+}
+
+impl Validation {
+    fn problem(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.problems.push(Problem::new(path, message));
+    }
+
+    fn required<'a>(&mut self, node: &Node<'a>, key: &str) -> Option<Node<'a>> {
+        let field = node.get(key);
+        if field.is_none() {
+            self.problem(node.field(key), "required field");
+        }
+        field
+    }
+
+    fn name(
+        &mut self,
+        node: &Node<'_>,
+        default: Option<String>,
+        names: &mut BTreeSet<String>,
+    ) -> Option<String> {
+        let name = node.text("name").map(str::to_owned).or(default);
+        match name {
+            None => self.problem(node.field("name"), "required field"),
+            Some(name) if name.is_empty() => {
+                self.problem(node.field("name"), "name must not be empty")
+            }
+            Some(name) if names.insert(name.clone()) => return Some(name),
+            Some(_) => self.problem(node.field("name"), "duplicate name"),
+        }
+        None
+    }
+
+    fn duration(
+        &mut self,
+        node: &Node<'_>,
+        key: &str,
+        default: Duration,
+        allow_zero: bool,
+    ) -> Duration {
+        let Some(field) = node.get(key) else {
+            return default;
+        };
+        match parse_duration(field.value.as_str().unwrap_or("0")) {
+            Ok(duration) if allow_zero || !duration.is_zero() => return duration,
+            Ok(_) => self.problem(field.path, "duration must be greater than zero"),
+            Err(error) => self.problem(field.path, error.to_string()),
+        }
+        default
+    }
+}
+
+impl Config {
+    /// Returns the effective configuration in file format with redacted secrets.
+    pub fn to_redacted_yaml(&self) -> String {
+        #[derive(Serialize)]
+        struct Global {
+            #[serde(serialize_with = "serialize_duration")]
+            resolve_timeout: Duration,
+        }
+
+        #[derive(Serialize)]
+        struct Document<'a> {
+            global: Global,
+            route: route::RouteYaml<'a>,
+            receivers: Vec<&'a Receiver>,
+            inhibit_rules: &'a [InhibitRule],
+            time_intervals: Vec<&'a TimeInterval>,
+        }
+
+        let document = Document {
+            global: Global {
+                resolve_timeout: self.resolve_timeout,
+            },
+            route: route::RouteYaml::new(&self.route, true),
+            receivers: self.receivers.values().map(Arc::as_ref).collect(),
+            inhibit_rules: &self.inhibit_rules,
+            time_intervals: self.time_intervals.values().collect(),
+        };
+        serde_yaml_ng::to_string(&document).expect("effective configuration is serializable")
+    }
+}
+
+fn serialize_duration<S: Serializer>(
+    duration: &Duration,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let text = format_duration(*duration).map_err(serde::ser::Error::custom)?;
+    serializer.serialize_str(&text)
+}
+
+fn serialize_pair_selector<S: Serializer>(
+    selector: &PairSelector,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(selector.source())
+}
+
+#[cfg(test)]
+mod tests;
