@@ -1,6 +1,7 @@
 import { html, useLayoutEffect, useState } from "../vendor/htm-preact.js";
 import { alertsPath, useApiResource } from "../api.js";
-import { joinConditions, labelCondition } from "./selector.js";
+import { joinConditions, labelCondition, selectorForLabels } from "./selector.js";
+import { newSilenceAddress, silenceAddress } from "./silences.js";
 import { LocalTime } from "./status.js";
 
 function Labels({ labels, onLabel }) {
@@ -24,6 +25,7 @@ function Alert({ alert, onLabel }) {
       <div class="alert-header">
         <h3>${alert.labels.alertname || alert.fingerprint}</h3>
         <span class="state" data-state=${state}>${state}</span>
+        <a href=${newSilenceAddress(selectorForLabels(alert.labels))}>Silence</a>
       </div>
       <${Labels} labels=${alert.labels} onLabel=${onLabel} />
       ${Object.keys(alert.annotations).length > 0 && html`
@@ -42,7 +44,10 @@ function Alert({ alert, onLabel }) {
             : source}</dd>
         `}
         ${silencedBy.length > 0 && html`
-          <dt>Silenced by</dt><dd>${silencedBy.join(", ")}</dd>
+          <dt>Silenced by</dt>
+          <dd>${silencedBy.map((id, index) => html`
+            <span key=${id}>${index > 0 ? ", " : ""}<a href=${silenceAddress(id)}>${id}</a></span>
+          `)}</dd>
         `}
         ${inhibitedBy.length > 0 && html`
           <dt>Inhibited by</dt><dd>${inhibitedBy.join(", ")}</dd>
@@ -60,13 +65,16 @@ function Group({ group, open, onToggle, onLabel }) {
   return html`
     <li class="panel group">
       <div class="group-header">
-        <h2>
-          <button type="button" class="group-toggle" aria-expanded=${open} onClick=${onToggle}>
-            <span class="group-arrow" aria-hidden="true"></span>
-            <span>${group.receiver.name}</span>
-            <span class="count">${count} ${count === 1 ? "alert" : "alerts"}</span>
-          </button>
-        </h2>
+        <div class="alert-header">
+          <h2>
+            <button type="button" class="group-toggle" aria-expanded=${open} onClick=${onToggle}>
+              <span class="group-arrow" aria-hidden="true"></span>
+              <span>${group.receiver.name}</span>
+              <span class="count">${count} ${count === 1 ? "alert" : "alerts"}</span>
+            </button>
+          </h2>
+          <a href=${newSilenceAddress(selectorForLabels(group.labels))}>Silence</a>
+        </div>
         <${Labels} labels=${group.labels} onLabel=${onLabel} />
       </div>
       ${open && html`

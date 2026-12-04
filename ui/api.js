@@ -13,8 +13,32 @@ export function alertsPath({ filter, receiver, silenced, inhibited }) {
 
 export function useApiResource(path) {
   const [result, setResult] = useState({ data: null, error: null, loading: true });
-  useLayoutEffect(() => watchApiResource(path, setResult), [path]);
-  return result;
+  const [revision, setRevision] = useState(0);
+  useLayoutEffect(() => watchApiResource(path, setResult), [path, revision]);
+  return { ...result, reload: () => setRevision(value => value + 1) };
+}
+
+async function responseError(response) {
+  const body = await response.json().catch(() => null);
+  const message = typeof body === "string" ? body : `Server returned HTTP ${response.status}.`;
+  return { status: response.status, message };
+}
+
+export async function requestApi(path, { method, body, signal } = {}) {
+  const deadline = AbortSignal.timeout(requestDeadline);
+  try {
+    const response = await fetch(`./api/v2/${path}`, {
+      method,
+      body: JSON.stringify(body),
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      cache: "no-store",
+    });
+    if (!response.ok) return { error: await responseError(response) };
+    return { data: method === "DELETE" ? null : await response.json() };
+  } catch {
+    return { error: { message: "Cannot reach the server." } };
+  }
 }
 
 export function watchApiResource(path, setResult) {
@@ -55,9 +79,8 @@ export function watchApiResource(path, setResult) {
         return;
       }
 
-      const body = await response.json().catch(() => null);
-      const message = typeof body === "string" ? body : `Server returned HTTP ${response.status}.`;
-      if (!signal.aborted) reportError({ status: response.status, message });
+      const error = await responseError(response);
+      if (!signal.aborted) reportError(error);
     } catch {
       if (!signal.aborted) reportError(connectionError);
     } finally {

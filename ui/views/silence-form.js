@@ -1,0 +1,275 @@
+import { html, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
+import { requestApi } from "../api.js";
+import { calculateEnd, formatDuration, parseDuration } from "./duration.js";
+import { apiTime } from "./status.js";
+
+const creatorKey = "alertmanager.silence.creator";
+
+function rememberedCreator() {
+  try {
+    return localStorage.getItem(creatorKey) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function rememberCreator(name) {
+  try {
+    localStorage.setItem(creatorKey, name);
+  } catch {
+    // The form also works without browser storage.
+  }
+}
+
+function localInput(timestamp, leapSecond = false) {
+  const time = new Date(timestamp);
+  const local = new Date(0);
+  local.setUTCFullYear(time.getFullYear(), time.getMonth(), time.getDate());
+  local.setUTCHours(time.getHours(), time.getMinutes(), time.getSeconds(), time.getMilliseconds());
+  const text = local.toISOString().replace("T", " ").slice(0, -1);
+  return leapSecond ? text.replace(/:59(?=\.\d{3}$)/, ":60") : text;
+}
+
+function parseLocalInput(input, original) {
+  const parts = /^((?:\d{4}|[+-]\d{6})-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(input);
+  if (!parts) return null;
+  const [, date, time, seconds = "00", fraction = ""] = parts;
+  const normalized = `${date} ${time}:${seconds}.${fraction.padEnd(3, "0")}`;
+  // A repeated local hour can represent two instants. Preserve the original one.
+  const { timestamp: originalTime, leapSecond } = apiTime(original);
+  if (localInput(originalTime, leapSecond) === normalized) {
+    return { timestamp: originalTime, wire: original };
+  }
+  const timestamp = Date.parse(normalized.replace(" ", "T"));
+  const year = new Date(timestamp).getUTCFullYear();
+  if (year < 0 || year > 9999 || !Number.isFinite(timestamp) || localInput(timestamp) !== normalized) return null;
+  return { timestamp, wire: new Date(timestamp).toISOString() };
+}
+
+function initialTiming(silence) {
+  const now = Date.now();
+  const originalStart = silence?.startsAt ?? new Date(now).toISOString();
+  const originalEnd = silence?.endsAt ?? new Date(now + 7_200_000).toISOString();
+  const start = apiTime(originalStart);
+  const end = apiTime(originalEnd);
+  return {
+    start: localInput(start.timestamp, start.leapSecond),
+    duration: formatDuration(end.timestamp - start.timestamp),
+    end: localInput(end.timestamp, end.leapSecond),
+    basis: silence ? "end" : "duration",
+    originalStart,
+    originalEnd,
+  };
+}
+
+function Field({ id, label, error, hint, children }) {
+  const describedBy = [hint && `${id}-hint`, error && `${id}-error`].filter(Boolean).join(" ");
+  return html`
+    <div class="field">
+      <label for=${id}>${label}</label>
+      ${children({
+        id,
+        "aria-invalid": error ? "true" : null,
+        "aria-describedby": describedBy || null,
+      })}
+      ${hint && html`<p class="field-hint" id=${`${id}-hint`}>${hint}</p>`}
+      <div id=${`${id}-error`} role="alert">${error && html`<p class="error">${error}</p>`}</div>
+    </div>
+  `;
+}
+
+export function SilenceForm({ silence, selector: prefill = "", comment: initialComment = "", onSaved }) {
+  const [selector, setSelector] = useState(silence?.selector ?? prefill);
+  const [createdBy, setCreatedBy] = useState(() => silence?.createdBy ?? rememberedCreator());
+  const [comment, setComment] = useState(silence?.comment ?? initialComment);
+  const [timing, setTiming] = useState(() => initialTiming(silence));
+  const [preview, setPreview] = useState({});
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(null);
+  const [submitted, setSubmitted] = useState(false);
+  const previewWork = useRef({});
+  const saveRequest = useRef(null);
+  const form = useRef(null);
+
+  const startInput = parseLocalInput(timing.start, timing.originalStart);
+  const start = startInput?.timestamp ?? null;
+  const parsedDuration = parseDuration(timing.duration);
+  const enteredEnd = timing.basis === "end" ? parseLocalInput(timing.end, timing.originalEnd) : null;
+  const end = timing.basis === "duration"
+    ? calculateEnd(start, parsedDuration)
+    : enteredEnd?.timestamp ?? null;
+  const duration = timing.basis === "duration" || start === null || end === null || end < start
+    ? timing.duration
+    : formatDuration(end - start);
+  const endInput = timing.basis === "end" ? timing.end : end === null ? "" : localInput(end);
+
+  const errors = {
+    selector: !selector.trim() ? "Enter a CEL selector." : null,
+    start: start === null ? "Enter a valid local start time." : null,
+    duration: timing.basis === "duration" && (parsedDuration === null || parsedDuration <= 0)
+      ? "Enter a positive duration, such as 2h or 1h30m." : null,
+    end: timing.basis === "end" && end === null ? "Enter a valid local end time." : null,
+    creator: !createdBy.trim() ? "Enter a creator." : null,
+    comment: !comment.trim() ? "Enter a comment." : null,
+  };
+  if (timing.basis === "duration" && start !== null && end === null && !errors.duration) {
+    errors.duration = "The duration puts the end time outside the supported range.";
+  }
+  if (start !== null && end !== null && end <= start) {
+    errors.end = "The end must be after the start.";
+  }
+
+  function changeTiming(field, value) {
+    setSaveError(null);
+    setTiming({
+      ...timing,
+      duration,
+      end: endInput,
+      [field]: value,
+      basis: field === "start" ? timing.basis : field,
+    });
+  }
+
+  function stopPreview() {
+    clearTimeout(previewWork.current.timer);
+    previewWork.current.request?.abort();
+    previewWork.current = {};
+  }
+
+  async function runPreview() {
+    stopPreview();
+    if (!selector.trim()) {
+      setPreview({ error: { status: 400, message: "Enter a CEL selector to preview." } });
+      return;
+    }
+    const controller = new AbortController();
+    previewWork.current.request = controller;
+    setPreview({ loading: true });
+    const result = await requestApi(`alerts?${new URLSearchParams({ filter: selector })}`, {
+      signal: controller.signal,
+    });
+    if (!controller.signal.aborted) setPreview(result);
+  }
+
+  useLayoutEffect(() => {
+    setPreview({});
+    if (selector.trim()) previewWork.current.timer = setTimeout(runPreview, 500);
+    return stopPreview;
+  }, [selector]);
+
+  useLayoutEffect(() => () => saveRequest.current?.abort(), []);
+
+  function updateSelector(event) {
+    setSaveError(null);
+    setSelector(event.currentTarget.value);
+  }
+
+  async function save(event) {
+    event.preventDefault();
+    if (saveRequest.current) return;
+    setSubmitted(true);
+    setSaveError(null);
+
+    const invalid = Object.entries(errors).find(([, error]) => error)?.[0];
+    if (invalid) {
+      form.current.querySelector(`#silence-${invalid}`).focus();
+      return;
+    }
+    if (end <= Date.now()) {
+      setSaveError({ field: "end", message: "The end must be in the future." });
+      form.current.querySelector("#silence-end").focus();
+      return;
+    }
+
+    const controller = new AbortController();
+    saveRequest.current = controller;
+    setSaving(true);
+    const { data, error } = await requestApi("silences", {
+      method: "POST",
+      signal: controller.signal,
+      body: {
+        id: silence?.id,
+        selector,
+        startsAt: startInput.wire,
+        endsAt: enteredEnd?.wire ?? new Date(end).toISOString(),
+        createdBy,
+        comment,
+      },
+    });
+    if (controller.signal.aborted) return;
+    saveRequest.current = null;
+    setSaving(false);
+    if (error) {
+      const field = error.message.startsWith("selector:") ? "selector"
+        : error.message.startsWith("ends_at") ? "end" : null;
+      setSaveError({ ...error, field });
+      return;
+    }
+    rememberCreator(createdBy);
+    onSaved(data.silenceID);
+  }
+
+  function fieldError(name) {
+    const timingField = name === "start" || name === "duration" || name === "end";
+    return ((submitted || timingField) && errors[name]) || (saveError?.field === name ? saveError.message : null);
+  }
+
+  return html`
+    <h1>${silence ? "Edit silence" : "New silence"}</h1>
+    <form class="panel silence-form" ref=${form} noValidate onSubmit=${save}>
+      <${Field} id="silence-selector" label="CEL selector"
+        error=${fieldError("selector") || (preview.error?.status === 400 ? preview.error.message : null)}>
+        ${attributes => html`<textarea ...${attributes} rows="3" spellcheck=${false} required
+          value=${selector} onInput=${updateSelector}></textarea>`}
+      </${Field}>
+      <div>
+        <button type="button" onClick=${runPreview}>Preview</button>
+        <div role="status">
+          ${preview.loading && html`<p>Loading preview…</p>`}
+          ${preview.data && html`<p>${preview.data.length} matching ${preview.data.length === 1 ? "alert" : "alerts"}${preview.data.length > 20 ? " (showing the first 20)" : ""}</p>`}
+        </div>
+        <div role="alert">
+          ${preview.error && preview.error.status !== 400 && html`<p class="error">${preview.error.message}</p>`}
+        </div>
+        ${preview.data?.length > 0 && html`
+          <ul aria-label="Matching alerts">
+            ${preview.data.slice(0, 20).map(alert => html`
+              <li key=${alert.fingerprint}>
+                ${Object.entries(alert.labels).map(([name, value]) => `${name}=${JSON.stringify(value)}`).join(", ")}
+              </li>
+            `)}
+          </ul>
+        `}
+      </div>
+      <${Field} id="silence-start" label="Start (local time)" error=${fieldError("start")}
+        hint="Use YYYY-MM-DD HH:MM. Seconds and milliseconds are optional.">
+        ${attributes => html`<input ...${attributes} type="text" required value=${timing.start}
+          onInput=${event => changeTiming("start", event.currentTarget.value)} />`}
+      </${Field}>
+      <${Field} id="silence-duration" label="Duration" error=${fieldError("duration")} hint="For example, 2h or 1h30m.">
+        ${attributes => html`<input ...${attributes} type="text" value=${duration}
+          onInput=${event => changeTiming("duration", event.currentTarget.value)} />`}
+      </${Field}>
+      <${Field} id="silence-end" label="End (local time)" error=${fieldError("end")}>
+        ${attributes => html`<input ...${attributes} type="text" required value=${endInput}
+          aria-describedby=${["silence-start-hint", attributes["aria-describedby"]].filter(Boolean).join(" ")}
+          onInput=${event => changeTiming("end", event.currentTarget.value)} />`}
+      </${Field}>
+      <${Field} id="silence-creator" label="Creator" error=${fieldError("creator")}>
+        ${attributes => html`<input ...${attributes} type="text" required value=${createdBy}
+          onInput=${event => setCreatedBy(event.currentTarget.value)} />`}
+      </${Field}>
+      <${Field} id="silence-comment" label="Comment" error=${fieldError("comment")}>
+        ${attributes => html`<textarea ...${attributes} rows="3" required value=${comment}
+          onInput=${event => setComment(event.currentTarget.value)}></textarea>`}
+      </${Field}>
+      <div>
+        <div class="silence-actions">
+          <a href=${silence ? `#/silences/${encodeURIComponent(silence.id)}` : "#/silences"}>Cancel</a>
+          <button type="submit" class="apply" disabled=${saving}>${saving ? "Saving…" : "Save silence"}</button>
+        </div>
+        <div role="alert">${saveError && !saveError.field && html`<p class="error">${saveError.message}</p>`}</div>
+      </div>
+    </form>
+  `;
+}

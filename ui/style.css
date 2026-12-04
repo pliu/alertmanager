@@ -171,6 +171,10 @@ textarea {
 
 .filter-actions {
   grid-column: 1 / -1;
+}
+
+.filter-actions,
+.silence-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -330,7 +334,8 @@ dl {
 }
 
 .annotations,
-.alert-details {
+.alert-details,
+.silence-card dl {
   margin-top: 0.75rem;
 }
 
@@ -346,6 +351,37 @@ dd {
 pre {
   font-size: 0.9rem;
   white-space: pre-wrap;
+}
+
+.silence-list,
+.silence-form {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.silence-list,
+.silence-card .silence-actions {
+  margin-top: 0.75rem;
+}
+
+.silence-card,
+.silence-form {
+  padding: 1rem;
+}
+
+.silence-back {
+  margin-bottom: 0.75rem;
+}
+
+button:disabled {
+  cursor: wait;
+  opacity: 0.7;
+}
+
+.field-hint {
+  margin-top: 0.25rem;
+  color: var(--secondary);
+  font-size: 0.9rem;
 }
 
 @media (max-width: 37rem) {

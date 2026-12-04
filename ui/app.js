@@ -1,5 +1,7 @@
 import { html, render, useLayoutEffect, useState } from "./vendor/htm-preact.js";
 import { Alerts } from "./views/alerts.js";
+import { SilenceForm } from "./views/silence-form.js";
+import { Silence, Silences, silenceAddress } from "./views/silences.js";
 import { Status } from "./views/status.js";
 
 function App() {
@@ -13,6 +15,12 @@ function App() {
   const fragment = address.slice(1) || "/alerts";
   const [path] = fragment.split("?", 1);
   const query = new URLSearchParams(fragment.slice(path.length + 1));
+  const silenceRoute = /^\/silences\/([^/]+)(\/edit)?$/.exec(path);
+
+  function showSilence(id) {
+    location.hash = silenceAddress(id);
+    setAddress(location.hash);
+  }
 
   function showAlerts({ filter, receiver, silenced, inhibited }) {
     const params = new URLSearchParams();
@@ -39,8 +47,20 @@ function App() {
     case "/status":
       view = html`<${Status} />`;
       break;
+    case "/silences":
+      view = html`<${Silences} state=${query.get("state")} />`;
+      break;
+    case "/silences/new":
+      view = html`<${SilenceForm} key=${fragment} selector=${query.get("selector") ?? ""}
+        comment=${query.get("comment") ?? ""} onSaved=${showSilence} />`;
+      break;
     default:
-      view = html`<h1>Not found</h1><p><a href="#/alerts">Go to alerts</a></p>`;
+      if (silenceRoute) {
+        view = html`<${Silence} key=${path} id=${silenceRoute[1]} edit=${Boolean(silenceRoute[2])}
+          onSaved=${showSilence} />`;
+      } else {
+        view = html`<h1>Not found</h1><p><a href="#/alerts">Go to alerts</a></p>`;
+      }
   }
 
   return html`
@@ -49,6 +69,7 @@ function App() {
         <span class="site-name">Alertmanager</span>
         <nav aria-label="Main">
           <a href="#/alerts" aria-current=${path === "/alerts" ? "page" : null}>Alerts</a>
+          <a href="#/silences" aria-current=${path === "/silences" || path.startsWith("/silences/") ? "page" : null}>Silences</a>
           <a href="#/status" aria-current=${path === "/status" ? "page" : null}>Status</a>
         </nav>
       </div>
