@@ -155,3 +155,38 @@ Each module has unit tests for the rules and edge cases in its document. End-to-
 - restart without duplicate notification
 - reload with a valid and an invalid file
 - a request body as sent by Prometheus
+
+#### Upstream comparison and performance benchmarks
+
+Build the release binary and download the upstream
+[Alertmanager v0.28.1 release](https://github.com/prometheus/alertmanager/releases/tag/v0.28.1)
+for your platform. Extract it and pass the path to its `alertmanager` binary. The
+harness uses the Python 3 standard library and binds only to loopback.
+
+```sh
+cargo build --release --bin alertmanager
+python3 scripts/alertmanager_check.py compare --upstream /path/to/upstream/alertmanager
+python3 scripts/alertmanager_check.py bench --upstream /path/to/upstream/alertmanager
+```
+
+The comparison exercises routing with `continue`, grouping, a silence,
+same-cluster inhibition, repeat timing, and resolution. It checks what happens
+when a source alert resolves and a previously inhibited alert starts notifying.
+Each binary receives five distinct alerts and four resolution updates, in
+three alert POSTs. The two configurations use their respective selector syntax.
+The harness checks webhook contents and timing windows and exits
+nonzero on a mismatch. It checks that group keys remain stable within each
+server because their text can depend on the respective routing syntax.
+
+The benchmark defaults to 200 batches of 25 alerts with four concurrent
+clients. Each batch forms a unique group and must arrive at the local webhook
+receiver with every alert present. It uses a 100 ms group wait and reports alerts
+per second and p50, p95, and p99 latency for both the alert POST and webhook
+arrival. Webhook measurements include the group wait, local HTTP, and receiver overhead.
+The workload leaves `startsAt` unset so both servers timestamp alerts on receipt.
+On macOS and Linux, the benchmark reports the server's resident memory (RSS)
+at readiness and after delivery, plus its lifetime peak. These figures include
+the server's warm-up and exclude the Python load generator and webhook receiver.
+Each binary gets a short warm-up and runs in its own process with a fresh
+data directory. Omit `--upstream` to benchmark the Rust binary alone. Set
+`--batches`, `--batch-size`, and `--workers` to change the workload.
