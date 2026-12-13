@@ -7,7 +7,7 @@ Defines labels, fingerprints and alerts, and holds the current alerts in memory.
 ## Interface
 
 ```rust
-pub struct LabelSet { /* BTreeMap<String, String>, selector::LabelMap, fingerprint */ }
+pub struct LabelSet { /* BTreeMap<String, String>, labels::LabelMap, fingerprint */ }
 impl LabelSet {
     /// Drops labels with empty values. Fails if a name is empty or no label is left.
     pub fn new(labels: BTreeMap<String, String>) -> Result<LabelSet, LabelError>;
@@ -53,7 +53,7 @@ impl AlertStore {
 
 ## Interactions
 
-- `server::ingest` calls `put`, then passes the returned alert to `inhibition` and `dispatch`.
+- `App::ingest` calls `put` and publishes the highest revision per fingerprint in each batch to `inhibition` and `dispatch`.
 - `api` lists alerts with `firing`.
 - `server` calls `collect_garbage` every minute and passes the result on to `inhibition`. It gives the remaining fingerprints to `silences` for cache cleanup.
 

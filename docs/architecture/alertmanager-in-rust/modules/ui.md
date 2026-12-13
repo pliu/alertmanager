@@ -34,12 +34,12 @@ Files: `index.html`, `style.css`, `app.js` (navigation), `api.js` (requests), `v
 
 ### Alerts
 
-- Groups are shown with their labels, receiver and number of alerts. Opening one shows its alerts with labels, annotations, start time, source link and state. Suppressed alerts name their silences as links, the inhibiting alert, or the time interval.
+- Groups show labels, receiver, alert count, severity, age and suppression. Narrow screens use collapsible filters. Opening one shows its alerts with labels, annotations, start time, source link and state. Suppressed alerts name their silences as links, the inhibiting alert, or the time interval.
 - A text field has the CEL filter. It is applied with Enter or a button and kept in the address. An error from the server appears under the field, and the previous results stay visible.
 - Clicking a label adds a condition to the filter: `labels.name == "value"`, joined with `&&`. An existing filter is put in parentheses if it contains `||` or `?`. Names that are not plain identifiers, or are reserved in CEL, use `labels["name"]`. Values are quoted with `JSON.stringify`.
 - Silenced and inhibited alerts are hidden at first and can be shown with two checkboxes.
 - "Silence" on a group or an alert opens a new silence with a selector for its labels. For a group without labels, it starts empty.
-- The list is loaded again every 30 seconds while the page is visible. Opened groups stay open.
+- The list is loaded again every 30 seconds while the page is visible. Opened groups stay open by `groupKey`. The UI shows the last successful refresh time and marks retained results as stale when the query changes or a refresh fails.
 
 ### Silences
 

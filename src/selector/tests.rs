@@ -636,3 +636,20 @@ fn reports_original_positions_for_excessive_nesting() {
         );
     }
 }
+
+#[test]
+fn comprehensions_use_sorted_map_keys_and_preserve_list_order() {
+    for expr in [
+        r#"labels.map(k, k) == ["alertname", "team"]"#,
+        r#"(true ? labels : labels).filter(k, true) == ["alertname", "team"]"#,
+        r#"["z","a"].map(k,k) == ["z","a"]"#,
+    ] {
+        let selector = Selector::compile(expr).unwrap();
+        for _ in 0..64 {
+            assert_eq!(
+                selector.matches(&labels(&[("team", "db"), ("alertname", "Down")])),
+                Ok(true)
+            );
+        }
+    }
+}

@@ -2,16 +2,16 @@ mod args;
 mod client;
 mod silences;
 
-use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use alertmanager::alerts::LabelSet;
+use alertmanager::api::model::{AlertRequest, AlertView};
 use alertmanager::config::{self, Config as LoadedConfig, RouteConfig};
 use alertmanager::dispatch::Router;
 use clap::Parser;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use self::args::{Alert, Args, Command, Config, Output, Routes};
 use self::client::Api;
@@ -80,7 +80,11 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
             let mut failed = false;
             let mut written = Ok(());
             for file in files {
-                match load_config(&file) {
+                match load_config(&file).and_then(|config| {
+                    alertmanager::notify::Notifier::validate_clients(&config)
+                        .map_err(alertmanager::server::webhook_problem)?;
+                    Ok(config)
+                }) {
                     Ok(config) => {
                         written = written.and_then(|()| {
                             writeln!(
@@ -124,7 +128,7 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
         Command::Alert(alert) => alerts(&connect()?, args.output, alert, out).await?,
         Command::Silence(silence) => silences::run(&connect()?, args.output, silence, out).await?,
         Command::Config(Config::Show) => {
-            let status = connect()?.get(&["status"], &[]).await?;
+            let status: Value = connect()?.get(&["status"], &[]).await?;
             if matches!(args.output, Output::Json) {
                 print_json(out, &status)?;
             } else {
@@ -136,7 +140,7 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
             }
         }
         Command::Status => {
-            let status = connect()?.get(&["status"], &[]).await?;
+            let status: Value = connect()?.get(&["status"], &[]).await?;
             if matches!(args.output, Output::Json) {
                 print_json(out, &status)?;
             } else {
@@ -176,31 +180,26 @@ async fn alerts(api: &Api, output: Output, command: Alert, out: &mut impl Write)
             if let Some(receiver) = &receiver {
                 query.push(("receiver", receiver));
             }
-            let alerts = api.get(&["alerts"], &query).await?;
-            let mut alerts = into_array(alerts)?;
+            let mut alerts: Vec<AlertView> = api.get(&["alerts"], &query).await?;
             if silenced != inhibited {
-                let field = if silenced {
-                    "silencedBy"
-                } else {
-                    "inhibitedBy"
-                };
                 alerts.retain(|alert| {
-                    let status = &alert["status"];
-                    status["state"] == "active"
-                        || status[field].as_array().is_some_and(|ids| !ids.is_empty())
+                    let status = &alert.status;
+                    status.state == "active"
+                        || (silenced && !status.silenced_by.is_empty())
+                        || (inhibited && !status.inhibited_by.is_empty())
                 });
             }
             match output {
-                Output::Json => print_json(out, &Value::Array(alerts))?,
+                Output::Json => print_json(out, &alerts)?,
                 Output::Simple => table(
                     out,
                     ["Alert name", "Start time", "State", "Summary"],
                     alerts.iter().map(|alert| {
                         [
-                            cell(&alert["labels"]["alertname"]),
-                            cell(&alert["startsAt"]),
-                            cell(&alert["status"]["state"]),
-                            cell(&alert["annotations"]["summary"]),
+                            alert.labels.get("alertname").map_or("", String::as_str),
+                            &alert.starts_at,
+                            &alert.status.state,
+                            alert.annotations.get("summary").map_or("", String::as_str),
                         ]
                     }),
                 )?,
@@ -213,16 +212,14 @@ async fn alerts(api: &Api, output: Output, command: Alert, out: &mut impl Write)
             end,
             generator_url,
         } => {
-            let mut alert = json!({
-                "labels": labels.into_iter().collect::<BTreeMap<_, _>>(),
-                "annotations": annotation.into_iter().collect::<BTreeMap<_, _>>(),
-                "startsAt": start.map(|time| time.to_rfc3339()),
-                "endsAt": end.map(|time| time.to_rfc3339()),
-            });
-            if let Some(url) = generator_url {
-                alert["generatorURL"] = json!(url);
-            }
-            api.post_alerts(json!([alert])).await?;
+            let alert = AlertRequest {
+                labels: labels.into_iter().collect(),
+                annotations: annotation.into_iter().collect(),
+                starts_at: start.map(|time| time.to_rfc3339()),
+                ends_at: end.map(|time| time.to_rfc3339()),
+                generator_url: generator_url.unwrap_or_default(),
+            };
+            api.post_alerts(&[alert]).await?;
         }
     }
     Ok(())
@@ -250,13 +247,6 @@ fn diagnostic(message: std::fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "{message}");
 }
 
-fn into_array(value: Value) -> Result<Vec<Value>> {
-    match value {
-        Value::Array(items) => Ok(items),
-        _ => Err(Error::Failed("expected a JSON array from server".into())),
-    }
-}
-
 fn required_text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
     value
         .as_str()
@@ -267,7 +257,7 @@ fn cell(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
-fn print_json(out: &mut impl Write, value: &Value) -> io::Result<()> {
+fn print_json(out: &mut impl Write, value: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer_pretty(&mut *out, value).map_err(io::Error::from)?;
     writeln!(out)
 }

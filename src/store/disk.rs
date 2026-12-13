@@ -229,16 +229,18 @@ fn notification_key(key: &NotificationKey) -> Result<String, StoreError> {
     serde_json::to_string(&[&key.group_key, &key.receiver, &key.integration]).map_err(corrupt)
 }
 
-pub(super) fn insert(database: &Database, record: &Record, json: &[u8]) -> Result<(), StoreError> {
-    let (table, key) = match record {
-        Record::Silence(record) => (SILENCES, record.id.to_string()),
-        Record::Notification(record) => (NOTIFICATIONS, notification_key(&record.key)?),
-    };
+pub(super) fn insert(database: &Database, writes: &[(Record, Vec<u8>)]) -> Result<(), StoreError> {
     let tx = begin_write(database)?;
-    tx.open_table(table)
-        .map_err(io_error)?
-        .insert(key.as_str(), json)
-        .map_err(io_error)?;
+    for (record, json) in writes {
+        let (table, key) = match record {
+            Record::Silence(record) => (SILENCES, record.id.to_string()),
+            Record::Notification(record) => (NOTIFICATIONS, notification_key(&record.key)?),
+        };
+        tx.open_table(table)
+            .map_err(io_error)?
+            .insert(key.as_str(), json.as_slice())
+            .map_err(io_error)?;
+    }
     tx.commit().map_err(io_error)
 }
 

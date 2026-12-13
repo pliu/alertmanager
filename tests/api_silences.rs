@@ -445,6 +445,18 @@ impl StateStore for FailingStore {
         }
     }
 
+    async fn replace_silence(
+        &self,
+        ended: Silence,
+        new: Silence,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        if self.fail.load(Ordering::Relaxed) {
+            return Err(StoreError::Io("private store error details".into()));
+        }
+        self.inner.replace_silence(ended, new, now).await
+    }
+
     fn snapshot(&self) -> Vec<Record> {
         self.inner.snapshot()
     }

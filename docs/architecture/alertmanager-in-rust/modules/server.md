@@ -36,6 +36,7 @@ pub struct App {
     /* pipeline: tokio::sync::RwLock<Arc<Pipeline>>, flags */
 }
 pub struct Pipeline {
+    pub notifier: Arc<Notifier>,
     pub config: Arc<Config>,
     pub router: Arc<Router>,
     pub inhibitor: Arc<Inhibitor>,
@@ -45,7 +46,7 @@ impl App {
     /// A copy of the reference; the lock is released at once.
     pub async fn pipeline(&self) -> Arc<Pipeline>;
     /// Alerts as received. The API has validated them and applied the default times.
-    pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), ShuttingDown>;
+    pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), IngestError>;
     pub async fn reload(&self) -> Result<(), ConfigError>;
     pub async fn shutdown(&self);
 }
@@ -66,7 +67,7 @@ This is the only module that knows all others. `App` is shared with the API hand
 
 ### Ingestion
 
-`ingest` holds the pipeline's read lock for its whole duration. First, it puts all alerts of the request into the alert store and gives each result to `Inhibitor::observe`. Then it gives each to `Dispatcher::insert`. All this is in memory, so the request is answered quickly and does not wait for notifications.
+A mutex orders ingestion batches across all three indexes. While holding a pipeline read lock, `ingest` checks group capacity before updating the alert store. For each fingerprint it keeps the newest revision in the batch, observes all revisions in that set for inhibition, then inserts them into the dispatcher. All this is in memory, so the request is answered quickly and does not wait for notifications.
 
 ### Reload
 
@@ -88,7 +89,7 @@ sequenceDiagram
 
 - Everything that can fail, including the creation of the HTTP clients, happens before the old pipeline is stopped. A failure to create a client is reported as a `Problem` of its webhook. If anything fails, the old pipeline continues, the problems are logged, and the metric for the last reload is set to 0.
 - The new pipeline gets all firing alerts from the alert store, plus the alerts that the old groups still held. The second part has resolved alerts whose notification is still pending. If an alert is in both, the higher `revision` is used.
-- All groups start again with `group_wait`. The notification log prevents repeated notifications for unchanged routes.
+- The new dispatcher keeps the earlier of the previous deadline for the same group key and a fresh `group_wait`. Repeated reloads cannot indefinitely delay the first delivery. The server rejects a reload if the new group limit cannot accommodate existing alerts.
 - Flags cannot be reloaded.
 
 ### Periodic work
@@ -107,6 +108,8 @@ On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts 
 Logs go to standard error. A selector error at runtime is logged as a warning with the kind and the route ID, silence ID or rule name, at most once per minute for each of them.
 
 ### Metrics
+
+Each `App` owns its registry and selector diagnostics. Reloads reuse both.
 
 | Metric | Type | Labels |
 |---|---|---|

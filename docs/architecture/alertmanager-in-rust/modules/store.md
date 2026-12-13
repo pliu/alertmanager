@@ -23,6 +23,7 @@ pub struct NotificationKey { pub group_key: String, pub receiver: String, pub in
 
 pub struct NotificationEntry {
     pub key: NotificationKey,
+    pub destination: Option<[u8; 32]>, // SHA-256 digest, absent in legacy records
     /// Alerts that the receiver currently believes to be firing.
     pub firing: BTreeSet<Fingerprint>,
     /// Time of the last delivered notification.
@@ -42,6 +43,7 @@ pub trait StateStore: Send + Sync {
     fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>>;
     /// Merges one record. Returns whether it replaced the stored version.
     async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
+    async fn replace_silence(&self, ended: Silence, new: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
     /// All records, for a full exchange between instances.
     fn snapshot(&self) -> Vec<Record>;
     async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
@@ -83,6 +85,7 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 | `notifications` | JSON array of group key, receiver and integration | Record as JSON |
 
 - At startup all records are read into memory, and reads never touch the file.
+- `replace_silence` checks both records, commits them in one transaction and publishes the pair under one cache write lock. A failed comparison changes neither record.
 - `merge` is serialized by one async lock. It compares, commits a durable transaction on a blocking thread, then updates memory. When it returns, the change survives a crash.
 - If the commit fails, memory stays unchanged and the caller gets the error.
 - If another process has the file open, `open` returns `Locked`. An unknown version or unreadable record also prevents startup. The server never discards state by itself.

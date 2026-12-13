@@ -29,6 +29,8 @@ use yaml::Node;
 #[derive(Debug)]
 pub struct Config {
     pub resolve_timeout: Duration,
+    pub max_groups: usize,
+    pub max_concurrent_webhooks: usize,
     pub route: RouteConfig,
     pub receivers: BTreeMap<String, Arc<Receiver>>,
     pub inhibit_rules: Vec<InhibitRule>,
@@ -118,6 +120,28 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
         validation.duration(&global, "resolve_timeout", DEFAULT_RESOLVE, false)
     });
 
+    let mut limit = |name, default, min, max| {
+        let Some(node) = root.get("global").and_then(|g| g.get(name)) else {
+            return default;
+        };
+        match node.value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if (min..=max).contains(&n) => n,
+            _ => {
+                validation.problem(
+                    node.path,
+                    format!("expected a value from {min} through {max}"),
+                );
+                default
+            }
+        }
+    };
+    let max_groups = limit("max_groups", 0, 0, usize::MAX);
+    let max_concurrent_webhooks = limit(
+        "max_concurrent_webhooks",
+        64,
+        1,
+        tokio::sync::Semaphore::MAX_PERMITS,
+    );
     validation.required(&root, "receivers");
     let mut receivers = BTreeMap::new();
     let mut receiver_names = BTreeSet::new();
@@ -177,6 +201,8 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
     }
     Ok(Config {
         resolve_timeout,
+        max_groups,
+        max_concurrent_webhooks,
         route: route.expect("validated configuration has a root route"),
         receivers,
         inhibit_rules,
@@ -249,6 +275,8 @@ impl Config {
         struct Global {
             #[serde(serialize_with = "serialize_duration")]
             resolve_timeout: Duration,
+            max_groups: usize,
+            max_concurrent_webhooks: usize,
         }
 
         #[derive(Serialize)]
@@ -263,6 +291,8 @@ impl Config {
         let document = Document {
             global: Global {
                 resolve_timeout: self.resolve_timeout,
+                max_groups: self.max_groups,
+                max_concurrent_webhooks: self.max_concurrent_webhooks,
             },
             route: route::RouteYaml::new(&self.route, true),
             receivers: self.receivers.values().map(Arc::as_ref).collect(),

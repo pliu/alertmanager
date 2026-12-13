@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::selector::LabelMap;
+use crate::labels::LabelMap;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LabelError {

@@ -254,6 +254,13 @@ async fn reload_reports_client_creation_failure_at_named_webhook() {
     ));
     std::fs::write(&server.config_file, config).unwrap();
     assert!(config::load(&server.config_file).is_ok());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_amtool"))
+        .arg("check-config")
+        .arg(&server.config_file)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("webhook_configs[1]"));
     let original = server.app.pipeline().await;
 
     let http = HttpServer::start(server::routes(server.app.clone())).await;
@@ -321,6 +328,7 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
     let now = DateTime::UNIX_EPOCH;
     let store = Arc::new(MemoryStore::new());
     let record = NotificationEntry {
+        destination: None,
         key: NotificationKey {
             group_key: "group".into(),
             receiver: "db".into(),
@@ -364,4 +372,60 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
     sleep(Duration::from_secs(14 * 60)).await;
     assert!(store.notification(&record.key).is_none());
     app.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_ingestion_publishes_the_last_store_revision() {
+    let server = TestApp::start().await;
+    let mut writers = tokio::task::JoinSet::new();
+    for n in 0..32 {
+        let app = server.app.clone();
+        writers.spawn(async move {
+            let mut alert = firing_alert("Race");
+            if n % 2 == 0 {
+                alert.ends_at = Utc::now();
+            }
+            app.ingest(vec![alert]).await.unwrap();
+        });
+    }
+    while let Some(result) = writers.join_next().await {
+        result.unwrap();
+    }
+    let current = server
+        .app
+        .alerts
+        .get(firing_alert("Race").labels.fingerprint())
+        .unwrap();
+    let groups = server.app.pipeline().await.dispatcher.groups();
+    if let Some(group) = groups.first() {
+        assert_eq!(group.alerts[0].revision, current.revision);
+    } else {
+        assert!(!current.is_firing(Utc::now()));
+    }
+    server.app.shutdown().await;
+}
+
+#[tokio::test]
+async fn lowering_group_capacity_preserves_the_live_pipeline_on_rejection() {
+    let mut server = TestApp::start().await;
+    let live = server.app.pipeline().await;
+    server
+        .app
+        .ingest(vec![firing_alert("A"), firing_alert("B")])
+        .await
+        .unwrap();
+    std::fs::write(
+        &server.config_file,
+        format!("global: {{max_groups: 1}}\n{}", yaml(&server.webhook.url)),
+    )
+    .unwrap();
+    let error = server.app.reload().await.unwrap_err();
+    assert_eq!(error.problems[0].path, "global.max_groups");
+    assert!(Arc::ptr_eq(&live, &server.app.pipeline().await));
+    assert_eq!(live.dispatcher.groups().len(), 2);
+    let mut delivered = [server.deliver().await, server.deliver().await];
+    delivered.sort_by_key(|message| message["groupKey"].as_str().unwrap().to_string());
+    assert_eq!(delivered[0]["groupLabels"]["alertname"], "A");
+    assert_eq!(delivered[1]["groupLabels"]["alertname"], "B");
+    server.app.shutdown().await;
 }

@@ -85,7 +85,7 @@ flowchart LR
   N --> W[Webhooks]
 ```
 
-- `selector` is used by `config`, `silences`, `inhibition`, `dispatch` and `api`. It depends on no other module except the label types in `alerts`.
+- `selector` is used by `config`, `silences`, `inhibition`, `dispatch` and `api`. Both `selector` and `alerts` use the CEL label map from `labels`.
 - `config` produces one immutable `Config`. `server` builds the configuration-dependent parts from it: routing tree, inhibitor, dispatcher and notifier. Together they are called the **pipeline**. A reload replaces the whole pipeline.
 - The alert store, the state store and silences live for the whole process and survive reloads.
 - Ingestion uses direct calls, not an event bus. The server's `ingest` function writes to the alert store, then the inhibitor, then the dispatcher.
@@ -119,7 +119,7 @@ sequenceDiagram
 1. **When in doubt, notify.** If a selector fails at runtime, it counts as "does not match". A failing silence silences nothing, a failing inhibition rule inhibits nothing, and a failing route passes the alert to its parent's receiver.
 2. **Reject mistakes early.** Syntax errors, unknown names and functions, invalid regular expressions and non-boolean expressions are reported when a configuration is loaded or a silence is created.
 3. **A missing label equals an empty one**, as everywhere in Prometheus. `labels.team != "db"` is true for an alert without a `team` label. This also means that selectors never fail because a label is absent.
-4. **Delivery is at least once.** A crash after a webhook accepted a notification but before this was recorded causes one duplicate.
+4. **Receivers should tolerate duplicate deliveries.** A crash after webhook acceptance but before recording success may cause a repeat. Alerts and pending deliveries are in memory and need a sender refresh after restart.
 
 ### Labels never change
 
@@ -136,7 +136,7 @@ A selector sees only labels, and labels are an alert's identity. An alert's rout
 
 ### Ready for clustering
 
-Only the store would be shared between instances. Its records are whole values with an update time and a deterministic merge rule, so instances can exchange them in any order and more than once. Every local write already uses the same `merge` operation that a remote write would use. A later clustering layer can wrap the store and forward records. This version contains no network code, peer settings or leader logic for it.
+Only the store would be shared between instances. Its records are whole values with an update time and a deterministic merge rule, so instances can exchange them in any order and more than once. Local writes apply the same merge rules, including both records in a silence replacement. A later clustering layer can wrap the store and forward records. This version contains no network code, peer settings or leader logic for it.
 
 ### Common conventions
 

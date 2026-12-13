@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -8,7 +8,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::alerts::{Fingerprint, LabelSet};
-use crate::diagnostics::{SelectorKind, report_selector_error};
+use crate::diagnostics::{Reporter, SelectorKind};
 use crate::selector::Selector;
 use crate::store::{Record, Silence, StateStore, StoreError, next_updated_at};
 use crate::time::{Clock, rfc3339_millis, truncate_to_millis};
@@ -17,6 +17,7 @@ use crate::time::{Clock, rfc3339_millis, truncate_to_millis};
 mod tests;
 
 pub struct Silences {
+    pub(crate) reporter: Reporter,
     inner: Arc<Inner>,
 }
 
@@ -25,7 +26,8 @@ struct Inner {
     clock: Arc<dyn Clock>,
     retention: Duration,
     writer: AsyncMutex<()>,
-    cache: Mutex<MatchCache>,
+    cache: RwLock<Arc<MatchCache>>,
+    alerts: Mutex<HashMap<Fingerprint, Arc<Mutex<AlertMatches>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -80,12 +82,14 @@ pub enum SilenceError {
 impl Silences {
     pub fn new(store: Arc<dyn StateStore>, clock: Arc<dyn Clock>, retention: Duration) -> Self {
         Self {
+            reporter: Reporter::default(),
             inner: Arc::new(Inner {
                 store,
                 clock,
                 retention,
                 writer: AsyncMutex::new(()),
-                cache: Mutex::new(MatchCache::default()),
+                cache: Default::default(),
+                alerts: Default::default(),
             }),
         }
     }
@@ -117,18 +121,43 @@ impl Silences {
 
     /// Returns matching active silence IDs in ascending order.
     pub fn silenced_by(&self, labels: &LabelSet, now: DateTime<Utc>) -> Vec<Uuid> {
-        let mut cache = self.inner.cache.lock().unwrap();
-        cache.refresh(self.inner.store.as_ref());
-        cache.matches(labels, now)
+        let per_alert = self
+            .inner
+            .alerts
+            .lock()
+            .unwrap()
+            .entry(labels.fingerprint())
+            .or_default()
+            .clone();
+        let mut alert = per_alert.lock().unwrap();
+        let store = self.inner.store.as_ref();
+        let snapshot = loop {
+            let previous = self.inner.cache.read().unwrap().clone();
+            let revision = store.silence_revision();
+            if previous.revision == Some(revision)
+                && previous.expired_through.is_none_or(|end| now >= end)
+                && previous.next_expiry.is_none_or(|end| now < end)
+            {
+                break previous;
+            }
+            // Compile outside the shared lock. Never overwrite a snapshot a
+            // concurrent reader has already refreshed.
+            let next = Arc::new(previous.refresh(store, revision, now));
+            let mut cache = self.inner.cache.write().unwrap();
+            if Arc::ptr_eq(&previous, &cache) {
+                *cache = next.clone();
+                break next;
+            }
+        };
+        snapshot.matches(&mut alert, labels, now, &self.reporter)
     }
 
     /// Drops cached results for alerts that no longer exist.
     pub fn retain_cache(&self, existing: &HashSet<Fingerprint>) {
         self.inner
-            .cache
+            .alerts
             .lock()
             .unwrap()
-            .alerts
             .retain(|fingerprint, _| existing.contains(fingerprint));
     }
 }
@@ -151,7 +180,7 @@ impl Inner {
             None => None,
         };
 
-        let selector = Selector::compile(&input.selector)
+        let selector = Selector::cached(&input.selector)
             .map_err(|error| SilenceError::Invalid(format!("selector: {error}")))?;
         if selector.matches(&LabelSet::empty()).unwrap_or(false) {
             return Err(SilenceError::Invalid(
@@ -188,37 +217,45 @@ impl Inner {
             ));
         }
 
-        self.write(
-            Silence {
-                id,
-                selector: input.selector,
-                starts_at,
-                ends_at,
-                created_by: input.created_by,
-                comment: input.comment,
-                updated_at: next_updated_at(now, in_place.map(|old| old.updated_at)),
-                expires_at: self.expires_at(ends_at)?,
-            },
-            now,
-        )
-        .await?;
-        if let Some(old) = previous.filter(|old| old.id != id) {
-            self.end(&old, now).await?;
+        let new = Silence {
+            id,
+            selector: input.selector,
+            starts_at,
+            ends_at,
+            created_by: input.created_by,
+            comment: input.comment,
+            updated_at: next_updated_at(now, in_place.map(|old| old.updated_at)),
+            expires_at: self.expires_at(ends_at)?,
+        };
+        if let Some(old) =
+            previous.filter(|old| old.id != id && state(old, now) != SilenceState::Expired)
+        {
+            let ended = self.ended(&old, now)?;
+            if !self.store.replace_silence(ended, new, now).await? {
+                return Err(
+                    StoreError::Io("silence replacement was rejected by the store".into()).into(),
+                );
+            }
+        } else {
+            self.write(new, now).await?;
         }
         Ok(id)
     }
 
     async fn end(&self, old: &Silence, now: DateTime<Utc>) -> Result<(), SilenceError> {
-        let mut silence = old.clone();
-        match state(old, now) {
-            SilenceState::Expired => return Ok(()),
-            SilenceState::Pending => silence.starts_at = now,
-            SilenceState::Active => {}
+        if state(old, now) == SilenceState::Expired {
+            return Ok(());
         }
+        self.write(self.ended(old, now)?, now).await
+    }
+
+    fn ended(&self, old: &Silence, now: DateTime<Utc>) -> Result<Silence, SilenceError> {
+        let mut silence = old.clone();
+        silence.starts_at = silence.starts_at.min(now);
         silence.ends_at = now;
         silence.updated_at = next_updated_at(now, Some(old.updated_at));
         silence.expires_at = self.expires_at(now)?;
-        self.write(silence, now).await
+        Ok(silence)
     }
 
     fn expires_at(&self, ends_at: DateTime<Utc>) -> Result<DateTime<Utc>, SilenceError> {
@@ -246,93 +283,84 @@ struct MatchCache {
     latest_sequence: u64,
     by_id: HashMap<Uuid, u64>,
     silences: BTreeMap<u64, CompiledSilence>,
-    alerts: HashMap<Fingerprint, AlertMatches>,
+    expired_through: Option<DateTime<Utc>>,
+    next_expiry: Option<DateTime<Utc>>,
 }
 
 struct CompiledSilence {
     record: Arc<Silence>,
-    selector: Option<Selector>,
+    selector: Option<Arc<Selector>>,
 }
 
 #[derive(Default)]
 struct AlertMatches {
     checked_through: u64,
     matching: Vec<u64>,
-    unchecked: Vec<u64>,
 }
 
 impl MatchCache {
-    fn refresh(&mut self, store: &dyn StateStore) {
-        let revision = store.silence_revision();
-        if self.revision == Some(revision) {
-            return;
-        }
-
-        // Read the revision first so a concurrent write cannot hide a newer snapshot.
-        let mut previous = std::mem::take(&mut self.by_id);
+    fn refresh(&self, store: &dyn StateStore, revision: u64, now: DateTime<Utc>) -> Self {
+        let mut next = Self {
+            revision: Some(revision),
+            latest_sequence: self.latest_sequence,
+            ..Self::default()
+        };
         for record in store.silences() {
-            let id = record.id;
-            if let Some(sequence) = previous.remove(&id) {
-                let compiled = self.silences.get_mut(&sequence).unwrap();
-                if compiled.record.selector == record.selector {
-                    compiled.record = record;
-                    self.by_id.insert(id, sequence);
-                    continue;
-                }
-                self.silences.remove(&sequence);
+            if record.ends_at <= now {
+                next.expired_through = next.expired_through.max(Some(record.ends_at));
+                continue;
             }
-
-            let selector = match Selector::compile(&record.selector) {
-                Ok(selector) => Some(selector),
-                Err(error) => {
+            next.next_expiry = Some(
+                next.next_expiry
+                    .map_or(record.ends_at, |end| end.min(record.ends_at)),
+            );
+            let id = record.id;
+            let existing = self
+                .by_id
+                .get(&id)
+                .filter(|seq| self.silences[seq].record.selector == record.selector);
+            let (sequence, selector) = if let Some(&sequence) = existing {
+                (sequence, self.silences[&sequence].selector.clone())
+            } else {
+                let selector = Selector::cached(&record.selector).map_err(|error| {
                     tracing::error!(kind = "silence", %id, %error, "stored silence selector failed to compile");
-                    None
-                }
+                }).ok();
+                next.latest_sequence += 1;
+                (next.latest_sequence, selector)
             };
-            self.latest_sequence += 1;
-            self.by_id.insert(id, self.latest_sequence);
-            self.silences
-                .insert(self.latest_sequence, CompiledSilence { record, selector });
+            next.by_id.insert(id, sequence);
+            next.silences
+                .insert(sequence, CompiledSilence { record, selector });
         }
-        for sequence in previous.into_values() {
-            self.silences.remove(&sequence);
-        }
-        self.revision = Some(revision);
+        next
     }
 
-    fn matches(&mut self, labels: &LabelSet, now: DateTime<Utc>) -> Vec<Uuid> {
+    fn matches(
+        &self,
+        alert: &mut AlertMatches,
+        labels: &LabelSet,
+        now: DateTime<Utc>,
+        reporter: &Reporter,
+    ) -> Vec<Uuid> {
         use std::ops::Bound::{Excluded, Unbounded};
-
-        let alert = self.alerts.entry(labels.fingerprint()).or_default();
-        alert.unchecked.extend(
-            self.silences
-                .range((Excluded(alert.checked_through), Unbounded))
-                .map(|(&sequence, _)| sequence),
-        );
-        alert.checked_through = self.latest_sequence;
-
-        alert.unchecked.retain(|sequence| {
-            let Some(silence) = self.silences.get(sequence) else {
-                return false;
-            };
+        for (&sequence, silence) in self
+            .silences
+            .range((Excluded(alert.checked_through), Unbounded))
+        {
             let Some(selector) = &silence.selector else {
-                return false;
+                continue;
             };
-            // An update can extend a silence skipped at its previous end time.
-            if now >= silence.record.ends_at {
-                return true;
-            }
             match selector.matches(labels) {
-                Ok(true) => alert.matching.push(*sequence),
+                Ok(true) => alert.matching.push(sequence),
                 Ok(false) => {}
-                Err(error) => report_selector_error(
+                Err(error) => reporter.report(
                     SelectorKind::Silence,
                     &silence.record.id.to_string(),
                     &error,
                 ),
             }
-            false
-        });
+        }
+        alert.checked_through = self.latest_sequence;
 
         let mut active = Vec::new();
         alert.matching.retain(|sequence| {

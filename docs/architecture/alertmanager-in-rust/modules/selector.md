@@ -81,6 +81,8 @@ Reading a missing label gives `""` instead of an error. This applies to `labels.
 
 ### Compilation
 
+Two parser threads share a bounded queue of 16 jobs. A 256-entry LRU cache reuses successfully compiled selectors for API filters and silences.
+
 1. Reject source that is longer than 4096 bytes, empty or only whitespace.
 2. Parse with the parser of the shared CEL environment, with optional syntax disabled. Return the first parse error with its position. The parser itself limits nesting depth.
 3. Walk the syntax tree and reject:
@@ -105,6 +107,7 @@ There is one `Env` per process, made from `Env::stdlib()` with these changes:
 
 ### Evaluation
 
+- Comprehensions over label maps visit keys in sorted order, including maps returned by expressions. List iteration preserves the input order.
 - Each evaluation creates a `Context` with a resolver that borrows the label maps. Nothing is shared or locked except the regex cache.
 - As in standard CEL, `true || <error>` is true and `false && <error>` is false, in either order.
 - Any remaining error, a non-boolean result or an exceeded iteration limit gives an `EvalError`. Callers treat it as "does not match", and count and log it as described in [server](server.md).

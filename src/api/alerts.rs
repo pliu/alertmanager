@@ -5,13 +5,10 @@ use axum::Json;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json, value::RawValue};
-use uuid::Uuid;
+use serde_json::value::RawValue;
 
 use crate::alerts::{Alert, LabelSet};
 use crate::config::Config;
-use crate::metrics;
 use crate::notify::muted_by_time;
 use crate::server::{App, Pipeline};
 use crate::time::rfc3339_millis;
@@ -20,21 +17,9 @@ use super::error::ApiError;
 use super::query::AlertQuery;
 use super::{Timestamp, read_json_body};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AlertInput {
-    labels: BTreeMap<String, String>,
-    #[serde(default)]
-    annotations: BTreeMap<String, String>,
-    #[serde(default, rename = "generatorURL")]
-    generator_url: String,
-    #[serde(default, deserialize_with = "given_time")]
-    starts_at: Option<DateTime<Utc>>,
-    #[serde(default, deserialize_with = "given_time")]
-    ends_at: Option<DateTime<Utc>>,
-}
+use super::model::{AlertRequest, AlertStatus, AlertView, GroupView, Receiver};
 
-impl AlertInput {
+impl AlertRequest<Timestamp> {
     fn parse(raw: &RawValue) -> Result<Self, String> {
         if !raw.get().starts_with('{') {
             return Err("expected an alert object".into());
@@ -45,12 +30,9 @@ impl AlertInput {
 
     fn into_alert(mut self, config: &Config, now: DateTime<Utc>) -> Result<Alert, String> {
         let labels = LabelSet::new(self.labels).map_err(|error| error.to_string())?;
-        let start = self.starts_at;
-        let end = self.ends_at;
-        if matches!((start, end), (Some(start), Some(end)) if end < start) {
-            return Err("endsAt is before startsAt".into());
-        }
-
+        let given = |t: Timestamp| (t.0.year() != 1).then_some(t.0);
+        let start = self.starts_at.and_then(given);
+        let end = self.ends_at.and_then(given);
         let starts_at = start.unwrap_or_else(|| end.map_or(now, |end| now.min(end)));
         let ends_at = match end {
             Some(end) => end,
@@ -60,6 +42,9 @@ impl AlertInput {
                 .filter(|end| rfc3339_millis::validate_year(end).is_ok())
                 .ok_or("default endsAt is out of range")?,
         };
+        if ends_at < starts_at {
+            return Err("endsAt is before startsAt".into());
+        }
         self.annotations.retain(|_, value| !value.is_empty());
         Ok(Alert {
             labels: Arc::new(labels),
@@ -74,14 +59,6 @@ impl AlertInput {
     }
 }
 
-fn given_time<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<DateTime<Utc>>, D::Error> {
-    Ok(Option::<Timestamp>::deserialize(deserializer)?
-        .map(|timestamp| timestamp.0)
-        .filter(|time| time.year() != 1))
-}
-
 pub(super) async fn receive(
     State(app): State<Arc<App>>,
     request: Request,
@@ -92,18 +69,23 @@ pub(super) async fn receive(
     let body = read_json_body(request).await?;
     let raw_alerts: Vec<&RawValue> = serde_json::from_slice(&body)
         .map_err(|error| ApiError::bad_request(format!("invalid alert array: {error}")))?;
-    let inputs: Vec<_> = raw_alerts.into_iter().map(AlertInput::parse).collect();
+    let inputs: Vec<_> = raw_alerts.into_iter().map(AlertRequest::parse).collect();
     let mut errors = Vec::new();
+    let (mut firing, mut resolved) = (0, 0);
     app.ingest_with(|config, now| {
         let mut alerts = Vec::new();
         for (index, input) in inputs.into_iter().enumerate() {
             match input.and_then(|input| input.into_alert(config, now)) {
                 Ok(alert) => {
-                    metrics::alert_received(alert.is_firing(now));
+                    if alert.is_firing(now) {
+                        firing += 1;
+                    } else {
+                        resolved += 1;
+                    }
                     alerts.push(alert);
                 }
                 Err(reason) => {
-                    metrics::invalid_alert();
+                    app.metrics.invalid_alert();
                     errors.push(format!("alert[{index}]: {reason}"));
                 }
             }
@@ -111,7 +93,8 @@ pub(super) async fn receive(
         alerts
     })
     .await
-    .map_err(|_| ApiError::shutting_down())?;
+    .map_err(|error| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?;
+    app.metrics.alerts_received(firing, resolved);
     if errors.is_empty() {
         Ok(StatusCode::OK)
     } else {
@@ -122,7 +105,7 @@ pub(super) async fn receive(
 pub(super) async fn list(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
-) -> Result<Json<Vec<Value>>, ApiError> {
+) -> Result<Json<Vec<AlertView>>, ApiError> {
     let query = AlertQuery::parse(query, false)?;
     let (pipeline, alerts, now) = app
         .read_pipeline(|pipeline| {
@@ -141,7 +124,7 @@ pub(super) async fn list(
             let status = AlertStatus::new(&app, &pipeline, &alert.labels, now, &[]);
             status
                 .included(&query)
-                .then(|| alert_json(alert, &receivers, &status))
+                .then(|| AlertView::new(alert, receivers, status))
         })
         .collect();
     Ok(Json(alerts))
@@ -150,7 +133,7 @@ pub(super) async fn list(
 pub(super) async fn groups(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
-) -> Result<Json<Vec<Value>>, ApiError> {
+) -> Result<Json<Vec<GroupView>>, ApiError> {
     let query = AlertQuery::parse(query, true)?;
     let (pipeline, mut groups, now) = app
         .read_pipeline(|pipeline| {
@@ -178,39 +161,33 @@ pub(super) async fn groups(
                     }
                     any_active |= status.state == "active";
                     let receivers = alert_receivers(&pipeline, &alert.labels);
-                    Some(alert_json(alert, &receivers, &status))
+                    Some(AlertView::new(alert, receivers, status))
                 })
                 .collect();
             if alerts.is_empty() || (!query.muted && !any_active) {
                 return None;
             }
-            Some(json!({
-                "labels": group.labels,
-                "receiver": { "name": group.route.receiver },
-                "routeLabels": {},
-                "alerts": alerts,
-            }))
+            Some(GroupView {
+                group_key: group.key,
+                labels: group.labels,
+                receiver: Receiver {
+                    name: group.route.receiver.clone(),
+                },
+                route_labels: BTreeMap::new(),
+                alerts,
+            })
         })
         .collect();
     Ok(Json(result))
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AlertStatus<'a> {
-    state: &'static str,
-    silenced_by: Vec<Uuid>,
-    inhibited_by: Vec<String>,
-    muted_by: &'a [String],
-}
-
-impl<'a> AlertStatus<'a> {
+impl AlertStatus {
     fn new(
         app: &App,
         pipeline: &Pipeline,
         labels: &LabelSet,
         now: DateTime<Utc>,
-        muted_by: &'a [String],
+        muted_by: &[String],
     ) -> Self {
         let silenced_by = app.silences.silenced_by(labels, now);
         let inhibited_by: Vec<_> = pipeline
@@ -225,10 +202,10 @@ impl<'a> AlertStatus<'a> {
             "suppressed"
         };
         Self {
-            state,
+            state: state.into(),
             silenced_by,
             inhibited_by,
-            muted_by,
+            muted_by: muted_by.to_vec(),
         }
     }
 
@@ -249,16 +226,21 @@ fn alert_receivers(pipeline: &Pipeline, labels: &LabelSet) -> Vec<String> {
         .collect()
 }
 
-fn alert_json(alert: &Alert, receivers: &[String], status: &AlertStatus<'_>) -> Value {
-    json!({
-        "labels": alert.labels.as_ref(),
-        "annotations": alert.annotations,
-        "startsAt": rfc3339_millis::format(&alert.starts_at),
-        "endsAt": rfc3339_millis::format(&alert.ends_at),
-        "updatedAt": rfc3339_millis::format(&alert.updated_at),
-        "generatorURL": alert.generator_url,
-        "fingerprint": alert.labels.fingerprint().to_string(),
-        "receivers": receivers.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
-        "status": status,
-    })
+impl AlertView {
+    fn new(alert: &Alert, receivers: Vec<String>, status: AlertStatus) -> Self {
+        Self {
+            labels: alert.labels.as_map().clone(),
+            annotations: alert.annotations.clone(),
+            starts_at: rfc3339_millis::format(&alert.starts_at),
+            ends_at: rfc3339_millis::format(&alert.ends_at),
+            updated_at: rfc3339_millis::format(&alert.updated_at),
+            generator_url: alert.generator_url.clone(),
+            fingerprint: alert.labels.fingerprint().to_string(),
+            receivers: receivers
+                .into_iter()
+                .map(|name| Receiver { name })
+                .collect(),
+            status,
+        }
+    }
 }

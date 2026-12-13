@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use alertmanager::config;
 use alertmanager::dispatch::{Flush, Flusher};
-use alertmanager::notify::Notifier;
 use alertmanager::server::{self, App};
 use alertmanager::silences::SilenceInput;
 use alertmanager::store::MemoryStore;
@@ -298,16 +297,7 @@ receivers:
     }
 
     let pipeline = app.pipeline().await;
-    let notifier = Notifier::new(
-        pipeline.config.clone(),
-        app.silences.clone(),
-        pipeline.inhibitor.clone(),
-        app.store.clone(),
-        clock.clone(),
-        external_url,
-        RETENTION,
-    )
-    .unwrap();
+    let notifier = &pipeline.notifier;
     let flush = |name: &str| {
         let group = pipeline
             .dispatcher
@@ -399,4 +389,30 @@ receivers:
 
     app.shutdown().await;
     webhook.abort();
+}
+
+#[tokio::test]
+async fn application_registries_do_not_share_alert_counters() {
+    let build = || {
+        common::app_and_router(
+            "route: {receiver: test}\nreceivers: [{name: test}]",
+            Arc::new(MemoryStore::new()),
+        )
+    };
+    let (_, first) = build();
+    let (_, second) = build();
+    empty_ok(
+        request(
+            &first,
+            Method::POST,
+            "/api/v2/alerts",
+            Some("application/json"),
+            r#"[{"labels":{"a":"b"}}]"#,
+        )
+        .await,
+    )
+    .await;
+    let name = r#"alerts_received_total{status="firing"}"#;
+    assert_eq!(Scrape::get(&first).await.samples[name], 1.0);
+    assert_eq!(Scrape::get(&second).await.samples[name], 0.0);
 }

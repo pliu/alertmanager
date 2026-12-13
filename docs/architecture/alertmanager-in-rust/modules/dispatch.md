@@ -80,7 +80,7 @@ The key of a group identifies it in the notification log, so it must be the same
 
 - The ID of the root is `{}`. A child's ID is its parent's ID, `/`, and its selector text in braces, for example `{}/{labels.team == "db"}`.
 - If siblings have the same selector text, the second and later ones get `#2`, `#3` and so on at the end.
-- A group key is the route ID, `:` and the group labels in name order, for example `{}/{labels.team == "db"}:{alertname="Down", cluster="a"}`. Label values are quoted like JSON strings.
+- A group key is the route ID, `:` and the group labels in name order, for example `{}/{labels.team == "db"}:{alertname="Down", cluster="a"}`. Label values use JSON string quoting. Label names outside `[A-Za-z0-9_]+` use the same quoting. Selector text escapes `%` as `%25` and `}` as `%7D` before adding the path delimiters.
 
 Changing a selector's text changes the key, so its current alerts are notified once more. The group labels are the labels named in `group_by` that the alert has, or all its labels for `...`.
 
@@ -97,7 +97,7 @@ stateDiagram-v2
 
 - All groups are in one map behind a lock that is never held across an `await`. Each group has a Tokio task for its timer. `insert` adds the alert to the group of each matching route, and creates the group and its task if necessary.
 - A group has at most one version of each alert. A version with a lower `revision` than the stored one is ignored, so concurrent requests cannot bring back an old state.
-- The first flush happens `group_wait` after the group was created, even for alerts that started long ago. This way, alerts arriving after a restart are still grouped.
+- The first flush happens `group_wait` after the group was created, even for alerts that started long ago. Alerts arriving after a restart are still grouped. On a live reload a surviving key keeps its previous deadline if that is earlier.
 - Further flushes happen every `group_interval`, measured between the starts of flushes. If a flush takes longer, the next one follows immediately. Flushes of one group never overlap.
 - A flush takes a copy of the alerts and fixes `now`. It is cancelled after `group_interval`, or 10 seconds if that is longer.
 - If the flush succeeds, alerts that were resolved at `now` and have not been updated since are removed. If it fails, all alerts stay and are tried again at the next flush.

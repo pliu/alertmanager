@@ -26,6 +26,7 @@ fn silence(id: u128, comment: &str, updated_at: DateTime<Utc>) -> Silence {
 
 fn notification(group_key: &str, notified_at: DateTime<Utc>) -> NotificationEntry {
     NotificationEntry {
+        destination: None,
         key: NotificationKey {
             group_key: group_key.into(),
             receiver: "receiver".into(),
@@ -468,4 +469,73 @@ async fn purge_can_retry_after_a_failed_commit() {
     assert!(store.snapshot().is_empty());
     drop(store);
     assert!(RedbStore::open(dir.path()).unwrap().snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn replacement_commits_both_silences_or_neither_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || RedbStore::open(dir.path()).unwrap();
+    let old = silence(1, "first", NOW);
+    let mut ended = silence(1, "first", NOW + TimeDelta::seconds(1));
+    ended.ends_at = NOW;
+    let new = silence(2, "second", NOW);
+    let store = open();
+    assert!(
+        store
+            .merge(Record::Silence(old.clone()), NOW)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .replace_silence(old.clone(), new.clone(), NOW)
+            .await
+            .unwrap()
+    );
+    drop(store);
+    let store = open();
+    assert_eq!(store.silences().len(), 1);
+    assert!(
+        store
+            .replace_silence(ended.clone(), new.clone(), NOW)
+            .await
+            .unwrap()
+    );
+    drop(store);
+    let store = open();
+    assert_eq!(store.silence(old.id).as_deref(), Some(&ended));
+    assert_eq!(store.silence(new.id).as_deref(), Some(&new));
+}
+
+#[tokio::test]
+async fn sync_failure_cannot_split_a_silence_replacement() {
+    for fail_at in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, fail_on_sync) = store_with_sync_fault(dir.path());
+        let old = silence(1, "first", NOW);
+        let mut ended = silence(1, "first", NOW + TimeDelta::seconds(1));
+        ended.ends_at = NOW;
+        let new = silence(2, "second", NOW);
+        store
+            .merge(Record::Silence(old.clone()), NOW)
+            .await
+            .unwrap();
+        fail_on_sync.store(fail_at, Ordering::Relaxed);
+        assert!(matches!(
+            store.replace_silence(ended.clone(), new.clone(), NOW).await,
+            Err(StoreError::Io(_))
+        ));
+        assert_eq!(store.silence(old.id).as_deref(), Some(&old));
+        assert!(store.silence(new.id).is_none());
+        drop(store);
+        // The failed sync can occur on either side of the durable commit.
+        let reopened = RedbStore::open(dir.path()).unwrap();
+        if fail_at == 1 {
+            assert_eq!(reopened.silence(old.id).as_deref(), Some(&old));
+            assert!(reopened.silence(new.id).is_none());
+        } else {
+            assert_eq!(reopened.silence(old.id).as_deref(), Some(&ended));
+            assert_eq!(reopened.silence(new.id).as_deref(), Some(&new));
+        }
+    }
 }

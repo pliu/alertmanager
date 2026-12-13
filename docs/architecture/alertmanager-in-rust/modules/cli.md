@@ -34,7 +34,7 @@ The server URL comes from `--url`, else the environment variable `ALERTMANAGER_U
 ## Interactions
 
 - Uses [api](api.md) over HTTP.
-- `check-config` and `config routes test` work without a server and use [config](config.md) and [dispatch](dispatch.md) directly.
+- `check-config` and `config routes test` work without a server and use [config](config.md) and [dispatch](dispatch.md) directly. `check-config` also builds the same webhook HTTP clients as the server, without sending test requests.
 
 ## Behavior
 

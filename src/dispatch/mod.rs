@@ -58,7 +58,10 @@ enum Shutdown {
 
 type Alerts = BTreeMap<Fingerprint, Arc<Alert>>;
 
+pub(crate) type Deadlines = BTreeMap<String, Instant>;
+
 struct Group {
+    next_flush: Option<Instant>,
     labels: BTreeMap<String, String>,
     route: Arc<Route>,
     alerts: Alerts,
@@ -84,6 +87,10 @@ impl Dispatcher {
     }
 
     pub fn insert(&self, alert: Arc<Alert>) {
+        self.insert_with_deadlines(alert, &Deadlines::new());
+    }
+
+    pub(crate) fn insert_with_deadlines(&self, alert: Arc<Alert>, deadlines: &Deadlines) {
         let routes = self.router.find(&alert.labels);
         let mut groups = self.state.groups();
         if !matches!(*self.shutdown.borrow(), Shutdown::Running) {
@@ -93,13 +100,19 @@ impl Dispatcher {
             let labels = route.group_labels(&alert.labels);
             let key = route.group_key(&labels);
             let group = groups.entry(key.clone()).or_insert_with(|| {
-                let first_flush = Instant::now().checked_add(route.group_wait);
+                // A reload may accelerate a group, but cannot postpone it indefinitely.
+                let first_flush = Instant::now()
+                    .checked_add(route.group_wait)
+                    .into_iter()
+                    .chain(deadlines.get(&key).copied())
+                    .min();
                 tokio::spawn(Arc::clone(&self.state).run_group(
                     self.shutdown.subscribe(),
                     key,
                     first_flush,
                 ));
                 Group {
+                    next_flush: first_flush,
                     labels,
                     route,
                     alerts: BTreeMap::new(),
@@ -107,6 +120,29 @@ impl Dispatcher {
             });
             keep_latest(&mut group.alerts, Arc::clone(&alert));
         }
+    }
+
+    // Ingestion serializes producers. During admission, timers can only
+    // remove groups, so the projected size is an upper bound.
+    pub(crate) fn fits<'a>(
+        &self,
+        labels: impl Iterator<Item = &'a crate::alerts::LabelSet>,
+        limit: usize,
+    ) -> bool {
+        if limit == 0 {
+            return true;
+        }
+        let mut keys = std::collections::HashSet::new();
+        for set in labels {
+            for route in self.router.find(set) {
+                keys.insert(route.group_key(&route.group_labels(set)));
+                if keys.len() > limit {
+                    return false;
+                }
+            }
+        }
+        let groups = self.state.groups();
+        groups.len() + keys.iter().filter(|key| !groups.contains_key(*key)).count() <= limit
     }
 
     pub fn groups(&self) -> Vec<GroupView> {
@@ -129,10 +165,14 @@ impl Dispatcher {
     /// Stops all timers, gives running flushes up to `grace` to finish, and
     /// returns the remaining alerts once per fingerprint.
     pub async fn stop(&self, grace: Duration) -> Vec<Arc<Alert>> {
+        self.drain(grace).await.0
+    }
+
+    pub(crate) async fn drain(&self, grace: Duration) -> (Vec<Arc<Alert>>, Deadlines) {
         {
             let _groups = self.state.groups();
             if !matches!(*self.shutdown.borrow(), Shutdown::Running) {
-                return Vec::new();
+                return Default::default();
             }
             self.shutdown.send_replace(Shutdown::Stopping {
                 deadline: Instant::now().checked_add(grace),
@@ -142,12 +182,16 @@ impl Dispatcher {
         self.shutdown.closed().await;
 
         let mut alerts = BTreeMap::new();
-        for group in std::mem::take(&mut *self.state.groups()).into_values() {
+        let mut deadlines = Deadlines::new();
+        for (key, group) in std::mem::take(&mut *self.state.groups()) {
+            if let Some(deadline) = group.next_flush {
+                deadlines.insert(key, deadline);
+            }
             for alert in group.alerts.into_values() {
                 keep_latest(&mut alerts, alert);
             }
         }
-        alerts.into_values().collect()
+        (alerts.into_values().collect(), deadlines)
     }
 }
 
@@ -198,9 +242,11 @@ impl DispatchState {
             let interval = flush.route.group_interval;
             next_flush = started_at.checked_add(interval);
             let deadline = started_at.checked_add(interval.max(Duration::from_secs(10)));
-            if self.flush(flush, deadline, &mut shutdown).await {
-                let mut groups = self.groups();
-                let group = groups.get_mut(&key).expect("group has a running timer");
+            let success = self.flush(flush, deadline, &mut shutdown).await;
+            let mut groups = self.groups();
+            let group = groups.get_mut(&key).expect("group has a running timer");
+            group.next_flush = next_flush;
+            if success {
                 for (fingerprint, revision) in resolved {
                     if let Entry::Occupied(entry) = group.alerts.entry(fingerprint)
                         && entry.get().revision == revision

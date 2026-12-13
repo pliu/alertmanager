@@ -1,0 +1,63 @@
+# Local webhook benchmark
+
+On an Apple M4 Pro running macOS arm64, the Rust release build ingested more alerts per second and used less peak memory than Go Alertmanager v0.28.1. Go reached the median webhook earlier at both sizes. At 25,000 alerts Rust finished the burst sooner and had lower tail latency.
+
+## Median of six runs per server and size
+
+| Alerts | Server | Ingested/s | Delivered/s | POST p95 (ms) | Webhook p50 (ms) | Webhook p95 (ms) | Webhook p99 (ms) | Peak RSS (MiB) |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 5,000 | Rust | 242,862 | 31,100 | 0.70 | 130.75 | 139.37 | 140.20 | 27.68 |
+| 5,000 | Go | 180,602 | 30,896 | 1.08 | 123.08 | 132.30 | 133.47 | 62.31 |
+| 25,000 | Rust | 469,530 | 107,575 | 0.33 | 141.74 | 174.57 | 177.36 | 66.88 |
+| 25,000 | Go | 315,200 | 92,525 | 0.57 | 123.41 | 210.41 | 229.97 | 130.14 |
+
+## Method
+
+Measured the working tree after the audit fixes with rustc 1.100.0 and the official Darwin arm64 Go release. Each pair ran sequentially, alternating which server ran first. The [benchmark harness](../scripts/alertmanager_check.py) from commit `2c0f994` started a fresh process and data directory for each run. Both servers delivered every expected batch and alert.
+
+Four local clients each sent a warm-up batch followed by their share of the measured burst. Each batch held 25 distinct alerts and created one group. A single receiver accepted webhooks over loopback. Both configurations used a 100 ms group wait. Go clustering was disabled. The Rust group cap was disabled and its concurrency limit was 64 webhook attempts.
+
+Ingestion spans the first POST through the last acknowledgement. Delivery spans the first POST through the last webhook arrival. Webhook latency starts at the batch POST and includes the group wait. The Python receiver timestamps incoming requests before reading their bodies. Peak RSS covers the whole server process, including warm-up, and excludes the clients and receiver. Each percentile in the summary is the median of six per-run percentiles.
+
+The fixed wait and local Python receiver affect the delivery rates. The larger burst spreads the fixed wait across more alerts. These figures describe a short burst of new groups on one route. They do not estimate sustained capacity, repeated updates, large sets of silences, expensive CEL selectors, retries, clustering or remote receivers.
+
+## Reproducing the workload
+
+Build with `cargo build --release --locked --bins` and set `UPSTREAM` to the path of the extracted v0.28.1 binary. Each command runs one pair with Rust first. For the alternating order measurements, the same harness's `benchmark` function was called directly in reverse order on even runs.
+
+```sh
+python3 scripts/alertmanager_check.py bench --upstream "$UPSTREAM" --batches 200
+python3 scripts/alertmanager_check.py bench --upstream "$UPSTREAM" --batches 1000
+```
+
+<details>
+<summary>Individual runs</summary>
+
+| Alerts | Server | Run | Ingested/s | Delivered/s | POST p95 (ms) | Webhook p50 (ms) | Webhook p95 (ms) | Webhook p99 (ms) | Peak RSS (MiB) |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 5,000 | Rust | 1 | 321,871.20 | 32,182.10 | 0.47 | 129.44 | 139.44 | 140.25 | 27.69 |
+| 5,000 | Rust | 2 | 251,013.50 | 30,974.20 | 0.61 | 133.34 | 141.01 | 141.54 | 27.59 |
+| 5,000 | Rust | 3 | 242,656.60 | 31,228.70 | 0.71 | 131.23 | 138.96 | 139.70 | 27.72 |
+| 5,000 | Rust | 4 | 214,034.60 | 30,793.70 | 0.91 | 129.41 | 138.55 | 139.33 | 27.72 |
+| 5,000 | Rust | 5 | 243,066.50 | 31,225.40 | 0.76 | 132.43 | 139.30 | 140.15 | 27.66 |
+| 5,000 | Rust | 6 | 234,576.10 | 30,913.20 | 0.69 | 130.26 | 139.93 | 140.85 | 27.52 |
+| 5,000 | Go | 1 | 161,203.90 | 30,944.60 | 1.33 | 121.78 | 131.05 | 131.76 | 62.44 |
+| 5,000 | Go | 2 | 184,789.70 | 31,416.50 | 0.92 | 123.79 | 132.97 | 134.49 | 61.97 |
+| 5,000 | Go | 3 | 164,303.00 | 30,846.50 | 1.12 | 121.57 | 131.63 | 132.45 | 63.39 |
+| 5,000 | Go | 4 | 179,075.30 | 31,544.40 | 1.06 | 122.36 | 131.04 | 132.37 | 62.19 |
+| 5,000 | Go | 5 | 182,128.90 | 30,464.60 | 1.09 | 127.02 | 144.23 | 151.26 | 63.17 |
+| 5,000 | Go | 6 | 198,337.90 | 30,543.90 | 0.95 | 125.91 | 146.85 | 152.25 | 61.70 |
+| 25,000 | Rust | 1 | 469,152.10 | 103,438.90 | 0.33 | 141.80 | 183.66 | 188.15 | 66.53 |
+| 25,000 | Rust | 2 | 487,266.90 | 110,545.50 | 0.32 | 141.67 | 172.21 | 174.71 | 66.95 |
+| 25,000 | Rust | 3 | 469,907.90 | 109,721.40 | 0.33 | 141.20 | 171.99 | 174.41 | 66.91 |
+| 25,000 | Rust | 4 | 463,223.20 | 105,296.20 | 0.33 | 146.62 | 180.99 | 183.29 | 66.84 |
+| 25,000 | Rust | 5 | 439,197.80 | 107,127.50 | 0.36 | 140.01 | 173.75 | 176.25 | 66.97 |
+| 25,000 | Rust | 6 | 472,906.80 | 108,022.90 | 0.34 | 143.15 | 175.40 | 178.47 | 66.86 |
+| 25,000 | Go | 1 | 314,578.00 | 96,766.50 | 0.58 | 123.45 | 207.50 | 223.69 | 127.69 |
+| 25,000 | Go | 2 | 318,494.00 | 92,843.30 | 0.57 | 122.52 | 207.85 | 222.50 | 130.12 |
+| 25,000 | Go | 3 | 301,730.70 | 92,206.80 | 0.61 | 123.68 | 210.16 | 223.40 | 128.67 |
+| 25,000 | Go | 4 | 306,503.40 | 91,951.00 | 0.58 | 123.37 | 210.65 | 236.33 | 130.17 |
+| 25,000 | Go | 5 | 315,821.20 | 76,930.80 | 0.56 | 123.95 | 290.11 | 301.50 | 131.88 |
+| 25,000 | Go | 6 | 319,814.80 | 92,979.70 | 0.56 | 123.18 | 223.67 | 236.25 | 130.70 |
+
+</details>

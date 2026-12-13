@@ -81,14 +81,14 @@ With an ID, the silence must exist, otherwise the result is `NotFound`. It is ch
 | Pending | The new `starts_at` is not in the past, or not given. If not given, the old start is kept. |
 | Expired | Never |
 
-Otherwise, a new silence with a new ID is created first, and then the old one is ended if it had not expired. The old record stays as history. If ending the old one fails, the error is returned and both silences exist, which is visible and can be corrected. The selector of a given ID therefore never changes.
+Otherwise the store creates a silence with a new ID and ends the previous unexpired silence atomically. The old record stays as history. The selector of a given ID therefore never changes.
 
 `expire` sets `ends_at` to now. For a pending silence, it also sets `starts_at` to now. Expiring an expired silence succeeds and changes nothing.
 
 ### Matching
 
-- Each silence is compiled once and given the next local sequence number. Before matching, the module compares `silence_revision` with the last one it saw. If it differs, it compiles new silences and forgets purged ones. Silences that arrive by a direct store merge are thus noticed too.
-- For each alert fingerprint, a cache holds the matching silence IDs and the highest sequence number checked. Only newer silences are evaluated. This is valid because neither an alert's labels nor a silence's selector can change.
-- Cached IDs are then filtered by the silence's current state. Expired silences are not evaluated, because they cannot become active again.
+- Readers share an immutable snapshot of pending and active silences. A revision change, expiry or clock rewind across an expiry triggers a refresh outside the shared write lock. Unchanged selectors retain their sequence numbers. New selectors and returning silences receive fresh numbers.
+- For each alert fingerprint, a separate lock protects the matching sequence numbers and the highest sequence number checked. Only newer silences are evaluated. This is valid because neither an alert's labels nor a silence's selector can change.
+- Each lookup filters cached matches by current state. Retained expired history stays out of the matching loop.
 - If a stored selector no longer compiles, for example after a change of version, the silence is still listed but matches nothing. This is logged once as an error.
 - A runtime error counts as no match.

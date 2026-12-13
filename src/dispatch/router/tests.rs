@@ -189,3 +189,30 @@ receivers: [{name: default}]
         "{}/{has(labels.ungrouped)}:{}"
     );
 }
+
+#[test]
+fn delimiters_in_labels_and_selector_comments_cannot_merge_groups() {
+    let router = parse(
+        r#"
+route:
+  receiver: default
+  group_by: ['...']
+  routes:
+    - selector: 'true // parent'
+      continue: true
+      routes: [{selector: 'true'}]
+    - selector: 'true // parent}/{true'
+      receiver: second
+receivers: [{name: default}, {name: second}]
+"#,
+    );
+    let first = labels(&[("a", "b"), ("c", "d")]);
+    let second = labels(&[(r#"a="b", c"#, "d")]);
+    let routes = router.find(&first);
+    assert_eq!(routes.len(), 2);
+    assert_ne!(routes[0].id, routes[1].id);
+    assert_ne!(
+        routes[0].group_key(first.as_map()),
+        routes[0].group_key(second.as_map())
+    );
+}

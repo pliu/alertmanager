@@ -16,7 +16,7 @@ impl ApiError {
     pub(super) fn shutting_down() -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            crate::server::ShuttingDown.to_string(),
+            crate::server::IngestError::ShuttingDown.to_string(),
         )
     }
 }

@@ -47,11 +47,13 @@ pub fn decide(input: DecideInput<'_>) -> Decision {
         || !reported.is_empty()
         || (!input.firing.is_empty()
             && input.entry.is_some_and(|entry| {
-                input
-                    .now
-                    .signed_duration_since(entry.notified_at)
-                    .to_std()
-                    .is_ok_and(|elapsed| elapsed >= input.repeat_interval)
+                // Refresh a pre-digest record once, even inside the repeat interval.
+                entry.destination.is_none()
+                    || input
+                        .now
+                        .signed_duration_since(entry.notified_at)
+                        .to_std()
+                        .is_ok_and(|elapsed| elapsed >= input.repeat_interval)
             }))
     {
         let firing = input

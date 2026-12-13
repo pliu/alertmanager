@@ -420,3 +420,23 @@ fn concurrent_inserts_during_empty_group_removal_are_all_flushed() {
     assert!(dispatcher.groups().is_empty());
     assert!(runtime.block_on(dispatcher.stop(Duration::ZERO)).is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn repeated_reloads_cannot_postpone_first_notification() {
+    let start = Instant::now();
+    let (mut dispatcher, _, mut flushes) = scripted(route(10, 20), []);
+    dispatcher.insert(alert("important", 1, 0, 11));
+    for _ in 0..3 {
+        tick(3).await;
+        assert!(flushes.try_recv().is_err());
+        let (alerts, deadlines) = dispatcher.drain(Duration::ZERO).await;
+        (dispatcher, _, flushes) = scripted(route(10, 20), []);
+        for alert in alerts {
+            dispatcher.insert_with_deadlines(alert, &deadlines);
+        }
+    }
+    let flush = flushes.recv().await.unwrap();
+    assert_eq!(start.elapsed(), seconds(10));
+    assert!(flush.alerts[0].is_firing(flush.now));
+    dispatcher.stop(Duration::ZERO).await;
+}

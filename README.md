@@ -1,0 +1,58 @@
+# Alertmanager in Rust
+
+This single-instance server accepts Prometheus alerts, routes and groups them, applies silences and inhibition, and sends version 4 webhook payloads. It includes an embedded web UI and a matching `amtool` CLI.
+
+Routes, inhibition rules, silences and filters use [CEL](https://cel.dev) expressions. Convert matcher-based configurations and use the bundled CLI for silences. The current scope excludes clustering, templates, other receiver types and server-side authentication or TLS. Keep the server on a trusted network or configure an authenticated reverse proxy.
+
+## Run locally
+
+Use a current stable Rust toolchain. The build embeds the UI without a Node build step.
+
+```sh
+cargo build --release --locked --bins
+target/release/amtool check-config examples/alertmanager.yml
+target/release/alertmanager --config-file examples/alertmanager.yml \
+  --listen-address=127.0.0.1:9093 --data-dir data
+```
+
+In another terminal, send an alert and open [the UI](http://127.0.0.1:9093/).
+
+```sh
+curl --fail -H 'Content-Type: application/json' \
+  -d '[{"labels":{"alertname":"ApiDown","severity":"warning","cluster":"demo"}}]' \
+  http://127.0.0.1:9093/api/v2/alerts
+target/release/amtool --url http://127.0.0.1:9093 alert query
+```
+
+The [example](examples/alertmanager.yml) keeps warnings local. Critical alerts go to `http://127.0.0.1:5001/alerts`. Start a receiver there or change the URL before sending critical alerts. To check a route offline, run `target/release/amtool config routes test --config-file examples/alertmanager.yml severity=critical`.
+
+## Operations
+
+- Use `GET /-/ready` for readiness, `GET /metrics` for Prometheus and `POST /-/reload` or `SIGHUP` for configuration reloads. A rejected configuration leaves the old pipeline running. Client validation checks local setup without sending webhooks.
+- `global.max_groups` caps the number of live groups. The default of `0` disables the cap. The example allows 10,000. A batch exceeding the cap gets HTTP 503 before any of its alerts are stored. A reload that would exceed the cap gets HTTP 400.
+- `global.max_concurrent_webhooks` limits simultaneous delivery attempts across groups. It defaults to 64 and must be positive. Retry sleeps release the permit. Time spent waiting for a permit counts toward the flush deadline.
+- Silences and notification history live in `data/state.redb`. Use one process per data directory. To back up, stop the server and copy the file along with the configuration and referenced files. To recover, preserve the failed directory, restore a known good copy into a fresh directory and start the server with that `--data-dir`. Upstream snapshots use a different format.
+- Alerts and pending deliveries live in memory. After restart, senders must refresh alerts. A delivery can repeat if the server stops between webhook acceptance and saving history. Receivers should tolerate duplicates.
+- On upgrade, history without a destination digest can cause one early repeat of a firing group. Known resolutions still qualify for delivery. Changing the webhook URL starts fresh history for that integration. Selectors containing `%` or `}` and group label names containing punctuation other than `_` may also have new group keys.
+
+## Verification
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+node --test tests/ui/*.test.mjs
+```
+
+For browser checks, build the release binaries above and use Node 24 or later with Playwright Chromium.
+
+```sh
+browser=$(mktemp -d)
+npm install --prefix "$browser" --no-save playwright@1.62.1
+"$browser/node_modules/.bin/playwright" install chromium
+NODE_PATH="$browser/node_modules" node scripts/ui_check.cjs
+```
+
+See the [architecture overview](docs/architecture/alertmanager-in-rust/overview.md) for module contracts and [upstream comparisons and benchmarks](docs/architecture/alertmanager-in-rust/overview.md#upstream-comparison-and-performance-benchmarks) for the local webhook workload.
+
+[Local benchmark results](docs/benchmarks.md) include all six paired runs at each workload size and the measurement limits.

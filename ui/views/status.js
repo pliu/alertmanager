@@ -23,17 +23,22 @@ export function LocalTime({ value }) {
 export function Status() {
   const { data, error, loading } = useApiResource("status");
   return html`
-    <h1>Status</h1>
+    <div class="page-heading"><h1>Status</h1></div>
     <div role="status">${loading && html`<p>Loading status…</p>`}</div>
     <div role="alert">${error && html`<p class="error">${error.message}</p>`}</div>
     ${data && html`
-      <dl class="panel status-details">
-        <dt>Version</dt><dd>${data.versionInfo.version}</dd>
-        <dt>Revision</dt><dd>${data.versionInfo.revision}</dd>
-        <dt>Started</dt><dd><${LocalTime} value=${data.uptime} /></dd>
-      </dl>
-      <h2>Configuration</h2>
-      <pre class="panel">${data.config.original}</pre>
+      <section class="status-section" aria-labelledby="instance-heading">
+        <h2 id="instance-heading">Server</h2>
+        <dl class="overview status-overview">
+          <div class="panel metric"><dt>Version</dt><dd><code>${data.versionInfo.version}</code></dd></div>
+          <div class="panel metric"><dt>Revision</dt><dd><code>${data.versionInfo.revision}</code></dd></div>
+          <div class="panel metric"><dt>Started</dt><dd><${LocalTime} value=${data.uptime} /></dd></div>
+        </dl>
+      </section>
+      <section class="panel configuration" aria-labelledby="configuration-heading">
+        <h2 id="configuration-heading">Configuration</h2>
+        <pre><code>${data.config.original}</code></pre>
+      </section>
     `}
   `;
 }

@@ -64,17 +64,24 @@ function App() {
   }
 
   return html`
+    <a class="skip-link" href="#main-content" onClick=${event => {
+      event.preventDefault();
+      document.getElementById("main-content").focus();
+    }}>Skip to content</a>
     <header class="site-header">
       <div class="shell header-content">
-        <span class="site-name">Alertmanager</span>
-        <nav aria-label="Main">
+        <a class="site-name" href="#/alerts">
+          <span class="site-mark" aria-hidden="true"></span>
+          Alertmanager
+        </a>
+        <nav class="site-nav" aria-label="Main">
           <a href="#/alerts" aria-current=${path === "/alerts" ? "page" : null}>Alerts</a>
           <a href="#/silences" aria-current=${path === "/silences" || path.startsWith("/silences/") ? "page" : null}>Silences</a>
           <a href="#/status" aria-current=${path === "/status" ? "page" : null}>Status</a>
         </nav>
       </div>
     </header>
-    <main class="shell">${view}</main>
+    <main id="main-content" class="shell" tabindex="-1">${view}</main>
   `;
 }
 

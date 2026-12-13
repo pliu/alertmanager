@@ -6,7 +6,7 @@ const unreachable = "Cannot reach the server. Retrying automatically.";
 const settle = () => new Promise(setImmediate);
 
 function setup(t) {
-  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 0 });
   const document = Object.assign(new EventTarget(), { hidden: false });
   globalThis.document = document;
   const stops = [];
@@ -57,7 +57,10 @@ test("a stalled initial request reports a timeout and recovers on the next poll"
   await settle();
   requests[0].respond(["stale"]);
   await settle();
-  assert.deepEqual(result(), { data: ["fresh"], error: null, loading: false });
+  assert.deepEqual(result(), {
+    data: ["fresh"], error: null, loading: false,
+    loadedPath: "alerts/groups", updatedAt: new Date(30_000).toISOString(),
+  });
 });
 
 test("the deadline also covers the response body and preserves the previous results", async t => {
@@ -73,6 +76,7 @@ test("the deadline also covers the response body and preserves the previous resu
   assert.equal(requests[1].signal.aborted, true);
   assert.deepEqual(result(), {
     data: ["previous"], error: { message: unreachable }, loading: false,
+    loadedPath: "alerts/groups", updatedAt: new Date(0).toISOString(),
   });
 });
 
@@ -97,5 +101,28 @@ test("hiding the page and changing views cancel pending requests without errors"
   requests[2].respond({ version: "current" });
   await settle();
   tick(20_000);
-  assert.deepEqual(result(), { data: { version: "current" }, error: null, loading: false });
+  assert.deepEqual(result(), {
+    data: { version: "current" }, error: null, loading: false,
+    loadedPath: "status", updatedAt: new Date(30_000).toISOString(),
+  });
+});
+
+test("failed filters keep the last successful path and time until recovery", async t => {
+  const { watch, requests, tick, result } = setup(t);
+  const stop = watch("alerts/groups?filter=true");
+  requests[0].respond(["previous"]);
+  await settle();
+  stop();
+  watch("alerts/groups?filter=false");
+  tick(20_000);
+  assert.equal(result().loadedPath, "alerts/groups?filter=true");
+  assert.equal(result().updatedAt, new Date(0).toISOString());
+  assert.equal(result().error.message, unreachable);
+  tick(10_000);
+  requests[2].respond([]);
+  await settle();
+  assert.deepEqual(result(), {
+    data: [], error: null, loading: false,
+    loadedPath: "alerts/groups?filter=false", updatedAt: new Date(30_000).toISOString(),
+  });
 });

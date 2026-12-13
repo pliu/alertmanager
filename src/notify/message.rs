@@ -56,17 +56,6 @@ impl<'a> WebhookMessage<'a> {
         external_url: &'a str,
         max_alerts: usize,
     ) -> Self {
-        let mut common_labels = BTreeMap::new();
-        let mut common_annotations = BTreeMap::new();
-        if let Some((first, rest)) = alerts.split_first() {
-            common_labels = first.labels.as_map().clone();
-            common_annotations = first.annotations.clone();
-            for alert in rest {
-                common_labels.retain(|name, value| alert.labels.as_map().get(name) == Some(value));
-                common_annotations.retain(|name, value| alert.annotations.get(name) == Some(value));
-            }
-        }
-
         let mut ordered: Vec<_> = alerts
             .iter()
             .map(|alert| {
@@ -89,6 +78,17 @@ impl<'a> WebhookMessage<'a> {
             ordered.len().saturating_sub(max_alerts)
         };
         ordered.truncate(ordered.len() - truncated_alerts);
+
+        let mut common_labels = BTreeMap::new();
+        let mut common_annotations = BTreeMap::new();
+        if let Some(((_, first), rest)) = ordered.split_first() {
+            common_labels = first.labels.as_map().clone();
+            common_annotations = first.annotations.clone();
+            for (_, alert) in rest {
+                common_labels.retain(|name, value| alert.labels.as_map().get(name) == Some(value));
+                common_annotations.retain(|name, value| alert.annotations.get(name) == Some(value));
+            }
+        }
 
         Self {
             version: "4",

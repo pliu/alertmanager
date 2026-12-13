@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use regex_syntax::hir::{Hir, Look};
@@ -9,7 +9,7 @@ use crate::selector::Selector;
 use super::error::ApiError;
 
 pub(super) struct AlertQuery {
-    filters: Vec<Selector>,
+    filters: Vec<Arc<Selector>>,
     receiver: Option<Regex>,
     pub(super) active: bool,
     pub(super) silenced: bool,
@@ -68,12 +68,12 @@ fn compile_receiver(source: &str) -> Result<Regex, ApiError> {
         .map_err(|error| ApiError::bad_request(format!("receiver: {error}")))
 }
 
-fn compile_filter(source: &str) -> Result<Selector, ApiError> {
+fn compile_filter(source: &str) -> Result<Arc<Selector>, ApiError> {
     static LEGACY_MATCHER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*\{?\s*[a-zA-Z_][a-zA-Z0-9_]*\s*(?:=~|!~|!=|=)[^=]")
             .expect("valid matcher pattern")
     });
-    Selector::compile(source).map_err(|error| {
+    Selector::cached(source).map_err(|error| {
         let mut message = format!("filter: {error}");
         if LEGACY_MATCHER.is_match(source) {
             message.push_str(r#". Use a CEL selector such as labels.team == "db""#);

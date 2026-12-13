@@ -1,5 +1,6 @@
 mod alerts;
 mod error;
+pub mod model;
 mod query;
 mod silences;
 
@@ -64,16 +65,17 @@ async fn read_json_body(request: Request) -> Result<Bytes, ApiError> {
     })
 }
 
-async fn receivers(State(app): State<Arc<App>>) -> Json<Value> {
+async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
     let pipeline = app.pipeline().await;
-    Json(json!(
+    Json(
         pipeline
             .config
             .receivers
             .keys()
-            .map(|name| json!({ "name": name }))
-            .collect::<Vec<_>>()
-    ))
+            .cloned()
+            .map(|name| model::Receiver { name })
+            .collect(),
+    )
 }
 
 async fn status(State(app): State<Arc<App>>) -> Json<Value> {

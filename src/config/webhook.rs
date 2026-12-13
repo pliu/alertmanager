@@ -119,6 +119,13 @@ pub enum WebhookValueError {
 }
 
 impl WebhookConfig {
+    pub(crate) fn inline_url(&self) -> Option<&str> {
+        match &self.url.value {
+            SecretValue::Inline(secret) => Some(secret.expose()),
+            SecretValue::File { .. } => None,
+        }
+    }
+
     /// Returns the current URL, rereading its file when configured.
     pub fn read_url(&self) -> Result<Secret, WebhookValueError> {
         let url = self.url.read()?;

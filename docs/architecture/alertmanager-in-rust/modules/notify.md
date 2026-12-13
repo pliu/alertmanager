@@ -78,7 +78,7 @@ The message is a `POST` with `Content-Type: application/json` and `User-Agent: a
 - `endsAt` of a firing alert is always the zero time shown above.
 - Common labels and annotations are those with the same value in all alerts.
 - Alerts are ordered with firing ones first, then by start time and fingerprint.
-- `max_alerts` cuts the list after everything else has been computed, including status and common labels. `truncatedAlerts` is the number removed.
+- `max_alerts` truncates the sorted list before computing common labels and annotations. `truncatedAlerts` is the number removed. A limit of zero includes all alerts.
 
 ## Interactions
 
@@ -112,11 +112,13 @@ The webhooks of a receiver are handled concurrently and independently. The flush
 
 ### Decision
 
+Each successful delivery records a SHA-256 digest of the URL used by that attempt. The notifier checks the current destination, including changes to `url_file`, before using history from the same receiver and index. A different destination starts with empty history. A legacy record without a digest still counts for resolutions and triggers an early refresh for firing alerts.
+
 `known` is the set `entry.firing`, or empty without an entry. `ended` is the set of alerts in `known` that are now resolved, muted or not. The first matching row applies:
 
 | Condition | Decision |
 |---|---|
-| A firing alert is not in `known` | Send |
+| A firing alert is missing from `known` or the entry predates destination digests | Send |
 | `send_resolved` is true and a resolved alert that is not muted is in `known` | Send |
 | There are firing alerts, and `notified_at + repeat_interval <= now` | Send |
 | `ended` is not empty | RecordOnly with `known` minus `ended` |
@@ -150,4 +152,4 @@ The wait before a retry starts at 500 ms, doubles up to 30 s, and varies randoml
 
 A failed or cancelled webhook does not affect the others. Their results are recorded as soon as they succeed, not at the end of the flush.
 
-There is one HTTP client per webhook, made with the pipeline. It does not follow redirects and honors the usual proxy environment variables. The response body is not read, except for up to 1 KiB to log with a failure.
+There is one HTTP client per webhook, made with the pipeline. It does not follow redirects and honors the usual proxy environment variables. The client discards response bodies. A shared semaphore bounds active attempts to `global.max_concurrent_webhooks`. A retry releases its permit before backoff.

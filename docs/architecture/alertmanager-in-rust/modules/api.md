@@ -53,11 +53,13 @@ Only `labels` is required. Unknown fields are ignored. A time that is absent, `n
 | Only the end | Starts now, or at the end time if that is earlier |
 | Both | As given. The alert is invalid if it ends before it starts. |
 
-An end time from `resolve_timeout` sets `ends_at_defaulted`. Annotations with empty values are dropped.
+After applying defaults, the server rejects an end before the start. An end time from `resolve_timeout` sets `ends_at_defaulted`. Annotations with empty values are dropped.
 
-An alert is also invalid if it has no non-empty label or an empty label name. Valid alerts in a request are always stored. If some are invalid, the response is 400 and lists the index and reason of each.
+An alert is also invalid if it has no non-empty label or an empty label name. If the valid alerts would exceed `global.max_groups`, the entire batch is rejected with HTTP 503. Otherwise valid alerts are stored. If some are invalid, the response is 400 and lists the index and reason of each.
 
 ### Returned alerts and groups
+
+The server and CLI share the alert and silence types in `api::model`.
 
 ```json
 {
@@ -75,7 +77,7 @@ An alert is also invalid if it has no non-empty label or an empty label name. Va
 
 `state` is `suppressed` if any of the three lists is not empty, otherwise `active`. `mutedBy` has names of time intervals. It is filled only in groups, because it depends on the route.
 
-A group is `{"labels": {...}, "receiver": {"name": "db"}, "routeLabels": {}, "alerts": [...]}`. Groups are ordered by labels, then receiver, then group key. Alerts are ordered by fingerprint.
+Clients can track group expansion across refreshes using `groupKey`. A group is `{"groupKey": "...", "labels": {...}, "receiver": {"name": "db"}, "routeLabels": {}, "alerts": [...]}`. Groups are ordered by labels, then receiver, then group key. Alerts are ordered by fingerprint.
 
 | Parameter | For | Meaning |
 |---|---|---|
@@ -139,7 +141,7 @@ An error response has a JSON string as its body, as in the original, for example
 | 413 | Body larger than 10 MiB |
 | 415 | `POST` without `Content-Type: application/json` |
 | 500 | The store failed; details are only logged |
-| 503 | Alerts received during shutdown |
+| 503 | Shutdown or group capacity exceeded |
 
 If a silence request contains `matchers`, the response is 400 and explains that `selector` is required, with an example. Other unknown fields in a silence request are also an error, so that typing mistakes are noticed.
 

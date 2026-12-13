@@ -1,0 +1,22 @@
+global:
+  resolve_timeout: 5m
+  max_groups: 10000
+  max_concurrent_webhooks: 64
+
+route:
+  receiver: local
+  group_by: [alertname, cluster]
+  group_wait: 5s
+  group_interval: 1m
+  repeat_interval: 4h
+  routes:
+    - selector: 'labels.severity == "critical"'
+      receiver: on-call
+      group_wait: 1s
+
+receivers:
+  - name: local
+  - name: on-call
+    webhook_configs:
+      - url: http://127.0.0.1:5001/alerts
+        send_resolved: true

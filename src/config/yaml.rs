@@ -20,7 +20,14 @@ enum Shape {
 use Shape::*;
 
 const DOCUMENT: Shape = Map(&[
-    ("global", Map(&[("resolve_timeout", Duration)])),
+    (
+        "global",
+        Map(&[
+            ("resolve_timeout", Duration),
+            ("max_groups", Unsigned),
+            ("max_concurrent_webhooks", Unsigned),
+        ]),
+    ),
     ("route", Route),
     ("receivers", List(&Receiver)),
     ("inhibit_rules", List(&InhibitRule)),

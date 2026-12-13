@@ -1,9 +1,10 @@
 use std::env;
 use std::time::Duration;
 
+use alertmanager::api::model::{AlertRequest, SilenceRequest, SilenceResult};
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, Response, Url};
-use serde_json::Value;
+use serde::de::DeserializeOwned;
 
 use super::{Error, Result};
 
@@ -48,20 +49,26 @@ impl Api {
         })
     }
 
-    pub async fn get(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Value> {
+    pub async fn get<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+        query: &[(&str, &str)],
+    ) -> Result<T> {
         let request = self.read_client.get(self.url(path)).query(query);
         json(send(request).await?).await
     }
 
-    pub async fn post_alerts(&self, body: Value) -> Result {
+    pub async fn post_alerts(&self, body: &[AlertRequest<String>]) -> Result {
         let request = self.write_client.post(self.url(&["alerts"])).json(&body);
         send(request).await?;
         Ok(())
     }
 
-    pub async fn post_silence(&self, body: Value) -> Result<Value> {
+    pub async fn post_silence(&self, body: SilenceRequest<String>) -> Result<SilenceResult> {
         let request = self.write_client.post(self.url(&["silences"])).json(&body);
-        json(send(request).await?).await
+        let response = json(send(request).await?).await?;
+        serde_json::from_value(response)
+            .map_err(|_| Error::Failed("missing or invalid silenceID in server response".into()))
     }
 
     pub async fn expire(&self, id: &str) -> Result {
@@ -94,7 +101,7 @@ async fn send(request: RequestBuilder) -> Result<Response> {
     Ok(response)
 }
 
-async fn json(response: Response) -> Result<Value> {
+async fn json<T: DeserializeOwned>(response: Response) -> Result<T> {
     let status = response.status();
     let body = response.bytes().await?;
     serde_json::from_slice(&body)

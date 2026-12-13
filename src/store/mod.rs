@@ -44,6 +44,10 @@ pub struct NotificationKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationEntry {
     pub key: NotificationKey,
+    /// SHA-256 of the URL that actually accepted the delivery. Older records
+    /// have no destination and are treated as unknown on the next firing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<[u8; 32]>,
     /// Alerts that the receiver currently believes to be firing.
     pub firing: BTreeSet<Fingerprint>,
     /// Time of the last delivered notification.
@@ -107,6 +111,13 @@ pub trait StateStore: Send + Sync {
     fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>>;
     /// Merges one record. Returns whether it replaced the stored version.
     async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
+    /// Atomically publish the ended version and its replacement, or neither.
+    async fn replace_silence(
+        &self,
+        ended: Silence,
+        new: Silence,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
     /// All records, for a full exchange between instances.
     fn snapshot(&self) -> Vec<Record>;
     async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
@@ -182,7 +193,25 @@ macro_rules! impl_state_store {
                     return Ok(false);
                 }
                 self.inner
-                    .update(move |store, database| store.merge(database, record))
+                    .update(move |store, database| store.merge(database, [record]))
+                    .await
+            }
+
+            async fn replace_silence(
+                &self,
+                ended: Silence,
+                new: Silence,
+                now: DateTime<Utc>,
+            ) -> Result<bool, StoreError> {
+                if ended.id == new.id {
+                    return Ok(false);
+                }
+                let mut records = [Record::Silence(ended), Record::Silence(new)];
+                if records.iter_mut().any(|r| r.truncate_timestamps() <= now) {
+                    return Ok(false);
+                }
+                self.inner
+                    .update(move |store, database| store.merge(database, records))
                     .await
             }
 
@@ -279,10 +308,15 @@ impl Store {
         .map_err(|error| StoreError::Io(error.to_string()))?
     }
 
-    fn merge(&self, database: Option<&redb::Database>, record: Record) -> Result<bool, StoreError> {
-        let json = {
+    fn merge<const N: usize>(
+        &self,
+        database: Option<&redb::Database>,
+        records: [Record; N],
+    ) -> Result<bool, StoreError> {
+        let mut writes = Vec::with_capacity(N);
+        for record in records {
             let state = self.state.read().unwrap();
-            match &record {
+            let json = match &record {
                 Record::Silence(record) => winning_json(
                     record,
                     state.silences.get(&record.id).map(Arc::as_ref),
@@ -293,25 +327,27 @@ impl Store {
                     state.notifications.get(&record.key).map(Arc::as_ref),
                     |record| record.updated_at,
                 ),
-            }?
-        };
-        let Some(json) = json else {
-            return Ok(false);
-        };
-
+            }?;
+            let Some(json) = json else {
+                return Ok(false);
+            };
+            writes.push((record, json));
+        }
         if let Some(database) = database {
-            disk::insert(database, &record, &json)?;
+            disk::insert(database, &writes)?;
         }
         let mut state = self.state.write().unwrap();
-        match record {
-            Record::Silence(record) => {
-                state.silences.insert(record.id, Arc::new(record));
-                state.silence_revision += 1;
-            }
-            Record::Notification(record) => {
-                state
-                    .notifications
-                    .insert(record.key.clone(), Arc::new(record));
+        for (record, _) in writes {
+            match record {
+                Record::Silence(record) => {
+                    state.silences.insert(record.id, Arc::new(record));
+                    state.silence_revision += 1;
+                }
+                Record::Notification(record) => {
+                    state
+                        .notifications
+                        .insert(record.key.clone(), Arc::new(record));
+                }
             }
         }
         Ok(true)

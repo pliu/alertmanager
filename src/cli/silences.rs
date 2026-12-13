@@ -2,12 +2,12 @@ use std::env;
 use std::io::Write;
 use std::time::Duration;
 
+use alertmanager::api::model::{SilenceRequest, SilenceView};
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
-use serde_json::json;
 
 use super::args::{Output, Silence};
 use super::client::Api;
-use super::{Error, Result, cell, diagnostic, into_array, print_json, required_text, table};
+use super::{Error, Result, diagnostic, print_json, table};
 
 const DEFAULT_DURATION: Duration = Duration::from_secs(3600);
 
@@ -28,15 +28,15 @@ pub(super) async fn run(
                 ("pending", if pending { "true" } else { "false" }),
                 ("expired", if expired { "true" } else { "false" }),
             ];
-            let mut silences = into_array(api.get(&["silences"], &query).await?)?;
+            let mut silences: Vec<SilenceView> = api.get(&["silences"], &query).await?;
             if let Some(author) = created_by {
-                silences.retain(|silence| silence["createdBy"].as_str() == Some(&author));
+                silences.retain(|silence| silence.created_by == author);
             }
             match output {
-                Output::Json => print_json(out, &json!(silences))?,
+                Output::Json => print_json(out, &silences)?,
                 Output::Simple if quiet => {
                     for silence in silences {
-                        writeln!(out, "{}", required_text(&silence["id"], "id")?)?;
+                        writeln!(out, "{}", silence.id)?;
                     }
                 }
                 Output::Simple => table(
@@ -52,13 +52,13 @@ pub(super) async fn run(
                     ],
                     silences.iter().map(|silence| {
                         [
-                            cell(&silence["id"]),
-                            cell(&silence["status"]["state"]),
-                            cell(&silence["startsAt"]),
-                            cell(&silence["endsAt"]),
-                            cell(&silence["createdBy"]),
-                            cell(&silence["selector"]),
-                            cell(&silence["comment"]),
+                            silence.id.as_str(),
+                            silence.status.state.as_str(),
+                            silence.starts_at.as_str(),
+                            silence.ends_at.as_str(),
+                            silence.created_by.as_str(),
+                            silence.selector.as_str(),
+                            silence.comment.as_str(),
                         ]
                     }),
                 )?,
@@ -81,15 +81,16 @@ pub(super) async fn run(
                 None => end_after(start, duration.unwrap_or(DEFAULT_DURATION))?,
             };
             let result = api
-                .post_silence(json!({
-                    "selector": selector,
-                    "startsAt": start.to_rfc3339(),
-                    "endsAt": end,
-                    "createdBy": author,
-                    "comment": comment,
-                }))
+                .post_silence(SilenceRequest {
+                    id: None,
+                    selector,
+                    starts_at: Some(start.to_rfc3339()),
+                    ends_at: end,
+                    created_by: author,
+                    comment,
+                })
                 .await?;
-            let id = required_text(&result["silenceID"], "silenceID")?;
+            let id = result.id.as_str();
             match output {
                 Output::Json => print_json(out, &result)?,
                 Output::Simple => writeln!(out, "{id}")?,
@@ -101,14 +102,14 @@ pub(super) async fn run(
             end,
             comment,
         } => {
-            let silence = api.get(&["silence", &id], &[]).await?;
-            let state = required_text(&silence["status"]["state"], "status.state")?;
+            let silence: SilenceView = api.get(&["silence", &id], &[]).await?;
+            let state = silence.status.state.as_str();
             if state == "expired" {
                 return Err(Error::Failed(format!(
                     "silence {id} has expired. Create a new silence with 'amtool silence add'."
                 )));
             }
-            let start = required_text(&silence["startsAt"], "startsAt")?;
+            let start = silence.starts_at.as_str();
             let end = match (end, duration) {
                 (Some(end), _) => end.to_rfc3339(),
                 (None, Some(duration)) => {
@@ -123,23 +124,20 @@ pub(super) async fn run(
                     };
                     end_after(base, duration)?
                 }
-                (None, None) => required_text(&silence["endsAt"], "endsAt")?.into(),
+                (None, None) => silence.ends_at,
             };
-            let comment = match comment {
-                Some(comment) => comment,
-                None => required_text(&silence["comment"], "comment")?.into(),
-            };
+            let comment = comment.unwrap_or(silence.comment);
             let result = api
-                .post_silence(json!({
-                    "id": id,
-                    "selector": required_text(&silence["selector"], "selector")?,
-                    "startsAt": start,
-                    "endsAt": end,
-                    "createdBy": required_text(&silence["createdBy"], "createdBy")?,
-                    "comment": comment,
-                }))
+                .post_silence(SilenceRequest {
+                    id: Some(id.clone()),
+                    selector: silence.selector,
+                    starts_at: Some(start.into()),
+                    ends_at: end,
+                    created_by: silence.created_by,
+                    comment,
+                })
                 .await?;
-            let result_id = required_text(&result["silenceID"], "silenceID")?;
+            let result_id = result.id.as_str();
             if result_id != id {
                 diagnostic(format_args!("silence {id} was replaced by {result_id}"));
             }

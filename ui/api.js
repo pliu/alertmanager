@@ -75,7 +75,7 @@ export function watchApiResource(path, setResult) {
       const response = await fetch(`./api/v2/${path}`, { signal, cache: "no-store" });
       if (response.ok) {
         const data = await response.json();
-        if (!signal.aborted) setResult({ data, error: null, loading: false });
+        if (!signal.aborted) setResult({ data, error: null, loading: false, updatedAt: new Date().toISOString(), loadedPath: path });
         return;
       }
 

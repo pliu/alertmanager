@@ -2,7 +2,7 @@ import { html, useLayoutEffect, useState } from "../vendor/htm-preact.js";
 import { alertsPath, useApiResource } from "../api.js";
 import { joinConditions, labelCondition, selectorForLabels } from "./selector.js";
 import { newSilenceAddress, silenceAddress } from "./silences.js";
-import { LocalTime } from "./status.js";
+import { apiTime, LocalTime } from "./status.js";
 
 function Labels({ labels, onLabel }) {
   return html`
@@ -10,7 +10,7 @@ function Labels({ labels, onLabel }) {
       ${Object.entries(labels).map(([name, value]) => html`
         <li key=${name}>
           <button type="button" class="label"
-            onClick=${() => onLabel(name, value)}><strong>${name}</strong>=${value}</button>
+            onClick=${() => onLabel(name, value)}><span class="label-key">${name}</span>=${value}</button>
         </li>
       `)}
     </ul>
@@ -20,12 +20,16 @@ function Labels({ labels, onLabel }) {
 function Alert({ alert, onLabel }) {
   const { state, silencedBy, inhibitedBy, mutedBy } = alert.status;
   const source = alert.generatorURL;
+  const stateLabel = state === "suppressed"
+    ? [inhibitedBy.length && "Inhibited", silencedBy.length && "Silenced",
+      mutedBy.length && "Time muted"].filter(Boolean).join(" · ") || "Suppressed"
+    : state;
   return html`
     <li class="alert">
       <div class="alert-header">
-        <h3>${alert.labels.alertname || alert.fingerprint}</h3>
-        <span class="state" data-state=${state}>${state}</span>
-        <a href=${newSilenceAddress(selectorForLabels(alert.labels))}>Silence</a>
+        <h4>${alert.labels.instance || alert.labels.alertname || alert.fingerprint}</h4>
+        <span class="state" data-state=${state}>${stateLabel}</span>
+        <a class="button button-small alert-action" href=${newSilenceAddress(selectorForLabels(alert.labels))}>Silence alert</a>
       </div>
       <${Labels} labels=${alert.labels} onLabel=${onLabel} />
       ${Object.keys(alert.annotations).length > 0 && html`
@@ -60,20 +64,50 @@ function Alert({ alert, onLabel }) {
   `;
 }
 
-function Group({ group, open, onToggle, onLabel }) {
+function age(milliseconds) {
+  const minutes = Math.floor(milliseconds / 60_000);
+  if (minutes < 1) return "<1m";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ${minutes % 60}m`;
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+}
+
+function Group({ group, open, onToggle, onLabel, updatedAt }) {
   const count = group.alerts.length;
+  const names = new Set();
+  const severities = new Set();
+  let oldest = Infinity;
+  let suppressed = 0;
+  for (const alert of group.alerts) {
+    if (alert.labels.alertname) names.add(alert.labels.alertname);
+    if (alert.labels.severity) severities.add(alert.labels.severity);
+    if (alert.status.state === "suppressed") suppressed++;
+    oldest = Math.min(oldest, apiTime(alert.startsAt).timestamp);
+  }
+  const title = group.labels.alertname || group.labels.service || group.labels.cluster
+    || (names.size === 1 ? [...names][0] : null) || Object.values(group.labels)[0] || "All alerts";
+  const elapsed = Date.parse(updatedAt) - oldest;
   return html`
     <li class="panel group">
       <div class="group-header">
-        <div class="alert-header">
-          <h2>
-            <button type="button" class="group-toggle" aria-expanded=${open} onClick=${onToggle}>
-              <span class="group-arrow" aria-hidden="true"></span>
-              <span>${group.receiver.name}</span>
-              <span class="count">${count} ${count === 1 ? "alert" : "alerts"}</span>
-            </button>
-          </h2>
-          <a href=${newSilenceAddress(selectorForLabels(group.labels))}>Silence</a>
+        <div class="group-topline">
+          <div>
+            <h3>
+              <button type="button" class="group-toggle" aria-expanded=${open} onClick=${onToggle}>
+                <span class="group-arrow" aria-hidden="true"></span>
+                <span>${title}</span>
+                <span class="count">${count} ${count === 1 ? "alert" : "alerts"}</span>
+                ${[...severities].sort().map(level => html`
+                  <span class="state severity" key=${level} data-level=${level.toLowerCase()}>${level}</span>`)}
+              </button>
+            </h3>
+            <p class="group-receiver">Receiver <span>${group.receiver.name}</span>
+              ${elapsed >= 0 && ` · Oldest ${age(elapsed)}`}
+              ${suppressed > 0 && ` · ${suppressed} suppressed`}
+            </p>
+          </div>
+          <a class="button button-small" href=${newSilenceAddress(selectorForLabels(group.labels))}>Silence group</a>
         </div>
         <${Labels} labels=${group.labels} onLabel=${onLabel} />
       </div>
@@ -88,23 +122,16 @@ function Group({ group, open, onToggle, onLabel }) {
   `;
 }
 
-function groupKeys(groups) {
-  const occurrences = new Map();
-  return groups.map(group => {
-    // The API omits group IDs. Preserve the API's ordering for otherwise identical groups.
-    const signature = JSON.stringify([group.receiver.name, group.labels]);
-    const occurrence = occurrences.get(signature) ?? 0;
-    occurrences.set(signature, occurrence + 1);
-    return `${signature}:${occurrence}`;
-  });
-}
-
 export function Alerts({ onApply, ...options }) {
   const { filter, receiver, silenced, inhibited } = options;
   const [draftFilter, setDraftFilter] = useState(filter);
   const [draftReceiver, setDraftReceiver] = useState(receiver);
   const [opened, setOpened] = useState(() => new Set());
-  const { data: groups, error, loading } = useApiResource(alertsPath(options));
+  const path = alertsPath(options);
+  const { data: groups, error, loading, updatedAt, loadedPath } = useApiResource(path);
+  const stale = groups && (error || loadedPath !== path);
+  const filterCount = [filter, receiver, silenced, inhibited].filter(Boolean).length;
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   useLayoutEffect(() => setDraftFilter(filter), [filter]);
   useLayoutEffect(() => setDraftReceiver(receiver), [receiver]);
@@ -131,59 +158,95 @@ export function Alerts({ onApply, ...options }) {
 
   const filterError = error?.status === 400 && error.message.startsWith("filter:");
   const receiverError = error?.status === 400 && error.message.startsWith("receiver:");
-  const keys = groups ? groupKeys(groups) : [];
+  useLayoutEffect(() => {
+    if (filterError || receiverError) setFiltersOpen(true);
+  }, [filterError, receiverError]);
+  const uniqueAlerts = new Set();
+  const receivers = new Set();
+  for (const group of groups ?? []) {
+    receivers.add(group.receiver.name);
+    for (const alert of group.alerts) uniqueAlerts.add(alert.fingerprint);
+  }
 
   return html`
-    <h1>Alerts</h1>
-    <form class="panel filters" autocomplete="off" onSubmit=${apply}>
-      <div class="field">
-        <label for="filter">CEL filter</label>
-        <textarea id="filter" rows="2" spellcheck=${false} value=${draftFilter}
-          aria-invalid=${filterError ? "true" : null} aria-describedby=${filterError ? "filter-error" : null}
-          onInput=${event => setDraftFilter(event.currentTarget.value)}
-          onKeyDown=${event => {
-            if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-              event.preventDefault();
-              event.currentTarget.form.requestSubmit();
-            }
-          }}></textarea>
-        <div id="filter-error" role="alert">${filterError && html`<p class="error">${error.message}</p>`}</div>
-      </div>
-      <div class="field">
-        <label for="receiver">Receiver (regular expression)</label>
-        <input id="receiver" type="text" spellcheck=${false} value=${draftReceiver}
-          aria-invalid=${receiverError ? "true" : null} aria-describedby=${receiverError ? "receiver-error" : null}
-          onInput=${event => setDraftReceiver(event.currentTarget.value)} />
-        <div id="receiver-error" role="alert">${receiverError && html`<p class="error">${error.message}</p>`}</div>
-      </div>
-      <div class="filter-actions">
-        <label class="checkbox">
-          <input type="checkbox" checked=${silenced}
-            onChange=${event => onApply({ ...options, silenced: event.currentTarget.checked })} />
-          Show silenced
-        </label>
-        <label class="checkbox">
-          <input type="checkbox" checked=${inhibited}
-            onChange=${event => onApply({ ...options, inhibited: event.currentTarget.checked })} />
-          Show inhibited
-        </label>
-        <button type="submit" class="apply">Apply</button>
-      </div>
-    </form>
-    <div role="status">
+    <div class="page-heading">
+      <h1>Alerts</h1>
+      <a class="button apply" href=${newSilenceAddress()}>New silence</a>
+    </div>
+    ${updatedAt && html`
+      <p class="freshness" data-stale=${String(Boolean(stale))} role="status">
+        ${stale ? "Showing previous results. Last updated " : "Updated "}
+        <${LocalTime} value=${updatedAt} />
+      </p>
+    `}
+    ${groups && html`
+      <dl class="overview alert-totals" aria-label="Filtered alert totals">
+        <div class="panel metric"><dt>Alert groups</dt><dd>${groups.length}</dd></div>
+        <div class="panel metric"><dt>Unique alerts</dt><dd>${uniqueAlerts.size}</dd></div>
+        <div class="panel metric"><dt>Receivers</dt><dd>${receivers.size}</dd></div>
+      </dl>
+    `}
+    <div class="panel filter-panel">
+      <button type="button" class="filters-toggle" aria-expanded=${filtersOpen}
+        aria-controls="alert-filters" onClick=${() => setFiltersOpen(!filtersOpen)}>
+        <span class="group-arrow" aria-hidden="true"></span>
+        Filters ${filterCount > 0 && html`<span class="count">${filterCount} applied</span>`}
+      </button>
+      <form id="alert-filters" hidden=${!filtersOpen} class="filters" autocomplete="off" onSubmit=${apply}>
+        <div class="field">
+          <label for="filter">CEL filter</label>
+          <textarea id="filter" rows="2" spellcheck=${false} value=${draftFilter}
+            placeholder='labels.severity == "critical"'
+            aria-invalid=${filterError ? "true" : null} aria-describedby=${filterError ? "filter-error" : null}
+            onInput=${event => setDraftFilter(event.currentTarget.value)}
+            onKeyDown=${event => {
+              if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+                event.preventDefault();
+                event.currentTarget.form.requestSubmit();
+              }
+            }}></textarea>
+          <div id="filter-error" role="alert">${filterError && html`<p class="error">${error.message}</p>`}</div>
+        </div>
+        <div class="field">
+          <label for="receiver">Receiver <span class="field-context">(regular expression)</span></label>
+          <input id="receiver" type="text" spellcheck=${false} value=${draftReceiver}
+            placeholder="All receivers"
+            aria-invalid=${receiverError ? "true" : null} aria-describedby=${receiverError ? "receiver-error" : null}
+            onInput=${event => setDraftReceiver(event.currentTarget.value)} />
+          <div id="receiver-error" role="alert">${receiverError && html`<p class="error">${error.message}</p>`}</div>
+        </div>
+        <div class="filter-actions">
+          <label class="checkbox">
+            <input type="checkbox" checked=${silenced}
+              onChange=${event => onApply({ ...options, silenced: event.currentTarget.checked })} />
+            Show silenced
+          </label>
+          <label class="checkbox">
+            <input type="checkbox" checked=${inhibited}
+              onChange=${event => onApply({ ...options, inhibited: event.currentTarget.checked })} />
+            Show inhibited
+          </label>
+          <button type="submit" class="button apply">Apply filters</button>
+        </div>
+      </form>
+    </div>
+    <div class="feedback" role="status">
       ${loading && html`<p>Loading alerts…</p>`}
-      ${!loading && groups?.length === 0 && html`<p>No alerts match the current filters.</p>`}
+      ${!loading && !error && groups?.length === 0 && html`<p class="panel empty">No alerts match the current filters.</p>`}
     </div>
     <div role="alert">
       ${error && !filterError && !receiverError && html`<p class="error">${error.message}</p>`}
     </div>
     ${groups?.length > 0 && html`
-      <ul class="groups" aria-label="Alert groups">
-        ${groups.map((group, index) => html`
-          <${Group} key=${keys[index]} group=${group} open=${opened.has(keys[index])}
-            onToggle=${() => toggleGroup(keys[index])} onLabel=${addLabel} />
-        `)}
-      </ul>
+      <section aria-labelledby="group-heading" class="group-section">
+        <h2 id="group-heading">Alert groups</h2>
+        <ul class="groups">
+          ${groups.map(group => html`
+            <${Group} key=${group.groupKey} group=${group} updatedAt=${updatedAt} open=${opened.has(group.groupKey)}
+              onToggle=${() => toggleGroup(group.groupKey)} onLabel=${addLabel} />
+          `)}
+        </ul>
+      </section>
     `}
   `;
 }

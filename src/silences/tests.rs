@@ -350,9 +350,10 @@ async fn cached_alerts_pick_up_writes_and_merges_and_cache_retention_keeps_only_
 
     silences.retain_cache(&HashSet::from([prod.fingerprint()]));
     {
-        let cache = silences.inner.cache.lock().unwrap();
-        assert_eq!(cache.alerts.len(), 1);
-        let saved = &cache.alerts[&prod.fingerprint()];
+        let cache = silences.inner.cache.read().unwrap();
+        let alerts = silences.inner.alerts.lock().unwrap();
+        assert_eq!(alerts.len(), 1);
+        let saved = alerts[&prod.fingerprint()].lock().unwrap();
         assert_eq!(saved.matching.len(), 3);
         assert_eq!(saved.checked_through, cache.latest_sequence);
     }
@@ -362,9 +363,16 @@ async fn cached_alerts_pick_up_writes_and_merges_and_cache_retention_keeps_only_
     assert_eq!(silences.silenced_by(&prod, at(0)), remaining);
     assert_eq!(store.purge(at(3720)).await.unwrap(), 3);
     assert!(silences.silenced_by(&prod, at(3720)).is_empty());
-    let cache = silences.inner.cache.lock().unwrap();
+    let cache = silences.inner.cache.read().unwrap();
+    let alerts = silences.inner.alerts.lock().unwrap();
     assert!(cache.silences.is_empty());
-    assert!(cache.alerts[&prod.fingerprint()].matching.is_empty());
+    assert!(
+        alerts[&prod.fingerprint()]
+            .lock()
+            .unwrap()
+            .matching
+            .is_empty()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -503,6 +511,22 @@ impl StateStore for PausedMergeStore {
         self.memory.merge(record, now).await
     }
 
+    async fn replace_silence(
+        &self,
+        ended: Silence,
+        new: Silence,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.merging.notify_one();
+        self.resume.notified().await;
+        if self.fail_end {
+            return Err(StoreError::Io("simulated end failure".into()));
+        }
+        let result = self.memory.replace_silence(ended, new, now).await;
+        self.merged.notify_one();
+        result
+    }
+
     fn snapshot(&self) -> Vec<Record> {
         self.memory.snapshot()
     }
@@ -533,7 +557,7 @@ async fn cancelled_replacement_still_ends_the_old_silence() {
         .await
         .unwrap();
     let prod = labels("prod");
-    assert_eq!(silences.silenced_by(&prod, at(0)).len(), 2);
+    assert_eq!(silences.silenced_by(&prod, at(0)), [first]);
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     store.resume.notify_one();
@@ -547,7 +571,7 @@ async fn cancelled_replacement_still_ends_the_old_silence() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn replacement_returns_the_end_error_and_keeps_both_records() {
+async fn replacement_returns_the_end_error_and_keeps_only_original() {
     let store = Arc::new(PausedMergeStore {
         fail_end: true,
         ..Default::default()
@@ -568,7 +592,7 @@ async fn replacement_returns_the_end_error_and_keeps_both_records() {
         result,
         Err(StoreError::Io("simulated end failure".into()).into())
     );
-    assert_eq!(silences.silenced_by(&labels("prod"), at(0)).len(), 2);
+    assert_eq!(silences.silenced_by(&labels("prod"), at(0)), [first]);
     assert_eq!(silences.get(first).unwrap().ends_at, at(120));
 }
 
@@ -607,4 +631,18 @@ async fn in_place_extension_applies_to_an_alert_checked_while_the_write_is_pendi
     store.resume.notify_one();
     assert_eq!(caller.await.unwrap().unwrap(), id);
     assert_eq!(silences.silenced_by(&prod, clock.now()), [id]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_history_does_not_accumulate_per_alert() {
+    let (_, _, silences) = setup();
+    for _ in 0..32 {
+        silences.set(input()).await.unwrap();
+    }
+    let prod = labels("prod");
+    assert_eq!(silences.silenced_by(&prod, at(0)).len(), 32);
+    assert!(silences.silenced_by(&prod, at(120)).is_empty());
+    assert!(silences.inner.cache.read().unwrap().silences.is_empty());
+    assert_eq!(silences.list().len(), 32);
+    assert_eq!(silences.silenced_by(&prod, at(119)).len(), 32);
 }

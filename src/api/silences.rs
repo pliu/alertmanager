@@ -7,8 +7,7 @@ use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
-use serde_json::{Value, json, value::RawValue};
+use serde_json::value::RawValue;
 use uuid::Uuid;
 
 use crate::server::App;
@@ -20,18 +19,9 @@ use super::error::ApiError;
 use super::query::parse_bool;
 use super::{Timestamp, read_json_body};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SilenceRequest {
-    id: Option<String>,
-    selector: String,
-    starts_at: Option<Timestamp>,
-    ends_at: Timestamp,
-    created_by: String,
-    comment: String,
-}
+use super::model::{SilenceRequest, SilenceResult, SilenceStatus, SilenceView};
 
-impl SilenceRequest {
+impl SilenceRequest<Timestamp> {
     fn parse(body: &[u8]) -> Result<SilenceInput, ApiError> {
         // Check the raw fields first so a legacy request gets the selector hint
         // even when required fields are missing or a selector is already present.
@@ -64,17 +54,17 @@ impl SilenceRequest {
 pub(super) async fn set(
     State(app): State<Arc<App>>,
     request: Request,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<SilenceResult>, ApiError> {
     let body = read_json_body(request).await?;
     let input = SilenceRequest::parse(&body)?;
     let id = app.silences.set(input).await.map_err(silence_error)?;
-    Ok(Json(json!({ "silenceID": id })))
+    Ok(Json(SilenceResult { id: id.to_string() }))
 }
 
 pub(super) async fn get(
     State(app): State<Arc<App>>,
     path: Result<Path<String>, PathRejection>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<SilenceView>, ApiError> {
     let id = path_id(path)?;
     let now = app.clock.now();
     let silence = app
@@ -82,7 +72,7 @@ pub(super) async fn get(
         .get(id)
         .ok_or(SilenceError::NotFound)
         .map_err(silence_error)?;
-    Ok(Json(silence_json(&silence, now)))
+    Ok(Json(silence_view(&silence, now)))
 }
 
 pub(super) async fn expire(
@@ -99,7 +89,7 @@ pub(super) async fn expire(
 pub(super) async fn list(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
-) -> Result<Json<Vec<Value>>, ApiError> {
+) -> Result<Json<Vec<SilenceView>>, ApiError> {
     let (mut active, mut pending, mut expired) = (true, true, true);
     for (name, value) in url::form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes()) {
         match name.as_ref() {
@@ -134,7 +124,7 @@ pub(super) async fn list(
     Ok(Json(
         silences
             .into_iter()
-            .map(|(_, silence)| silence_json(&silence, now))
+            .map(|(_, silence)| silence_view(&silence, now))
             .collect(),
     ))
 }
@@ -146,17 +136,19 @@ enum ListOrder {
     Expired(Reverse<DateTime<Utc>>),
 }
 
-fn silence_json(silence: &Silence, now: DateTime<Utc>) -> Value {
-    json!({
-        "id": silence.id,
-        "selector": silence.selector,
-        "startsAt": rfc3339_millis::format(&silence.starts_at),
-        "endsAt": rfc3339_millis::format(&silence.ends_at),
-        "createdBy": silence.created_by,
-        "comment": silence.comment,
-        "updatedAt": rfc3339_millis::format(&silence.updated_at),
-        "status": { "state": state(silence, now).as_str() },
-    })
+fn silence_view(silence: &Silence, now: DateTime<Utc>) -> SilenceView {
+    SilenceView {
+        id: silence.id.to_string(),
+        selector: silence.selector.clone(),
+        starts_at: rfc3339_millis::format(&silence.starts_at),
+        ends_at: rfc3339_millis::format(&silence.ends_at),
+        created_by: silence.created_by.clone(),
+        comment: silence.comment.clone(),
+        updated_at: rfc3339_millis::format(&silence.updated_at),
+        status: SilenceStatus {
+            state: state(silence, now).as_str().into(),
+        },
+    }
 }
 
 fn parse_id(id: &str) -> Result<Uuid, ApiError> {

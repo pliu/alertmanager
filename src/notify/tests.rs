@@ -43,6 +43,7 @@ fn fingerprints(alerts: &[Arc<Alert>]) -> BTreeSet<Fingerprint> {
 
 fn entry(firing: BTreeSet<Fingerprint>, now: DateTime<Utc>) -> NotificationEntry {
     NotificationEntry {
+        destination: Some([1; 32]),
         key: NotificationKey {
             group_key: r#"{}:{alertname="Down"}"#.into(),
             receiver: "db".into(),
@@ -301,7 +302,7 @@ fn full_webhook_matches_the_design_example() {
 }
 
 #[test]
-fn message_orders_alerts_and_computes_common_fields_before_truncating() {
+fn message_orders_alerts_and_computes_common_fields_after_truncating() {
     let annotated = |node, start, end| {
         let mut alert = alert(node, start, end);
         Arc::make_mut(&mut alert)
@@ -329,14 +330,22 @@ fn message_orders_alerts_and_computes_common_fields_before_truncating() {
         let message =
             serde_json::to_value(WebhookMessage::new(&flush, &flush.alerts, URL, limit)).unwrap();
         assert_eq!(message["status"], "firing");
-        assert_eq!(
-            message["commonLabels"],
-            serde_json::json!({"alertname": "Down", "cluster": "a"})
-        );
-        assert_eq!(
-            message["commonAnnotations"],
-            serde_json::json!({"runbook": "check nodes"})
-        );
+        if limit == 1 {
+            assert_eq!(message["commonLabels"], message["alerts"][0]["labels"]);
+            assert_eq!(
+                message["commonAnnotations"],
+                message["alerts"][0]["annotations"]
+            );
+        } else {
+            assert_eq!(
+                message["commonLabels"],
+                serde_json::json!({"alertname": "Down", "cluster": "a"})
+            );
+            assert_eq!(
+                message["commonAnnotations"],
+                serde_json::json!({"runbook": "check nodes"})
+            );
+        }
         assert_eq!(message["truncatedAlerts"], truncated);
         let alerts = message["alerts"].as_array().unwrap();
         assert_eq!(alerts.len(), count);
@@ -408,3 +417,15 @@ time_intervals:
 }
 
 mod delivery;
+
+#[test]
+fn legacy_firing_is_refreshed_inside_the_repeat_interval() {
+    let firing = [alert("n1", 0, 30)];
+    let mut legacy = entry(fingerprints(&firing), at(0));
+    legacy.destination = None;
+    sent(
+        run(Some(&legacy), &firing, &[], &[], true, 1),
+        &firing,
+        &firing,
+    );
+}

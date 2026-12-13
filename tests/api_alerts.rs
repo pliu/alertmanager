@@ -67,7 +67,14 @@ fn alert(labels: Value, receivers: Value) -> Value {
 }
 
 fn group(labels: Value, receiver: &str, alerts: Vec<Value>) -> Value {
+    let (name, value) = labels.as_object().unwrap().iter().next().unwrap();
+    let route = match name.as_str() {
+        "alertname" => "{}/{true}#2",
+        "bucket" if value == "timed" => r#"{}/{labels.alertname == "Timed"}"#,
+        _ => "{}",
+    };
     json!({
+        "groupKey": format!("{route}:{{{name}={value}}}"),
         "labels": labels,
         "receiver": {"name": receiver},
         "routeLabels": {},
@@ -142,8 +149,11 @@ receivers: [{name: web}, {name: db}, {name: unused}]
         );
     }
     let expected_groups = |labels, alerts: Vec<Value>| {
-        ["db", "web", "web"]
-            .map(|receiver| group(json!({"alertname": labels}), receiver, alerts.clone()))
+        [("db", "#2"), ("web", "#3"), ("web", "")].map(|(receiver, suffix)| {
+            let mut result = group(json!({"alertname": labels}), receiver, alerts.clone());
+            result["groupKey"] = json!(result["groupKey"].as_str().unwrap().replace("#2", suffix));
+            result
+        })
     };
     assert_eq!(
         get(&router, GROUPS, &[], StatusCode::OK).await,
@@ -200,9 +210,9 @@ async fn applies_every_time_default_with_missing_null_and_go_zero_times() {
             true,
         ),
         (
-            Some(json!((now() + TimeDelta::hours(1)).to_rfc3339())),
+            Some(json!((now() + TimeDelta::minutes(1)).to_rfc3339())),
             None,
-            now() + TimeDelta::hours(1),
+            now() + TimeDelta::minutes(1),
             default,
             true,
         ),
@@ -618,4 +628,36 @@ async fn invalid_queries_and_http_errors_use_json_strings() {
         .is_string()
     );
     assert!(app.alerts.fingerprints().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_starts_after_the_default_end() {
+    let (app, router) = setup(BASIC);
+    let response = post(
+        &router,
+        r#"[{"labels":{"alertname":"Future"},"startsAt":"2026-01-01T11:00:00Z"}]"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(app.alerts.firing(now()).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_limit_rejects_new_groups_before_publishing_any_alerts() {
+    let (app, router) = setup(&BASIC.replace("resolve_timeout: 7m", "max_groups: 1"));
+    let one = r#"[{"labels":{"alertname":"A"}}]"#;
+    let two = r#"[{"labels":{"alertname":"A"}},{"labels":{"alertname":"B"}}]"#;
+    assert_eq!(
+        post(&router, two).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(app.alerts.firing(now()).is_empty());
+    empty_ok(post(&router, one).await).await;
+    empty_ok(post(&router, one).await).await;
+    assert_eq!(
+        post(&router, two).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(app.pipeline().await.dispatcher.groups().len(), 1);
+    assert_eq!(app.alerts.firing(now()).len(), 1);
 }

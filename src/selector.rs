@@ -1,5 +1,6 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -30,6 +31,7 @@ const NESTING_ERROR: &str = "selector is nested too deeply";
 const LABEL_LOOKUP: &str = "@label";
 const SOURCE_LABELS: &str = "@source";
 const TARGET_LABELS: &str = "@target";
+const ORDERED_RANGE: &str = "@ordered_range";
 const CHARGE_VALUE: &str = "@charge_value";
 // Charge estimated allocation work across the evaluation, before CEL copies values.
 const VALUE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
@@ -43,6 +45,13 @@ thread_local! {
 static ENV: LazyLock<Arc<Env>> = LazyLock::new(|| {
     let mut env = Env::stdlib().with_optional_support(false);
     env.set_options(RuntimeOptions::default().with_max_iterations(10_000));
+    env.add_overload(
+        ORDERED_RANGE,
+        "ordered_range",
+        vec![DYN_TYPE],
+        ordered_range,
+    )
+    .expect("unique ordered range overload");
     env.add_overload(
         CHARGE_VALUE,
         "charge_value_dyn",
@@ -123,6 +132,28 @@ fn charge_value<'b, 'v>(mut args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>,
     })
 }
 
+// Map iteration must be stable across alert updates and process restarts.
+// Normalize at the point of iteration so expressions returning maps work too.
+fn ordered_range<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let value = charge_value(args)?;
+    let Some(map) = value.downcast_ref::<CelMap>() else {
+        return Ok(value);
+    };
+    let mut keys: Vec<_> = map.inner().keys().collect();
+    keys.sort_unstable();
+    let keys: Vec<Box<dyn Val>> = keys
+        .into_iter()
+        .map(|key| {
+            let name = key
+                .inner()
+                .downcast_ref::<CelString>()
+                .expect("label maps have string keys");
+            Box::new(CelString::from(name.inner().to_owned())) as Box<dyn Val>
+        })
+        .collect();
+    Ok(CowVal::owned(CelList::from(keys)))
+}
+
 fn subtract_value_size(remaining: usize, value: &dyn Val) -> Option<usize> {
     let remaining = remaining.checked_sub(VALUE_OVERHEAD_BYTES)?;
     if let Some(text) = value.downcast_ref::<CelString>() {
@@ -144,28 +175,7 @@ fn subtract_value_size(remaining: usize, value: &dyn Val) -> Option<usize> {
 
 static EMPTY_LABEL: LazyLock<CelString<'static>> = LazyLock::new(|| CelString::from(""));
 
-/// The labels of one alert, prepared for CEL.
-#[derive(Debug)]
-pub struct LabelMap {
-    value: CelMap<'static>,
-}
-
-impl LabelMap {
-    pub fn new(labels: &BTreeMap<String, String>) -> Self {
-        let entries = labels
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.clone().into(),
-                    Box::new(CelString::from(value.clone())) as Box<dyn Val>,
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        Self {
-            value: entries.into(),
-        }
-    }
-}
+pub use crate::labels::LabelMap;
 
 struct AlertLabels<'a>(&'a LabelMap);
 
@@ -273,6 +283,20 @@ pub struct Selector {
 }
 
 impl Selector {
+    pub(crate) fn cached(source: &str) -> Result<Arc<Self>, SelectorError> {
+        static CACHE: LazyLock<Mutex<LruCache<String, Arc<Selector>>>> =
+            LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())));
+        if let Some(hit) = CACHE.lock().unwrap().get(source) {
+            return Ok(hit.clone());
+        }
+        let compiled = Arc::new(Self::compile(source)?);
+        CACHE
+            .lock()
+            .unwrap()
+            .put(source.to_owned(), compiled.clone());
+        Ok(compiled)
+    }
+
     pub fn compile(source: &str) -> Result<Self, SelectorError> {
         let (mut expression, info, depth) = prepare(source, LabelScope::Single)?;
         guard_value(&mut expression);
@@ -325,17 +349,44 @@ fn prepare(
 }
 
 fn parse(source: &str) -> Result<(IdedExpr, SourceInfo), SelectorError> {
-    thread::scope(|scope| {
-        thread::Builder::new()
-            .stack_size(PARSER_STACK_BYTES)
-            .spawn_scoped(scope, || ENV.parser().parse_with_source_info(source))
-            .map_err(|error| {
-                SelectorError::new(format!("could not start selector parser: {error}"))
-            })?
-            .join()
-            .map_err(|_| SelectorError::new("selector parser failed"))?
-            .map_err(SelectorError::from_parse_errors)
-    })
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    type Parsed = Result<(IdedExpr, SourceInfo), SelectorError>;
+    type Job = (String, SyncSender<Parsed>);
+    // Reuse a bounded number of large parser stacks, even during a burst
+    // of unrelated requests. The caller handles all validation after parsing.
+    static WORKERS: LazyLock<Result<SyncSender<Job>, String>> = LazyLock::new(|| {
+        let (jobs, queue) = sync_channel::<Job>(16);
+        let queue = Arc::new(Mutex::new(queue));
+        for _ in 0..2 {
+            let queue = queue.clone();
+            thread::Builder::new()
+                .name("cel-parser".into())
+                .stack_size(PARSER_STACK_BYTES)
+                .spawn(move || {
+                    loop {
+                        let job = queue.lock().unwrap().recv();
+                        let Ok((source, reply)) = job else { break };
+                        let parsed = std::panic::catch_unwind(|| {
+                            ENV.parser().parse_with_source_info(&source)
+                        })
+                        .map_err(|_| SelectorError::new("selector parser failed"))
+                        .and_then(|r| r.map_err(SelectorError::from_parse_errors));
+                        let _ = reply.send(parsed);
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(jobs)
+    });
+    let pool = WORKERS
+        .as_ref()
+        .map_err(|e| SelectorError::new(format!("cannot start selector parser: {e}")))?;
+    let (reply, result) = sync_channel(1);
+    pool.send((source.to_owned(), reply))
+        .map_err(|_| SelectorError::new("selector parser stopped"))?;
+    result
+        .recv()
+        .map_err(|_| SelectorError::new("selector parser stopped"))?
 }
 
 fn evaluate(
@@ -614,19 +665,23 @@ fn rewrite(node: &mut IdedExpr, scope: LabelScope) {
             }
             // CEL clones entries as it binds them and may reserve collection
             // space based on the range before checking the iteration budget.
-            guard_value(&mut comp.iter_range);
+            wrap_value(&mut comp.iter_range, ORDERED_RANGE);
         }
         _ => {}
     }
 }
 
 fn guard_value(node: &mut IdedExpr) {
+    wrap_value(node, CHARGE_VALUE);
+}
+
+fn wrap_value(node: &mut IdedExpr, function: &str) {
     let id = node.id;
     let value = std::mem::take(node);
     *node = IdedExpr {
         id,
         expr: Expr::Call(CallExpr {
-            func_name: CHARGE_VALUE.into(),
+            func_name: function.into(),
             target: None,
             args: vec![value],
         }),

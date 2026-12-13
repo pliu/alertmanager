@@ -7,6 +7,7 @@ use reqwest::{
     redirect, retry,
 };
 use rustls::pki_types::PrivateKeyDer;
+use sha2::{Digest, Sha256};
 
 use crate::{
     config::{Receiver, WebhookConfig, WebhookValueError},
@@ -71,19 +72,33 @@ impl From<WebhookValueError> for AttemptFailure {
     }
 }
 
+pub(super) fn destination(url: &str) -> [u8; 32] {
+    Sha256::digest(url.as_bytes()).into()
+}
+
 pub(super) async fn send(
     client: &Client,
     receiver: &Arc<Receiver>,
     index: usize,
     key: &NotificationKey,
     message: &WebhookMessage<'_>,
-) -> Result<(), String> {
+    concurrency: &tokio::sync::Semaphore,
+    delivery: Option<&metrics::Delivery>,
+) -> Result<[u8; 32], String> {
     let mut backoff = Duration::from_millis(500);
     loop {
+        // Limit active HTTP attempts, never hold permits across backoff.
+        let permit = concurrency
+            .acquire()
+            .await
+            .expect("delivery semaphore stays open");
         let receiver = Arc::clone(receiver);
         let client_for_request = client.clone();
         let request = tokio::task::spawn_blocking(move || {
-            prepare(&client_for_request, &receiver.webhooks[index])
+            let webhook = &receiver.webhooks[index];
+            let url = webhook.read_url()?;
+            prepare(&client_for_request, webhook, url.expose())
+                .map(|request| (request, destination(url.expose())))
         })
         .await
         .unwrap_or_else(|_| {
@@ -94,12 +109,13 @@ pub(super) async fn send(
         });
 
         let failure = match request {
-            Ok(request) => match attempt(client, request, message).await {
-                Ok(()) => return Ok(()),
+            Ok((request, digest)) => match attempt(client, request, message, delivery).await {
+                Ok(()) => return Ok(digest),
                 Err(failure) => failure,
             },
             Err(failure) => failure,
         };
+        drop(permit);
         tracing::warn!(
             receiver = %key.receiver,
             integration = %key.integration,
@@ -117,9 +133,12 @@ pub(super) async fn send(
     }
 }
 
-fn prepare(client: &Client, webhook: &WebhookConfig) -> Result<RequestBuilder, AttemptFailure> {
-    let url = webhook.read_url()?;
-    let request = client.post(url.expose());
+fn prepare(
+    client: &Client,
+    webhook: &WebhookConfig,
+    url: &str,
+) -> Result<RequestBuilder, AttemptFailure> {
+    let request = client.post(url);
     let authorization = if let Some(auth) = &webhook.http_config.authorization
         && let Some(credentials) = webhook.read_credentials()?
     {
@@ -146,14 +165,15 @@ async fn attempt(
     client: &Client,
     request: RequestBuilder,
     message: &WebhookMessage<'_>,
+    delivery: Option<&metrics::Delivery>,
 ) -> Result<(), AttemptFailure> {
     let request = request
         .json(message)
         .build()
         .map_err(|error| AttemptFailure::local(false, error.without_url().to_string()))?;
-    let timer = metrics::time_http_attempt();
+    let timer = delivery.map(metrics::Delivery::time_http_attempt);
     let response = client.execute(request).await;
-    timer.observe_duration();
+    drop(timer);
     let response = response.map_err(|error| {
         let error = error.without_url();
         let reason = if error.is_timeout() {

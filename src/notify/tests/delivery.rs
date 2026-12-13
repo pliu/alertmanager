@@ -684,3 +684,83 @@ time_intervals:
     assert_eq!(payload["alerts"].as_array().unwrap().len(), 1);
     assert_eq!(payload["alerts"][0]["labels"]["node"], "visible");
 }
+
+#[tokio::test]
+async fn url_rotation_at_the_same_index_notifies_the_new_destination_once() {
+    let mut first = Server::start(|_| 204.into()).await;
+    let mut second = Server::start(|_| 204.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("url");
+    let store = Arc::new(MemoryStore::new());
+    let fixture = Fixture::new("  - url_file: url", "", dir.path(), store.clone());
+    let notifier = fixture.notifier();
+    let alerts = vec![alert("n1", -1, 60)];
+    for (time, url) in [(0, first.url()), (1, second.url()), (2, second.url())] {
+        fs::write(&file, url).unwrap();
+        run(&notifier, fixture.flush(alerts.clone(), at(time)))
+            .await
+            .unwrap();
+    }
+    first.received().await;
+    second.received().await;
+    first.assert_idle();
+    second.assert_idle();
+    let inline = Fixture::new(&format!("  - url: {}", first.url()), "", dir.path(), store);
+    run(&inline.notifier(), inline.flush(alerts, at(3)))
+        .await
+        .unwrap();
+    first.received().await;
+}
+
+#[tokio::test]
+async fn pre_digest_history_preserves_resolutions_and_refreshes_firing_once() {
+    let mut server = Server::start(|_| 204.into()).await;
+    let fixture = Fixture::memory(&format!(
+        "  - url: {}\n    send_resolved: true",
+        server.url()
+    ));
+    let notifier = fixture.notifier();
+    let alerts = vec![alert("n1", -1, 60), alert("n2", -1, 1)];
+    let flush = fixture.flush(alerts.clone(), at(2));
+    let key = key(&flush, 0);
+    let mut legacy = super::entry(fingerprints(&alerts), at(0));
+    legacy.key = key.clone();
+    legacy.destination = None;
+    fixture
+        .store
+        .merge(crate::store::Record::Notification(legacy), at(0))
+        .await
+        .unwrap();
+    run(&notifier, flush).await.unwrap();
+    let payload = server.received().await.body;
+    assert_eq!(payload["alerts"].as_array().unwrap().len(), 2);
+    assert!(
+        fixture
+            .store
+            .notification(&key)
+            .unwrap()
+            .destination
+            .is_some()
+    );
+    run(&notifier, fixture.flush(alerts, at(3))).await.unwrap();
+    server.assert_idle();
+}
+
+#[tokio::test]
+async fn webhook_limit_applies_to_active_attempts() {
+    let mut server = Server::start(|_| 204.into()).await;
+    let mut fixture = Fixture::memory(&format!("  - url: {}", server.url()));
+    Arc::get_mut(&mut fixture.config)
+        .unwrap()
+        .max_concurrent_webhooks = 1;
+    let notifier = fixture.notifier();
+    let permit = notifier.concurrency.acquire().await.unwrap();
+    let flush = fixture.flush(vec![alert("node", -1, 60)], at(0));
+    let send = run(&notifier, flush);
+    tokio::pin!(send);
+    assert!(timeout(Duration::from_millis(50), &mut send).await.is_err());
+    server.assert_idle();
+    drop(permit);
+    send.await.unwrap();
+    server.received().await;
+}

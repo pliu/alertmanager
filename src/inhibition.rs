@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 
 use crate::alerts::{Alert, Fingerprint, LabelSet};
 use crate::config::InhibitRule;
-use crate::diagnostics::{SelectorKind, report_selector_error};
+use crate::diagnostics::{Reporter, SelectorKind};
 use crate::selector::EvalError;
 
 pub struct Inhibitor {
@@ -15,16 +15,22 @@ pub struct Inhibitor {
 type SourceIndex = HashMap<Vec<String>, BTreeMap<Fingerprint, Arc<Alert>>>;
 
 struct IndexedRule {
+    reporter: Reporter,
     definition: InhibitRule,
     sources: RwLock<SourceIndex>,
 }
 
 impl Inhibitor {
     pub fn new(rules: Vec<InhibitRule>) -> Self {
+        Self::with_reporter(rules, Reporter::default())
+    }
+
+    pub(crate) fn with_reporter(rules: Vec<InhibitRule>, reporter: Reporter) -> Self {
         Self {
             rules: rules
                 .into_iter()
                 .map(|definition| IndexedRule {
+                    reporter: reporter.clone(),
                     definition,
                     sources: RwLock::default(),
                 })
@@ -102,7 +108,8 @@ impl IndexedRule {
     fn evaluate(&self, result: Result<bool, EvalError>) -> Option<bool> {
         result
             .inspect_err(|error| {
-                report_selector_error(SelectorKind::InhibitRule, &self.definition.name, error);
+                self.reporter
+                    .report(SelectorKind::InhibitRule, &self.definition.name, error);
             })
             .ok()
     }

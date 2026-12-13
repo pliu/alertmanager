@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::alerts::{Alert, AlertStore};
 use crate::config::{self, Config, ConfigError, Problem};
-use crate::dispatch::{Dispatcher, Router, keep_latest};
+use crate::dispatch::{Deadlines, Dispatcher, Router, keep_latest};
 use crate::inhibition::Inhibitor;
 use crate::metrics;
 use crate::notify::{Notifier, NotifyError};
@@ -29,16 +29,19 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 const PURGE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 pub struct App {
+    pub(crate) metrics: Arc<metrics::Metrics>,
     pub alerts: Arc<AlertStore>,
     pub store: Arc<dyn StateStore>,
     pub silences: Arc<Silences>,
     pub clock: Arc<dyn Clock>,
     pub started_at: DateTime<Utc>,
     runtime: Arc<PipelineRuntime>,
+    ingestion: Mutex<()>,
     maintenance: Mutex<Option<JoinHandle<()>>>,
 }
 
 pub struct Pipeline {
+    pub notifier: Arc<Notifier>,
     pub config: Arc<Config>,
     pub router: Arc<Router>,
     pub inhibitor: Arc<Inhibitor>,
@@ -46,10 +49,16 @@ pub struct Pipeline {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("server is shutting down")]
-pub struct ShuttingDown;
+pub enum IngestError {
+    #[error("server is shutting down")]
+    ShuttingDown,
+    #[error("global.max_groups exceeded")]
+    GroupLimit,
+}
+use IngestError::ShuttingDown;
 
 struct PipelineResources {
+    metrics: Arc<metrics::Metrics>,
     silences: Arc<Silences>,
     store: Arc<dyn StateStore>,
     clock: Arc<dyn Clock>,
@@ -78,8 +87,12 @@ impl App {
     ) -> Result<Self, ConfigError> {
         let started_at = clock.now();
         let alerts = Arc::new(AlertStore::new());
-        let silences = Arc::new(Silences::new(store.clone(), clock.clone(), retention));
+        let metrics = Arc::new(metrics::Metrics::new());
+        let mut silences = Silences::new(store.clone(), clock.clone(), retention);
+        silences.reporter = metrics.reporter.clone();
+        let silences = Arc::new(silences);
         let resources = Arc::new(PipelineResources {
+            metrics: metrics.clone(),
             silences: silences.clone(),
             store: store.clone(),
             clock: clock.clone(),
@@ -87,7 +100,7 @@ impl App {
             retention,
         });
         let pipeline = resources.build(config)?;
-        metrics::config_loaded(&pipeline.config, started_at);
+        metrics.config_loaded(&pipeline.config, started_at);
         let runtime = Arc::new(PipelineRuntime {
             config_file,
             resources,
@@ -103,11 +116,13 @@ impl App {
         ));
         Ok(Self {
             alerts,
+            metrics,
             store,
             silences,
             clock,
             started_at,
             runtime,
+            ingestion: Mutex::new(()),
             maintenance: Mutex::new(Some(maintenance)),
         })
     }
@@ -121,17 +136,21 @@ impl App {
         read(&pipeline)
     }
 
-    pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), ShuttingDown> {
+    pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), IngestError> {
         self.ingest_with(|_, _| alerts).await
     }
 
     pub(crate) async fn ingest_with(
         &self,
         prepare: impl FnOnce(&Config, DateTime<Utc>) -> Vec<Alert>,
-    ) -> Result<(), ShuttingDown> {
+    ) -> Result<(), IngestError> {
         if !self.is_ready() {
             return Err(ShuttingDown);
         }
+        // Serialize publication through all three indexes. A group can forget a
+        // resolved revision as soon as it flushes, so per-group checks alone
+        // cannot reject a delayed writer holding an older firing alert.
+        let _ingestion = self.ingestion.lock().await;
         let pipeline = self.runtime.pipeline.read().await;
         if !self.is_ready() {
             return Err(ShuttingDown);
@@ -139,11 +158,17 @@ impl App {
 
         let now = self.clock.now();
         let alerts = prepare(&pipeline.config, now);
-        let stored: Vec<_> = alerts
-            .into_iter()
-            .map(|alert| self.alerts.put(alert, now))
-            .collect();
-        pipeline.seed(stored);
+        if !pipeline.dispatcher.fits(
+            alerts.iter().map(|a| a.labels.as_ref()),
+            pipeline.config.max_groups,
+        ) {
+            return Err(IngestError::GroupLimit);
+        }
+        let mut stored = BTreeMap::new();
+        for alert in alerts {
+            keep_latest(&mut stored, self.alerts.put(alert, now));
+        }
+        pipeline.seed(stored.into_values().collect(), &Deadlines::new());
         Ok(())
     }
 
@@ -185,12 +210,12 @@ impl App {
 }
 
 impl Pipeline {
-    fn seed(&self, alerts: Vec<Arc<Alert>>) {
+    fn seed(&self, alerts: Vec<Arc<Alert>>, deadlines: &Deadlines) {
         for alert in &alerts {
             self.inhibitor.observe(alert);
         }
         for alert in alerts {
-            self.dispatcher.insert(alert);
+            self.dispatcher.insert_with_deadlines(alert, deadlines);
         }
     }
 }
@@ -198,9 +223,14 @@ impl Pipeline {
 impl PipelineResources {
     fn build(&self, config: Config) -> Result<Arc<Pipeline>, ConfigError> {
         let config = Arc::new(config);
-        let router = Arc::new(Router::new(&config.route));
-        let inhibitor = Arc::new(Inhibitor::new(config.inhibit_rules.clone()));
-        let notifier = Notifier::new(
+        let mut router = Router::new(&config.route);
+        router.reporter = self.metrics.reporter.clone();
+        let router = Arc::new(router);
+        let inhibitor = Arc::new(Inhibitor::with_reporter(
+            config.inhibit_rules.clone(),
+            self.metrics.reporter.clone(),
+        ));
+        let mut notifier = Notifier::new(
             config.clone(),
             self.silences.clone(),
             inhibitor.clone(),
@@ -210,9 +240,11 @@ impl PipelineResources {
             self.retention,
         )
         .map_err(webhook_problem)?;
+        notifier.metrics = Some(self.metrics.clone());
+        let notifier = Arc::new(notifier);
         let dispatcher = Arc::new(Dispatcher::new(
             router.clone(),
-            Arc::new(notifier),
+            notifier.clone(),
             self.clock.clone(),
         ));
         Ok(Arc::new(Pipeline {
@@ -220,6 +252,7 @@ impl PipelineResources {
             router,
             inhibitor,
             dispatcher,
+            notifier,
         }))
     }
 }
@@ -228,7 +261,7 @@ impl PipelineRuntime {
     async fn reload(&self, alerts: &AlertStore) -> Result<(), ConfigError> {
         let _lifecycle = self.lifecycle.lock().await;
         if *self.stopping.borrow() {
-            metrics::config_load_failed();
+            self.resources.metrics.config_load_failed();
             return Err(Problem {
                 path: String::new(),
                 message: ShuttingDown.to_string(),
@@ -245,14 +278,32 @@ impl PipelineRuntime {
         let replacement = match replacement {
             Ok(pipeline) => pipeline,
             Err(error) => {
-                metrics::config_load_failed();
+                self.resources.metrics.config_load_failed();
                 log_config_error("configuration reload failed", &error);
                 return Err(error);
             }
         };
 
         let mut pipeline = self.pipeline.write().await;
-        let pending = pipeline.dispatcher.stop(SHUTDOWN_GRACE).await;
+        let limit = replacement.config.max_groups;
+        if limit > 0 {
+            let held = pipeline.dispatcher.groups();
+            let firing = alerts.firing(self.resources.clock.now());
+            let labels = firing
+                .iter()
+                .chain(held.iter().flat_map(|g| &g.alerts))
+                .map(|alert| alert.labels.as_ref());
+            if !replacement.dispatcher.fits(labels, limit) {
+                self.resources.metrics.config_load_failed();
+                let error = ConfigError::from(Problem {
+                    path: "global.max_groups".into(),
+                    message: "limit is too small for existing alerts".into(),
+                });
+                log_config_error("configuration reload failed", &error);
+                return Err(error);
+            }
+        }
+        let (pending, deadlines) = pipeline.dispatcher.drain(SHUTDOWN_GRACE).await;
         let mut latest = BTreeMap::new();
         for alert in alerts
             .firing(self.resources.clock.now())
@@ -261,16 +312,18 @@ impl PipelineRuntime {
         {
             keep_latest(&mut latest, alert);
         }
-        replacement.seed(latest.into_values().collect());
+        replacement.seed(latest.into_values().collect(), &deadlines);
         log_config_warnings(&replacement.config);
         *pipeline = replacement;
-        metrics::config_loaded(&pipeline.config, self.resources.clock.now());
+        self.resources
+            .metrics
+            .config_loaded(&pipeline.config, self.resources.clock.now());
         tracing::info!("configuration reloaded");
         Ok(())
     }
 }
 
-fn webhook_problem(error: NotifyError) -> ConfigError {
+pub fn webhook_problem(error: NotifyError) -> ConfigError {
     Problem {
         path: format!(
             "receivers[{:?}].webhook_configs[{}]",

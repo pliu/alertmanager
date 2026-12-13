@@ -215,15 +215,15 @@ export function SilenceForm({ silence, selector: prefill = "", comment: initialC
   }
 
   return html`
-    <h1>${silence ? "Edit silence" : "New silence"}</h1>
+    <div class="page-heading"><h1>${silence ? "Edit silence" : "New silence"}</h1></div>
     <form class="panel silence-form" ref=${form} noValidate onSubmit=${save}>
       <${Field} id="silence-selector" label="CEL selector"
         error=${fieldError("selector") || (preview.error?.status === 400 ? preview.error.message : null)}>
         ${attributes => html`<textarea ...${attributes} rows="3" spellcheck=${false} required
-          value=${selector} onInput=${updateSelector}></textarea>`}
+          placeholder='labels.alertname == "InstanceDown"' value=${selector} onInput=${updateSelector}></textarea>`}
       </${Field}>
-      <div>
-        <button type="button" onClick=${runPreview}>Preview</button>
+      <div class="selector-preview">
+        <button class="button button-small" type="button" onClick=${runPreview}>Preview matches</button>
         <div role="status">
           ${preview.loading && html`<p>Loading preview…</p>`}
           ${preview.data && html`<p>${preview.data.length} matching ${preview.data.length === 1 ? "alert" : "alerts"}${preview.data.length > 20 ? " (showing the first 20)" : ""}</p>`}
@@ -264,9 +264,9 @@ export function SilenceForm({ silence, selector: prefill = "", comment: initialC
           onInput=${event => setComment(event.currentTarget.value)}></textarea>`}
       </${Field}>
       <div>
-        <div class="silence-actions">
-          <a href=${silence ? `#/silences/${encodeURIComponent(silence.id)}` : "#/silences"}>Cancel</a>
-          <button type="submit" class="apply" disabled=${saving}>${saving ? "Saving…" : "Save silence"}</button>
+        <div class="silence-actions form-actions">
+          <a class="button" href=${silence ? `#/silences/${encodeURIComponent(silence.id)}` : "#/silences"}>Cancel</a>
+          <button type="submit" class="button apply" disabled=${saving}>${saving ? "Saving…" : "Save silence"}</button>
         </div>
         <div role="alert">${saveError && !saveError.field && html`<p class="error">${saveError.message}</p>`}</div>
       </div>

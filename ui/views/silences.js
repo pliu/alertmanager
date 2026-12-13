@@ -34,21 +34,26 @@ function SilenceCard({ silence, onEnd, detail = false }) {
 
   return html`
     <article class="panel silence-card">
-      ${!detail && html`<h2><a href=${address}>View silence ${id}</a></h2>`}
+      <div class="silence-card-heading">
+        ${detail
+          ? html`<h2>${comment}</h2>`
+          : html`<h2><a href=${address}>${comment}</a></h2>`}
+        <span class="state" data-state=${state}>${states[state]}</span>
+      </div>
       <dl>
-        <dt>State</dt><dd class="state" data-state=${state}>${states[state]}</dd>
         <dt>Selector</dt><dd><code>${selector}</code></dd>
         <dt>Creator</dt><dd>${createdBy}</dd>
-        <dt>Comment</dt><dd>${comment}</dd>
         <dt>Start</dt><dd><${LocalTime} value=${startsAt} /></dd>
         <dt>End</dt><dd><${LocalTime} value=${endsAt} /></dd>
+        ${detail && html`<dt>Silence ID</dt><dd><code>${id}</code></dd>`}
       </dl>
       <div class="silence-actions">
         ${state === "expired"
-          ? html`<a href=${newSilenceAddress(selector, comment)}>Create again</a>`
+          ? html`<a class="button button-small" href=${newSilenceAddress(selector, comment)}>Create again</a>`
           : html`
-            <a href=${`${address}/edit`}>Edit</a>
-            <button type="button" disabled=${ending} onClick=${end}>${ending ? "Ending…" : "End"}</button>
+            <a class="button button-small" href=${`${address}/edit`}>Edit</a>
+            <button class="button button-small danger" type="button" disabled=${ending}
+              onClick=${end}>${ending ? "Ending…" : "End silence"}</button>
           `}
       </div>
       <div role="alert">${error && html`<p class="error">${error.message}</p>`}</div>
@@ -73,19 +78,19 @@ function SilenceList({ selected }) {
   const { data, error, loading, reload } = useApiResource(`silences?${query}`);
 
   return html`
-    <h1>Silences</h1>
-    <div class="silence-actions">
-      <nav aria-label="Silence state">
+    <div class="page-heading">
+      <h1>Silences</h1>
+      <a class="button apply" href=${newSilenceAddress()}>New silence</a>
+    </div>
+    <nav class="tabs" aria-label="Silence state">
         ${Object.entries(states).map(([state, label]) => html`
           <a key=${state} href=${`#/silences?state=${state}`}
             aria-current=${selected === state ? "page" : null}>${label}</a>
         `)}
-      </nav>
-      <a href=${newSilenceAddress()}>New silence</a>
-    </div>
+    </nav>
     <${LoadingSilences} loading=${loading} error=${error} />
     <div role="status">
-      ${!loading && data?.length === 0 && html`<p>No ${selected} silences.</p>`}
+      ${!loading && !error && data?.length === 0 && html`<p class="panel empty">No ${selected} silences.</p>`}
     </div>
     <div class="silence-list">
       ${data?.map(silence => html`
@@ -109,8 +114,10 @@ export function Silence({ id, edit, onSaved }) {
 
 function SilenceDetails({ silence, loading, error, onEnd }) {
   return html`
-    <h1>Silence</h1>
-    <p class="silence-back"><a href="#/silences">Back to silences</a></p>
+    <div class="page-heading">
+      <h1>Silence details</h1>
+      <a class="button" href="#/silences">All silences</a>
+    </div>
     <${LoadingSilences} loading=${loading} error=${error} />
     ${silence && html`<${SilenceCard} silence=${silence} detail onEnd=${onEnd} />`}
   `;

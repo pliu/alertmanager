@@ -1,0 +1,40 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Prepare Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Check and test
+        run: |
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --locked --all-targets -- -D warnings
+          cargo +stable test --locked --all-targets
+          node --test tests/ui/*.test.mjs
+      - name: Build and validate example
+        run: |
+          cargo +stable build --release --locked --bins
+          target/release/amtool check-config examples/alertmanager.yml
+      - name: Compare webhook behavior with Alertmanager v0.28.1
+        run: |
+          archive=alertmanager-0.28.1.linux-amd64.tar.gz
+          curl --fail --location --silent --show-error --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/prometheus/alertmanager/releases/download/v0.28.1/$archive"
+          echo "5ac7ab5e4b8ee5ce4d8fb0988f9cb275efcc3f181b4b408179fafee121693311  $RUNNER_TEMP/$archive" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          python3 scripts/alertmanager_check.py compare --upstream "$RUNNER_TEMP/alertmanager-0.28.1.linux-amd64/alertmanager"
+      - name: Check the embedded UI
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright@1.62.1
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node scripts/ui_check.cjs

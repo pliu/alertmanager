@@ -71,6 +71,10 @@ fn loads_both_approved_examples() {
     )
     .unwrap();
     let config = load(&path).unwrap();
+    // Check the full effective document against the input schema without
+    // treating the redacted secret placeholders as real credentials.
+    let effective = yaml::read(&config.to_redacted_yaml()).unwrap();
+    assert_eq!(yaml::check(&effective).unwrap(), vec![]);
     let webhook = &config.receivers["db"].webhooks[0];
     let tls = &webhook.http_config.tls_config;
     assert_eq!(tls.ca_certificates[0].as_ref(), ca.cert.der().as_ref());
@@ -728,4 +732,29 @@ receivers:
             assert!(!observed.contains(secret), "leaked {secret}");
         }
     }
+}
+
+#[test]
+fn capacity_limits_validate_and_round_trip() {
+    let defaults = config(BASIC);
+    assert_eq!(defaults.max_groups, 0);
+    assert_eq!(defaults.max_concurrent_webhooks, 64);
+    let limits = config(&format!(
+        "global: {{max_groups: 24, max_concurrent_webhooks: 3}}\n{BASIC}"
+    ));
+    let loaded = config(&limits.to_redacted_yaml());
+    assert_eq!(loaded.max_groups, 24);
+    assert_eq!(loaded.max_concurrent_webhooks, 3);
+    for bad in ["0", "-1", "18446744073709551615"] {
+        check_paths(
+            &errors(&format!(
+                "global: {{max_concurrent_webhooks: {bad}}}\n{BASIC}"
+            )),
+            &["global.max_concurrent_webhooks"],
+        );
+    }
+    check_paths(
+        &errors(&format!("global: {{max_groups: -1}}\n{BASIC}")),
+        &["global.max_groups"],
+    );
 }

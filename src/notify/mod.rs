@@ -37,8 +37,10 @@ pub struct NotifyError {
 }
 
 pub struct Notifier {
+    pub(crate) metrics: Option<Arc<crate::metrics::Metrics>>,
     config: Arc<Config>,
     clients: BTreeMap<String, Vec<Client>>,
+    concurrency: tokio::sync::Semaphore,
     silences: Arc<Silences>,
     inhibitor: Arc<Inhibitor>,
     store: Arc<dyn StateStore>,
@@ -64,6 +66,27 @@ impl Notifier {
         external_url: Url,
         retention: Duration,
     ) -> Result<Self, NotifyError> {
+        let clients = Self::build_clients(&config)?;
+        let concurrency = tokio::sync::Semaphore::new(config.max_concurrent_webhooks);
+        Ok(Self {
+            metrics: None,
+            config,
+            clients,
+            concurrency,
+            silences,
+            inhibitor,
+            store,
+            clock,
+            external_url,
+            retention,
+        })
+    }
+
+    pub fn validate_clients(config: &Config) -> Result<(), NotifyError> {
+        Self::build_clients(config).map(drop)
+    }
+
+    fn build_clients(config: &Config) -> Result<BTreeMap<String, Vec<Client>>, NotifyError> {
         let mut clients = BTreeMap::new();
         for (receiver, settings) in &config.receivers {
             let webhooks = settings
@@ -80,16 +103,7 @@ impl Notifier {
                 .collect::<Result<_, _>>()?;
             clients.insert(receiver.clone(), webhooks);
         }
-        Ok(Self {
-            config,
-            clients,
-            silences,
-            inhibitor,
-            store,
-            clock,
-            external_url,
-            retention,
-        })
+        Ok(clients)
     }
 
     async fn classify(&self, flush: &Flush) -> FlushAlerts {
@@ -128,7 +142,32 @@ impl Notifier {
         };
         let entry = self.store.notification(&key);
         let webhook = &receiver.webhooks[index];
-        let (firing, notified_at, delivery) = match decide(DecideInput {
+        // The receiver name and index can stay the same when its URL changes.
+        // A file may also rotate between flushes without a configuration reload.
+        let entry = match entry {
+            Some(entry) if entry.destination.is_some() => {
+                let digest = if let Some(url) = webhook.inline_url() {
+                    Some(delivery::destination(url))
+                } else {
+                    let receiver = receiver.clone();
+                    tokio::task::spawn_blocking(move || {
+                        receiver.webhooks[index]
+                            .read_url()
+                            .ok()
+                            .map(|url| delivery::destination(url.expose()))
+                    })
+                    .await
+                    .map_err(|_| "cannot read webhook destination")?
+                };
+                if digest.is_none() && alerts.firing.is_empty() {
+                    return Err("cannot verify webhook destination".into());
+                }
+                (digest == entry.destination).then_some(entry)
+            }
+            // Older records still identify which resolutions are due.
+            legacy => legacy,
+        };
+        let (firing, notified_at, destination, delivery) = match decide(DecideInput {
             entry: entry.as_deref(),
             firing: &alerts.firing,
             resolved: &alerts.resolved,
@@ -140,7 +179,7 @@ impl Notifier {
             Decision::Skip => return Ok(()),
             Decision::RecordOnly { firing } => {
                 let entry = entry.expect("RecordOnly requires an existing entry");
-                (firing, entry.notified_at, None)
+                (firing, entry.notified_at, entry.destination, None)
             }
             Decision::Send { alerts, firing } => {
                 let message = message::WebhookMessage::new(
@@ -149,15 +188,27 @@ impl Notifier {
                     self.external_url.as_str(),
                     webhook.max_alerts,
                 );
-                let delivery = Delivery::start(&key.receiver);
-                delivery::send(client, receiver, index, &key, &message).await?;
-                (firing, flush.now, Some(delivery))
+                let delivery = self
+                    .metrics
+                    .as_ref()
+                    .map(|m| Delivery::start(m, &key.receiver));
+                let destination = delivery::send(
+                    client,
+                    receiver,
+                    index,
+                    &key,
+                    &message,
+                    &self.concurrency,
+                    delivery.as_ref(),
+                )
+                .await?;
+                (firing, flush.now, Some(destination), delivery)
             }
         };
         let retention = self
             .retention
             .max(flush.route.repeat_interval.saturating_mul(2));
-        self.record(key, firing, notified_at, flush.now, retention)
+        self.record(key, firing, notified_at, flush.now, retention, destination)
             .await?;
         if let Some(delivery) = delivery {
             delivery.succeed();
@@ -172,6 +223,7 @@ impl Notifier {
         notified_at: DateTime<Utc>,
         flush_now: DateTime<Utc>,
         retention: Duration,
+        destination: Option<[u8; 32]>,
     ) -> Result<(), String> {
         let now = self.clock.now();
         let old = self.store.notification(&key);
@@ -182,6 +234,7 @@ impl Notifier {
             .min(rfc3339_millis::MAX);
         let entry = NotificationEntry {
             key: key.clone(),
+            destination,
             firing,
             notified_at,
             updated_at: next_updated_at(now, old.map(|entry| entry.updated_at)),
