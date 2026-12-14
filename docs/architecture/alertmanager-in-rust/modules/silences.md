@@ -9,7 +9,7 @@ Creates, changes and ends silences, and finds the silences that apply to an aler
 ```rust
 pub struct Silences;
 impl Silences {
-    pub fn new(store: Arc<dyn StateStore>, clock: Arc<dyn Clock>, retention: Duration) -> Silences;
+    pub fn new(store: Arc<dyn SilenceStore>, clock: Arc<dyn Clock>, retention: Duration) -> Silences;
     /// Creates a silence, or changes the one with the given ID. Returns the resulting ID.
     pub async fn set(&self, input: SilenceInput) -> Result<Uuid, SilenceError>;
     pub async fn expire(&self, id: Uuid) -> Result<(), SilenceError>;
@@ -33,14 +33,13 @@ pub struct SilenceInput {
 pub enum SilenceState { Pending, Active, Expired }
 pub fn state(silence: &Silence, now: DateTime<Utc>) -> SilenceState;
 
-pub enum SilenceError { Invalid(String), NotFound, Store(StoreError) }
+pub enum SilenceError { Invalid(String), Conflict, NotFound, Store(StoreError) }
 ```
 
 ## Interactions
 
-- `api` calls `set`, `expire`, `get` and `list`, and uses `silenced_by` for the status of alerts.
-- `notify` calls `silenced_by` for every alert in a flush.
-- Records are kept in [store](store.md). Selectors come from [selector](selector.md).
+- `api` calls `set_if_current`, `expire`, `get` and `list`. A supplied `expectedUpdatedAt` must match a live record under the writer lock. A conflict leaves the original untouched.
+- `suppression` takes one snapshot per query, scrape or notification batch. Cold compilation happens on a blocking worker.
 
 ## Behavior
 

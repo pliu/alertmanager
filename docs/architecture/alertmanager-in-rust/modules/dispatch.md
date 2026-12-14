@@ -16,11 +16,7 @@ impl Router {
 
 pub struct Route {
     pub id: String,
-    pub receiver: String,
-    pub group_by: GroupBy,
-    pub group_wait: Duration,
-    pub group_interval: Duration,
-    pub repeat_interval: Duration,
+    pub options: RouteOptions,
     pub mute_time_intervals: Vec<String>,
     pub active_time_intervals: Vec<String>,
 }
@@ -58,7 +54,7 @@ pub struct Flush {
 
 ## Interactions
 
-- `server::ingest` calls `insert`. `api` uses `Router::find` to show an alert's receivers, and `groups` for the group list.
+- `pipeline` shares a batch routing plan across admission, dispatch and receiver queries. `api` reads group snapshots.
 - Groups call `notify` through `Flusher`.
 - `cli` uses `Router` to test routes without a server.
 
@@ -97,7 +93,7 @@ stateDiagram-v2
 
 - All groups are in one map behind a lock that is never held across an `await`. Each group has a Tokio task for its timer. `insert` adds the alert to the group of each matching route, and creates the group and its task if necessary.
 - A group has at most one version of each alert. A version with a lower `revision` than the stored one is ignored, so concurrent requests cannot bring back an old state.
-- The first flush happens `group_wait` after the group was created, even for alerts that started long ago. Alerts arriving after a restart are still grouped. On a live reload a surviving key keeps its previous deadline if that is earlier.
+- The first flush waits `group_wait` from group creation unless a firing alert in the initial batch has already been firing longer. That group flushes immediately. An unchanged reload preserves a running interval. Pending first flushes keep the earlier deadline.
 - Further flushes happen every `group_interval`, measured between the starts of flushes. If a flush takes longer, the next one follows immediately. Flushes of one group never overlap.
 - A flush takes a copy of the alerts and fixes `now`. It is cancelled after `group_interval`, or 10 seconds if that is longer.
 - If the flush succeeds, alerts that were resolved at `now` and have not been updated since are removed. If it fails, all alerts stay and are tried again at the next flush.

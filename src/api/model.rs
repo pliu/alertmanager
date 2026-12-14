@@ -25,6 +25,8 @@ pub struct AlertRequest<T> {
 pub struct SilenceRequest<T> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_updated_at: Option<T>,
     pub selector: String,
     pub starts_at: Option<T>,
     pub ends_at: T,
@@ -40,7 +42,7 @@ pub struct Receiver {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertStatus {
-    pub state: String,
+    pub state: crate::suppression::AlertState,
     pub silenced_by: Vec<Uuid>,
     pub inhibited_by: Vec<String>,
     pub muted_by: Vec<String>,
@@ -79,7 +81,7 @@ pub struct SilenceResult {
 
 #[derive(Deserialize, Serialize)]
 pub struct SilenceStatus {
-    pub state: String,
+    pub state: crate::silences::SilenceState,
 }
 
 #[derive(Deserialize, Serialize)]

@@ -404,9 +404,9 @@ fn store_with_sync_fault(data_dir: &Path) -> (RedbStore, Arc<AtomicUsize>) {
         })
         .unwrap();
     let store = RedbStore {
-        inner: Arc::new(Store {
+        inner: Arc::new(StoreInner {
             writer: Arc::new(Mutex::new(Some(disk::Disk::new(path, database)))),
-            ..Store::default()
+            ..StoreInner::default()
         }),
     };
     (store, fail_on_sync)

@@ -1,6 +1,6 @@
 mod router;
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::future::pending;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
-use crate::alerts::{Alert, Fingerprint};
+use crate::alerts::{Alert, Fingerprint, LabelSet};
 use crate::time::Clock;
 
 pub use router::{Route, Router};
@@ -58,9 +58,54 @@ enum Shutdown {
 
 type Alerts = BTreeMap<Fingerprint, Arc<Alert>>;
 
-pub(crate) type Deadlines = BTreeMap<String, Instant>;
+pub(crate) type Deadlines = BTreeMap<String, Schedule>;
+
+pub(crate) struct Schedule {
+    next: Option<Instant>,
+    first: bool,
+    interval: Duration,
+    receiver: String,
+}
+
+struct Target {
+    key: String,
+    labels: BTreeMap<String, String>,
+    route: Arc<Route>,
+}
+
+pub(crate) struct Matches {
+    targets: Vec<Target>,
+    pub receivers: Arc<[String]>,
+}
+
+impl Matches {
+    fn new(router: &Router, labels: &LabelSet) -> Self {
+        let routes = router.find(labels);
+        let mut seen = HashSet::new();
+        let receivers = routes
+            .iter()
+            .filter(|route| seen.insert(route.receiver.as_str()))
+            .map(|route| route.receiver.clone())
+            .collect();
+        let targets = routes
+            .into_iter()
+            .map(|route| {
+                let labels = route.group_labels(labels);
+                Target {
+                    key: route.group_key(&labels),
+                    labels,
+                    route,
+                }
+            })
+            .collect();
+        Self { targets, receivers }
+    }
+}
+
+pub(crate) type Plan = HashMap<Fingerprint, Arc<Matches>>;
 
 struct Group {
+    first: bool,
     next_flush: Option<Instant>,
     labels: BTreeMap<String, String>,
     route: Arc<Route>,
@@ -87,62 +132,107 @@ impl Dispatcher {
     }
 
     pub fn insert(&self, alert: Arc<Alert>) {
-        self.insert_with_deadlines(alert, &Deadlines::new());
+        let plan = self
+            .plan(std::iter::once(alert.labels.as_ref()), &Plan::new(), 0)
+            .unwrap();
+        self.publish(vec![alert], &plan, &Deadlines::new());
     }
 
-    pub(crate) fn insert_with_deadlines(&self, alert: Arc<Alert>, deadlines: &Deadlines) {
-        let routes = self.router.find(&alert.labels);
-        let mut groups = self.state.groups();
-        if !matches!(*self.shutdown.borrow(), Shutdown::Running) {
-            return;
-        }
-        for route in routes {
-            let labels = route.group_labels(&alert.labels);
-            let key = route.group_key(&labels);
-            let group = groups.entry(key.clone()).or_insert_with(|| {
-                // A reload may accelerate a group, but cannot postpone it indefinitely.
-                let first_flush = Instant::now()
-                    .checked_add(route.group_wait)
-                    .into_iter()
-                    .chain(deadlines.get(&key).copied())
-                    .min();
-                tokio::spawn(Arc::clone(&self.state).run_group(
-                    self.shutdown.subscribe(),
-                    key,
-                    first_flush,
-                ));
-                Group {
-                    next_flush: first_flush,
-                    labels,
-                    route,
-                    alerts: BTreeMap::new(),
-                }
-            });
-            keep_latest(&mut group.alerts, Arc::clone(&alert));
-        }
-    }
-
-    // Ingestion serializes producers. During admission, timers can only
-    // remove groups, so the projected size is an upper bound.
-    pub(crate) fn fits<'a>(
+    // Writers are serialized by the pipeline. Timers can only remove groups
+    // between admission and publication, so the projection is an upper bound.
+    pub(crate) fn plan<'a>(
         &self,
-        labels: impl Iterator<Item = &'a crate::alerts::LabelSet>,
+        labels: impl Iterator<Item = &'a LabelSet>,
+        cached: &Plan,
         limit: usize,
-    ) -> bool {
-        if limit == 0 {
-            return true;
-        }
-        let mut keys = std::collections::HashSet::new();
+    ) -> Option<Plan> {
+        let mut plan = Plan::new();
+        let mut keys = HashSet::new();
         for set in labels {
-            for route in self.router.find(set) {
-                keys.insert(route.group_key(&route.group_labels(set)));
-                if keys.len() > limit {
-                    return false;
+            let fp = set.fingerprint();
+            if plan.contains_key(&fp) {
+                continue;
+            }
+            let matches = cached
+                .get(&fp)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(Matches::new(&self.router, set)));
+            if limit != 0 {
+                for target in &matches.targets {
+                    keys.insert(target.key.clone());
+                    if keys.len() > limit {
+                        return None;
+                    }
                 }
             }
+            plan.insert(fp, matches);
         }
-        let groups = self.state.groups();
-        groups.len() + keys.iter().filter(|key| !groups.contains_key(*key)).count() <= limit
+        if limit != 0 {
+            let groups = self.state.groups();
+            if groups.len() + keys.iter().filter(|key| !groups.contains_key(*key)).count() > limit {
+                return None;
+            }
+        }
+        Some(plan)
+    }
+
+    pub(crate) fn publish(&self, mut alerts: Vec<Arc<Alert>>, plan: &Plan, deadlines: &Deadlines) {
+        // The oldest firing member determines whether a new group has waited
+        // long enough. Publish the entire batch before a timer can read it.
+        let now = self.state.clock.now();
+        alerts.sort_unstable_by_key(|a| (!a.is_firing(now), a.starts_at));
+        let mut groups = self.state.groups();
+        if self.is_draining() {
+            return;
+        }
+        for alert in alerts {
+            for target in &plan[&alert.labels.fingerprint()].targets {
+                let route = &target.route;
+                let group = groups.entry(target.key.clone()).or_insert_with(|| {
+                    let saved = deadlines
+                        .get(&target.key)
+                        .filter(|d| d.receiver == route.receiver);
+                    let (first, next_flush) = match saved {
+                        Some(d) if !d.first && d.interval == route.group_interval => {
+                            (false, d.next)
+                        }
+                        _ => {
+                            let aged = alert.is_firing(now)
+                                && (now - alert.starts_at)
+                                    .to_std()
+                                    .is_ok_and(|age| age > route.group_wait);
+                            let wait = if aged {
+                                Duration::ZERO
+                            } else {
+                                route.group_wait
+                            };
+                            let fresh = Instant::now().checked_add(wait);
+                            (
+                                true,
+                                fresh.into_iter().chain(saved.and_then(|d| d.next)).min(),
+                            )
+                        }
+                    };
+                    tokio::spawn(Arc::clone(&self.state).run_group(
+                        self.shutdown.subscribe(),
+                        target.key.clone(),
+                        next_flush,
+                    ));
+                    Group {
+                        first,
+                        next_flush,
+                        labels: target.labels.clone(),
+                        route: route.clone(),
+                        alerts: BTreeMap::new(),
+                    }
+                });
+                keep_latest(&mut group.alerts, alert.clone());
+            }
+        }
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        !matches!(*self.shutdown.borrow(), Shutdown::Running)
     }
 
     pub fn groups(&self) -> Vec<GroupView> {
@@ -165,30 +255,38 @@ impl Dispatcher {
     /// Stops all timers, gives running flushes up to `grace` to finish, and
     /// returns the remaining alerts once per fingerprint.
     pub async fn stop(&self, grace: Duration) -> Vec<Arc<Alert>> {
-        self.drain(grace).await.0
+        let (alerts, _) = self.drain(grace).await;
+        self.state.groups().clear();
+        alerts
     }
 
     pub(crate) async fn drain(&self, grace: Duration) -> (Vec<Arc<Alert>>, Deadlines) {
         {
             let _groups = self.state.groups();
-            if !matches!(*self.shutdown.borrow(), Shutdown::Running) {
-                return Default::default();
+            if !self.is_draining() {
+                self.shutdown.send_replace(Shutdown::Stopping {
+                    deadline: Instant::now().checked_add(grace),
+                });
             }
-            self.shutdown.send_replace(Shutdown::Stopping {
-                deadline: Instant::now().checked_add(grace),
-            });
         }
         // Each group task holds a receiver until it ends.
         self.shutdown.closed().await;
 
         let mut alerts = BTreeMap::new();
         let mut deadlines = Deadlines::new();
-        for (key, group) in std::mem::take(&mut *self.state.groups()) {
-            if let Some(deadline) = group.next_flush {
-                deadlines.insert(key, deadline);
-            }
-            for alert in group.alerts.into_values() {
-                keep_latest(&mut alerts, alert);
+        // Keep the old generation readable until its last reader releases it.
+        for (key, group) in self.state.groups().iter() {
+            deadlines.insert(
+                key.clone(),
+                Schedule {
+                    first: group.first,
+                    next: group.next_flush,
+                    interval: group.route.group_interval,
+                    receiver: group.route.receiver.clone(),
+                },
+            );
+            for alert in group.alerts.values() {
+                keep_latest(&mut alerts, alert.clone());
             }
         }
         (alerts.into_values().collect(), deadlines)
@@ -245,6 +343,7 @@ impl DispatchState {
             let success = self.flush(flush, deadline, &mut shutdown).await;
             let mut groups = self.groups();
             let group = groups.get_mut(&key).expect("group has a running timer");
+            group.first = false;
             group.next_flush = next_flush;
             if success {
                 for (fingerprint, revision) in resolved {
@@ -270,7 +369,17 @@ impl DispatchState {
     ) -> bool {
         let key = flush.group_key.clone();
         let notifier = Arc::clone(&self.notifier);
-        let mut task = tokio::spawn(async move { notifier.flush(flush).await.is_ok() });
+        let mut task = tokio::spawn(async move {
+            match notifier.flush(flush).await {
+                Ok(()) => true,
+                Err(error) => {
+                    for (integration, reason) in error.failures {
+                        tracing::warn!(%integration, %reason, "notification flush failed");
+                    }
+                    false
+                }
+            }
+        });
         let grace_over = async {
             if let Some(Shutdown::Stopping { deadline }) = stopping(shutdown).await {
                 wait_until(deadline).await;

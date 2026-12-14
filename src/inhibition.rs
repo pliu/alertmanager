@@ -126,7 +126,7 @@ impl IndexedRule {
         for (&fingerprint, source) in bucket {
             if source.is_firing(now)
                 && fingerprint != target.fingerprint()
-                && self.evaluate(selector.residual_matches(&source.labels, target)) == Some(true)
+                && self.evaluate(selector.matches(&source.labels, target)) == Some(true)
                 && self.evaluate(selector.matches(target, &source.labels)) == Some(false)
             {
                 return Some(fingerprint);

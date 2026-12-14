@@ -51,6 +51,15 @@ async function check(page, base) {
   await page.locator(".filters-toggle").click();
   await page.getByLabel("Show silenced").check();
   await page.getByText(/1 suppressed/).waitFor();
+  const list = async () => (await page.request.get(base + "/api/v2/silences")).json();
+  const [{ id }] = await list();
+  await page.goto(base + "/#/silences/" + id + "/edit");
+  await page.fill("#silence-comment", "Unsaved draft");
+  assert.equal((await page.request.delete(base + "/api/v2/silence/" + id)).status(), 200);
+  await page.click('button[type="submit"]');
+  await page.getByText(/This silence has changed or ended/).first().waitFor();
+  assert.equal(await page.inputValue("#silence-comment"), "Unsaved draft");
+  assert.deepEqual((await list()).map(item => item.status.state), ["expired"]);
   assert.deepEqual(errors, []);
 }
 

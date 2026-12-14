@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::server::App;
+use crate::pipeline::App;
 use crate::time::rfc3339_millis;
 
 use self::error::ApiError;

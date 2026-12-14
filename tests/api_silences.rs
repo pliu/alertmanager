@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use alertmanager::store::{
-    MemoryStore, NotificationEntry, NotificationKey, Record, Silence, StateStore, StoreError,
+    MemoryStore, NotificationEntry, NotificationKey, NotificationLog, Record, Silence,
+    SilenceStore, StateStore, StoreError,
 };
 use async_trait::async_trait;
 use axum::Router;
@@ -420,7 +421,7 @@ struct FailingStore {
 }
 
 #[async_trait]
-impl StateStore for FailingStore {
+impl SilenceStore for FailingStore {
     fn silence(&self, id: Uuid) -> Option<Arc<Silence>> {
         self.inner.silence(id)
     }
@@ -433,15 +434,11 @@ impl StateStore for FailingStore {
         self.inner.silence_revision()
     }
 
-    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
-        self.inner.notification(key)
-    }
-
-    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
+    async fn write_silence(&self, record: Silence, now: DateTime<Utc>) -> Result<bool, StoreError> {
         if self.fail.load(Ordering::Relaxed) {
             Err(StoreError::Io("private store error details".into()))
         } else {
-            self.inner.merge(record, now).await
+            self.inner.write_silence(record, now).await
         }
     }
 
@@ -456,7 +453,22 @@ impl StateStore for FailingStore {
         }
         self.inner.replace_silence(ended, new, now).await
     }
-
+}
+#[async_trait]
+impl NotificationLog for FailingStore {
+    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
+        self.inner.notification(key)
+    }
+    async fn write_notification(
+        &self,
+        entry: NotificationEntry,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.inner.write_notification(entry, now).await
+    }
+}
+#[async_trait]
+impl StateStore for FailingStore {
     fn snapshot(&self) -> Vec<Record> {
         self.inner.snapshot()
     }
@@ -464,4 +476,30 @@ impl StateStore for FailingStore {
     async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
         self.inner.purge(now).await
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn conditional_edits_cannot_overwrite_updates_or_revive_ended_silences() {
+    let router = setup(Arc::new(MemoryStore::new()));
+    let mut draft = input(END);
+    let id = set(&router, &draft).await;
+    draft["id"] = json!(id);
+    draft["expectedUpdatedAt"] = json!(NOW);
+    let (a, b) = tokio::join!(
+        post(&router, SILENCES, &draft),
+        post(&router, SILENCES, &draft)
+    );
+    let mut statuses = [a.status(), b.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let path = format!("{SILENCE}/{id}");
+    draft["expectedUpdatedAt"] = get(&router, &path, StatusCode::OK).await["updatedAt"].clone();
+    empty_ok(delete(&router, &path).await).await;
+    assert_eq!(
+        post(&router, SILENCES, &draft).await.status(),
+        StatusCode::CONFLICT
+    );
+    let list = get(&router, SILENCES, StatusCode::OK).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["status"]["state"], "expired");
 }

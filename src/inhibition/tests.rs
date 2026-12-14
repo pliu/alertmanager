@@ -266,3 +266,31 @@ fn indexed_results_match_a_full_pair_scan() {
         );
     }
 }
+
+#[test]
+fn indexed_inhibition_respects_the_entire_expression_budget() {
+    let definition = rule(
+        "budget",
+        r#"source.labels.role == "source" && target.labels.role == "target" &&
+        source.labels.all(i,source.labels.all(j,source.labels[j] != "")) &&
+        target.labels.all(i,target.labels.all(j,target.labels[j] != ""))"#,
+    );
+    for n in [60, 75, 100] {
+        let set = |role: &str| {
+            let mut map: BTreeMap<_, _> = (1..n).map(|i| (format!("k{i}"), "x".into())).collect();
+            map.insert("role".into(), role.into());
+            LabelSet::new(map).unwrap()
+        };
+        let mut source = alert(&[("role", "source")], 1, 30);
+        Arc::make_mut(&mut source).labels = Arc::new(set("source"));
+        let target = set("target");
+        let forward = definition.selector.matches(&source.labels, &target);
+        assert_eq!(forward.is_ok(), n == 60);
+        let inhibitor = Inhibitor::new(vec![definition.clone()]);
+        inhibitor.observe(&source);
+        assert_eq!(
+            inhibitor.inhibited_by(&target, NOW).is_some(),
+            forward.unwrap_or(false)
+        );
+    }
+}

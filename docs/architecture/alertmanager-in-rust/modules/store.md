@@ -35,23 +35,35 @@ pub struct NotificationEntry {
 pub enum Record { Silence(Silence), Notification(NotificationEntry) }
 
 #[async_trait]
-pub trait StateStore: Send + Sync {
+pub trait SilenceStore: Send + Sync {
     fn silence(&self, id: Uuid) -> Option<Arc<Silence>>;
     fn silences(&self) -> Vec<Arc<Silence>>;
     /// Increases whenever any silence changes or is purged.
     fn silence_revision(&self) -> u64;
+    async fn write_silence(&self, silence: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
+    async fn replace_silence(&self, ended: Silence, new: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
+}
+#[async_trait]
+pub trait NotificationLog: Send + Sync {
+    async fn write_notification(&self, entry: NotificationEntry, now: DateTime<Utc>) -> Result<bool, StoreError>;
     fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>>;
+}
+#[async_trait]
+pub trait StateStore: SilenceStore + NotificationLog {
     /// Merges one record. Returns whether it replaced the stored version.
     async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
-    async fn replace_silence(&self, ended: Silence, new: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
     /// All records, for a full exchange between instances.
     fn snapshot(&self) -> Vec<Record>;
     async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
 }
 
-pub struct RedbStore;
-impl RedbStore { pub fn open(data_dir: &Path) -> Result<RedbStore, StoreError>; }
-pub struct MemoryStore; // same rules without a file, for tests
+pub struct Store;
+pub type RedbStore = Store;
+pub type MemoryStore = Store;
+impl Store {
+    pub fn open(data_dir: &Path) -> Result<Store, StoreError>;
+    pub fn new() -> Store; // in memory
+}
 
 pub enum StoreError { Locked, UnsupportedVersion(u32), Corrupt(String), Io(String) }
 ```

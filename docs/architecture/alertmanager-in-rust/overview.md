@@ -74,21 +74,24 @@ flowchart LR
   P[Prometheus] --> API[api]
   UI[ui] --> API
   CLI[cli] --> API
-  API --> A[alerts]
+  API --> R[pipeline]
+  R --> A[alerts]
   API --> S[silences]
-  API --> D[dispatch]
+  R --> D[dispatch]
   D --> N[notify]
-  N --> I[inhibition]
-  N --> S
+  N --> M[suppression]
+  API --> M
+  M --> I[inhibition]
+  M --> S
   N --> ST[store]
   S --> ST
   N --> W[Webhooks]
 ```
 
 - `selector` is used by `config`, `silences`, `inhibition`, `dispatch` and `api`. Both `selector` and `alerts` use the CEL label map from `labels`.
-- `config` produces one immutable `Config`. `server` builds the configuration-dependent parts from it: routing tree, inhibitor, dispatcher and notifier. Together they are called the **pipeline**. A reload replaces the whole pipeline.
+- `config` produces one immutable `Config`. `pipeline` builds the configuration-dependent parts from it, including the routing tree, inhibitor, dispatcher and notifier. Together they are called the **pipeline**. A reload replaces the whole pipeline.
 - The alert store, the state store and silences live for the whole process and survive reloads.
-- Ingestion uses direct calls, not an event bus. The server's `ingest` function writes to the alert store, then the inhibitor, then the dispatcher.
+- The pipeline computes route matches once per fingerprint. Its `ingest` function writes to the alert store, then the inhibitor, then the dispatcher.
 
 ### From alert to notification
 
@@ -102,7 +105,7 @@ sequenceDiagram
   P->>A: POST /api/v2/alerts
   A->>D: insert into matching groups
   A-->>P: 200
-  Note over D: wait group_wait
+  Note over D: wait group_wait unless a firing member is already older
   D->>N: flush group
   N->>N: drop muted, compare with log
   N->>W: POST JSON
@@ -132,7 +135,7 @@ A selector sees only labels, and labels are an alert's identity. An alert's rout
 | Silences | Store | Kept |
 | Notification log | Store | Kept, so known alerts do not notify again |
 | Alerts | Memory | Sent again by Prometheus, usually within about a minute |
-| Groups and timers | Memory | Rebuilt as alerts arrive; each group waits `group_wait` again |
+| Groups and timers | Memory | Rebuilt as alerts arrive; older firing alerts can flush immediately |
 
 ### Ready for clustering
 

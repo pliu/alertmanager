@@ -67,11 +67,7 @@ impl<'a> WebhookMessage<'a> {
                 (status, alert)
             })
             .collect();
-        ordered
-            .sort_by_key(|(status, alert)| (*status, alert.starts_at, alert.labels.fingerprint()));
-        let status = ordered
-            .first()
-            .map_or(Status::Resolved, |(status, _)| *status);
+        ordered.sort_by_key(|(_, alert)| (alert.starts_at, alert.labels.fingerprint()));
         let truncated_alerts = if max_alerts == 0 {
             0
         } else {
@@ -79,6 +75,10 @@ impl<'a> WebhookMessage<'a> {
         };
         ordered.truncate(ordered.len() - truncated_alerts);
 
+        ordered.sort_by_key(|(status, _)| *status);
+        let status = ordered
+            .first()
+            .map_or(Status::Resolved, |(status, _)| *status);
         let mut common_labels = BTreeMap::new();
         let mut common_annotations = BTreeMap::new();
         if let Some(((_, first), rest)) = ordered.split_first() {

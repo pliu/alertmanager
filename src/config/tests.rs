@@ -98,7 +98,7 @@ fn loads_both_approved_examples() {
 #[test]
 fn defaults_and_warnings() {
     let minimal = config(BASIC);
-    assert_eq!(minimal.resolve_timeout, Duration::from_secs(300));
+    assert_eq!(minimal.global.resolve_timeout, Duration::from_secs(300));
     assert_eq!(minimal.route.group_by, GroupBy::Labels(BTreeSet::new()));
     assert_eq!(minimal.route.group_wait, Duration::from_secs(30));
     assert_eq!(minimal.route.group_interval, Duration::from_secs(300));
@@ -737,14 +737,14 @@ receivers:
 #[test]
 fn capacity_limits_validate_and_round_trip() {
     let defaults = config(BASIC);
-    assert_eq!(defaults.max_groups, 0);
-    assert_eq!(defaults.max_concurrent_webhooks, 64);
+    assert_eq!(defaults.global.max_groups, 0);
+    assert_eq!(defaults.global.max_concurrent_webhooks, 64);
     let limits = config(&format!(
         "global: {{max_groups: 24, max_concurrent_webhooks: 3}}\n{BASIC}"
     ));
     let loaded = config(&limits.to_redacted_yaml());
-    assert_eq!(loaded.max_groups, 24);
-    assert_eq!(loaded.max_concurrent_webhooks, 3);
+    assert_eq!(loaded.global.max_groups, 24);
+    assert_eq!(loaded.global.max_concurrent_webhooks, 3);
     for bad in ["0", "-1", "18446744073709551615"] {
         check_paths(
             &errors(&format!(

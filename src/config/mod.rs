@@ -4,7 +4,7 @@ mod webhook;
 mod yaml;
 
 pub use interval::TimeInterval;
-pub use route::{GroupBy, RouteConfig};
+pub use route::{GroupBy, RouteConfig, RouteOptions};
 pub use webhook::{
     Authorization, BasicAuth, HttpConfig, Secret, TlsConfig, WebhookConfig, WebhookValueError,
 };
@@ -26,11 +26,17 @@ use crate::{
 
 use yaml::Node;
 
-#[derive(Debug)]
-pub struct Config {
+#[derive(Debug, Serialize)]
+pub struct Global {
+    #[serde(serialize_with = "serialize_duration")]
     pub resolve_timeout: Duration,
     pub max_groups: usize,
     pub max_concurrent_webhooks: usize,
+}
+
+#[derive(Debug)]
+pub struct Config {
+    pub global: Global,
     pub route: RouteConfig,
     pub receivers: BTreeMap<String, Arc<Receiver>>,
     pub inhibit_rules: Vec<InhibitRule>,
@@ -49,7 +55,7 @@ pub struct InhibitRule {
 pub struct Receiver {
     pub name: String,
     #[serde(rename = "webhook_configs")]
-    pub webhooks: Vec<WebhookConfig>,
+    pub webhooks: Vec<Arc<WebhookConfig>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -151,6 +157,7 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
             .list("webhook_configs")
             .iter()
             .filter_map(|node| webhook::compile(node, base, &mut validation))
+            .map(Arc::new)
             .collect();
         if let Some(name) = name {
             receivers.insert(name.clone(), Arc::new(Receiver { name, webhooks }));
@@ -200,9 +207,11 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
         });
     }
     Ok(Config {
-        resolve_timeout,
-        max_groups,
-        max_concurrent_webhooks,
+        global: Global {
+            resolve_timeout,
+            max_groups,
+            max_concurrent_webhooks,
+        },
         route: route.expect("validated configuration has a root route"),
         receivers,
         inhibit_rules,
@@ -272,16 +281,8 @@ impl Config {
     /// Returns the effective configuration in file format with redacted secrets.
     pub fn to_redacted_yaml(&self) -> String {
         #[derive(Serialize)]
-        struct Global {
-            #[serde(serialize_with = "serialize_duration")]
-            resolve_timeout: Duration,
-            max_groups: usize,
-            max_concurrent_webhooks: usize,
-        }
-
-        #[derive(Serialize)]
         struct Document<'a> {
-            global: Global,
+            global: &'a Global,
             route: route::RouteYaml<'a>,
             receivers: Vec<&'a Receiver>,
             inhibit_rules: &'a [InhibitRule],
@@ -289,11 +290,7 @@ impl Config {
         }
 
         let document = Document {
-            global: Global {
-                resolve_timeout: self.resolve_timeout,
-                max_groups: self.max_groups,
-                max_concurrent_webhooks: self.max_concurrent_webhooks,
-            },
+            global: &self.global,
             route: route::RouteYaml::new(&self.route, true),
             receivers: self.receivers.values().map(Arc::as_ref).collect(),
             inhibit_rules: &self.inhibit_rules,

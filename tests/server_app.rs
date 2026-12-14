@@ -5,7 +5,9 @@ use std::time::Duration;
 use alertmanager::alerts::{Alert, LabelSet};
 use alertmanager::config;
 use alertmanager::server::{self, App};
-use alertmanager::store::{MemoryStore, NotificationEntry, NotificationKey, Record, StateStore};
+use alertmanager::store::{
+    MemoryStore, NotificationEntry, NotificationKey, NotificationLog, Record, StateStore,
+};
 use alertmanager::time::{SystemClock, TokioClock};
 use axum::http::StatusCode;
 use axum::routing::post;
@@ -22,7 +24,7 @@ use tokio::time::{sleep, timeout};
 use url::Url;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
-const EXTERNAL_URL: &str = "http://alertmanager.example:9093/";
+const EXTERNAL_URL: &str = "http://alertmanager.example:9093";
 
 struct HttpServer {
     url: String,
@@ -140,6 +142,12 @@ async fn wait_for_notification_record(store: &dyn StateStore) {
 #[tokio::test]
 async fn reload_keeps_pending_resolved_notification() {
     let mut server = TestApp::start().await;
+    std::fs::write(
+        &server.config_file,
+        yaml(&server.webhook.url).replace("1h", "300ms"),
+    )
+    .unwrap();
+    server.app.reload().await.unwrap();
     let mut alert = firing_alert("DatabaseDown");
     server.app.ingest(vec![alert.clone()]).await.unwrap();
     let body = server.deliver().await;
@@ -182,13 +190,29 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
     wait_for_notification_record(&*server.app.store).await;
 
     let original = server.app.pipeline().await;
+    for header in [
+        ("sec-fetch-site", "cross-site"),
+        ("origin", "https://elsewhere.example"),
+    ] {
+        assert_eq!(
+            client
+                .post(&reload)
+                .header(header.0, header.1)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert!(Arc::ptr_eq(&original, &server.app.pipeline().await));
     assert_eq!(
         client.post(&reload).send().await.unwrap().status(),
         StatusCode::OK
     );
     let reloaded = server.app.pipeline().await;
     assert!(!Arc::ptr_eq(&original, &reloaded));
-    assert_eq!(reloaded.dispatcher.groups().len(), 1);
+    assert_eq!(reloaded.groups().len(), 1);
     assert!(
         timeout(Duration::from_millis(150), server.deliveries.recv())
             .await
@@ -304,11 +328,7 @@ async fn disconnected_reload_finishes_after_old_flush() {
         .await
         .unwrap();
     timeout(TEST_TIMEOUT, async {
-        // The write lock is held while the old dispatcher waits for the webhook.
-        while timeout(Duration::from_millis(20), server.app.pipeline())
-            .await
-            .is_ok()
-        {
+        while !original.is_draining() {
             sleep(Duration::from_millis(1)).await;
         }
     })
@@ -316,10 +336,43 @@ async fn disconnected_reload_finishes_after_old_flush() {
     .expect("reload did not start");
 
     drop(connection);
+    let client = Client::builder().no_proxy().build().unwrap();
+    for path in ["/api/v2/status", "/api/v2/alerts/groups", "/metrics"] {
+        let response = timeout(
+            Duration::from_secs(1),
+            client.get(format!("{}{path}", http.url)).send(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        if path.ends_with("groups") {
+            assert_eq!(
+                response
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
     gate.notify_one();
-    let replacement = timeout(TEST_TIMEOUT, server.app.pipeline()).await.unwrap();
+    let replacement = timeout(TEST_TIMEOUT, async {
+        loop {
+            let pipeline = server.app.pipeline().await;
+            if !Arc::ptr_eq(&pipeline, &original) {
+                break pipeline;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(!Arc::ptr_eq(&original, &replacement));
-    assert_eq!(replacement.dispatcher.groups().len(), 1);
+    assert_eq!(replacement.groups().len(), 1);
     server.app.shutdown().await;
 }
 
@@ -396,7 +449,7 @@ async fn concurrent_ingestion_publishes_the_last_store_revision() {
         .alerts
         .get(firing_alert("Race").labels.fingerprint())
         .unwrap();
-    let groups = server.app.pipeline().await.dispatcher.groups();
+    let groups = server.app.pipeline().await.groups();
     if let Some(group) = groups.first() {
         assert_eq!(group.alerts[0].revision, current.revision);
     } else {
@@ -422,7 +475,7 @@ async fn lowering_group_capacity_preserves_the_live_pipeline_on_rejection() {
     let error = server.app.reload().await.unwrap_err();
     assert_eq!(error.problems[0].path, "global.max_groups");
     assert!(Arc::ptr_eq(&live, &server.app.pipeline().await));
-    assert_eq!(live.dispatcher.groups().len(), 2);
+    assert_eq!(live.groups().len(), 2);
     let mut delivered = [server.deliver().await, server.deliver().await];
     delivered.sort_by_key(|message| message["groupKey"].as_str().unwrap().to_string());
     assert_eq!(delivered[0]["groupLabels"]["alertname"], "A");

@@ -4,7 +4,7 @@ use uuid::Version;
 
 use super::*;
 use crate::diagnostics::test_support::capture_logs;
-use crate::store::{MemoryStore, NotificationEntry, NotificationKey};
+use crate::store::{MemoryStore, Record, StateStore};
 use crate::time::TokioClock;
 
 const RETENTION: Duration = Duration::from_secs(3600);
@@ -472,7 +472,7 @@ struct PausedMergeStore {
 }
 
 #[async_trait]
-impl StateStore for PausedMergeStore {
+impl SilenceStore for PausedMergeStore {
     fn silence(&self, id: Uuid) -> Option<Arc<Silence>> {
         self.memory.silence(id)
     }
@@ -485,18 +485,17 @@ impl StateStore for PausedMergeStore {
         self.memory.silence_revision()
     }
 
-    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
-        self.memory.notification(key)
-    }
-
-    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
-        let pause = match &record {
-            Record::Silence(silence) if self.pause_extensions => self
-                .memory
+    async fn write_silence(
+        &self,
+        silence: Silence,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let pause = if self.pause_extensions {
+            self.memory
                 .silence(silence.id)
-                .is_some_and(|old| silence.ends_at > old.ends_at),
-            Record::Silence(silence) => silence.ends_at <= now,
-            Record::Notification(_) => false,
+                .is_some_and(|old| silence.ends_at > old.ends_at)
+        } else {
+            silence.ends_at <= now
         };
         if pause {
             self.merging.notify_one();
@@ -504,11 +503,11 @@ impl StateStore for PausedMergeStore {
             if self.fail_end {
                 return Err(StoreError::Io("simulated end failure".into()));
             }
-            let result = self.memory.merge(record, now).await;
+            let result = self.memory.write_silence(silence, now).await;
             self.merged.notify_one();
             return result;
         }
-        self.memory.merge(record, now).await
+        self.memory.write_silence(silence, now).await
     }
 
     async fn replace_silence(
@@ -525,14 +524,6 @@ impl StateStore for PausedMergeStore {
         let result = self.memory.replace_silence(ended, new, now).await;
         self.merged.notify_one();
         result
-    }
-
-    fn snapshot(&self) -> Vec<Record> {
-        self.memory.snapshot()
-    }
-
-    async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
-        self.memory.purge(now).await
     }
 }
 
@@ -645,4 +636,27 @@ async fn expired_history_does_not_accumulate_per_alert() {
     assert!(silences.inner.cache.read().unwrap().silences.is_empty());
     assert_eq!(silences.list().len(), 32);
     assert_eq!(silences.silenced_by(&prod, at(119)).len(), 32);
+}
+
+#[tokio::test(start_paused = true)]
+async fn previous_snapshot_cannot_erase_newer_matches() {
+    let (_, _, silences) = setup();
+    let prod = labels("prod");
+    let old = silences.snapshot(at(0)).await;
+    let id = silences.set(input()).await.unwrap();
+    let current = silences.snapshot(at(0)).await;
+    assert_eq!(current.matches(&prod), [id]);
+    assert!(old.matches(&prod).is_empty());
+    assert_eq!(current.matches(&prod), [id]);
+    tokio::time::advance(Duration::from_secs(120)).await;
+    let expected = silences.get(id).unwrap().updated_at;
+    let draft = SilenceInput {
+        id: Some(id),
+        ends_at: at(240),
+        ..input()
+    };
+    assert_eq!(
+        silences.set_if_current(draft, Some(expected)).await,
+        Err(SilenceError::Conflict)
+    );
 }

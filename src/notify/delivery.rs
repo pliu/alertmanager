@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use reqwest::{
@@ -10,9 +10,8 @@ use rustls::pki_types::PrivateKeyDer;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    config::{Receiver, WebhookConfig, WebhookValueError},
+    config::{Secret, WebhookConfig, WebhookValueError},
     metrics,
-    store::NotificationKey,
 };
 
 use super::message::WebhookMessage;
@@ -50,10 +49,10 @@ fn encode_pem(label: &str, der: &[u8]) -> String {
     format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
 }
 
-struct AttemptFailure {
-    retry: bool,
-    status: Option<StatusCode>,
-    reason: String,
+pub(super) struct AttemptFailure {
+    pub retry: bool,
+    pub status: Option<StatusCode>,
+    pub reason: String,
 }
 
 impl AttemptFailure {
@@ -76,61 +75,60 @@ pub(super) fn destination(url: &str) -> [u8; 32] {
     Sha256::digest(url.as_bytes()).into()
 }
 
-pub(super) async fn send(
-    client: &Client,
-    receiver: &Arc<Receiver>,
-    index: usize,
-    key: &NotificationKey,
-    message: &WebhookMessage<'_>,
-    concurrency: &tokio::sync::Semaphore,
-    delivery: Option<&metrics::Delivery>,
-) -> Result<[u8; 32], String> {
-    let mut backoff = Duration::from_millis(500);
-    loop {
-        // Limit active HTTP attempts, never hold permits across backoff.
-        let permit = concurrency
-            .acquire()
-            .await
-            .expect("delivery semaphore stays open");
-        let receiver = Arc::clone(receiver);
-        let client_for_request = client.clone();
-        let request = tokio::task::spawn_blocking(move || {
-            let webhook = &receiver.webhooks[index];
-            let url = webhook.read_url()?;
-            prepare(&client_for_request, webhook, url.expose())
-                .map(|request| (request, destination(url.expose())))
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(AttemptFailure::local(
-                false,
-                "webhook request preparation failed",
-            ))
-        });
+pub(super) struct Webhook {
+    pub config: Arc<WebhookConfig>,
+    client: Client,
+}
 
-        let failure = match request {
-            Ok((request, digest)) => match attempt(client, request, message, delivery).await {
-                Ok(()) => return Ok(digest),
-                Err(failure) => failure,
-            },
-            Err(failure) => failure,
-        };
-        drop(permit);
-        tracing::warn!(
-            receiver = %key.receiver,
-            integration = %key.integration,
-            status = failure.status.map(|status| status.as_u16()),
-            reason = %failure.reason,
-            retry = failure.retry,
-            "Webhook delivery attempt failed"
-        );
-        if !failure.retry {
-            return Err(failure.reason);
+impl Webhook {
+    pub fn new(config: &Arc<WebhookConfig>) -> Result<Self, String> {
+        if let Some(auth) = &config.http_config.authorization {
+            header(
+                &auth.scheme,
+                auth.inline_credentials().unwrap_or("placeholder"),
+            )
+            .map_err(|err| err.reason)?;
         }
-        let jitter = rand::random_range(0.8..=1.2);
-        tokio::time::sleep(backoff.mul_f64(jitter)).await;
-        backoff = (backoff * 2).min(Duration::from_secs(30));
+        let client = client(config).map_err(|err| err.without_url().to_string())?;
+        Ok(Self {
+            config: config.clone(),
+            client,
+        })
     }
+
+    pub async fn url(&self) -> Result<Secret, AttemptFailure> {
+        if let Some(url) = self.config.inline_url() {
+            return Ok(Secret::new(url));
+        }
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || config.read_url())
+            .await
+            .map_err(|_| AttemptFailure::local(false, "cannot read webhook destination"))?
+            .map_err(Into::into)
+    }
+
+    pub async fn send(
+        &self,
+        url: Secret,
+        message: &WebhookMessage<'_>,
+        delivery: Option<&metrics::Delivery>,
+    ) -> Result<(), AttemptFailure> {
+        let config = self.config.clone();
+        let client = self.client.clone();
+        let request = tokio::task::spawn_blocking(move || prepare(&client, &config, url.expose()))
+            .await
+            .map_err(|_| AttemptFailure::local(false, "webhook request preparation failed"))??;
+        attempt(&self.client, request, message, delivery).await
+    }
+}
+
+fn header(scheme: &str, credentials: &str) -> Result<HeaderValue, AttemptFailure> {
+    let invalid = || AttemptFailure::local(false, "invalid webhook authorization header");
+    reqwest::header::HeaderName::from_bytes(scheme.as_bytes()).map_err(|_| invalid())?;
+    let mut value =
+        HeaderValue::from_str(&format!("{scheme} {credentials}")).map_err(|_| invalid())?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 fn prepare(
@@ -139,22 +137,19 @@ fn prepare(
     url: &str,
 ) -> Result<RequestBuilder, AttemptFailure> {
     let request = client.post(url);
-    let authorization = if let Some(auth) = &webhook.http_config.authorization
+    let value = if let Some(auth) = &webhook.http_config.authorization
         && let Some(credentials) = webhook.read_credentials()?
     {
-        format!("{} {}", auth.scheme, credentials.expose())
+        header(&auth.scheme, credentials.expose())?
     } else if let Some(auth) = &webhook.http_config.basic_auth
         && let Some(password) = webhook.read_password()?
     {
         let credentials =
             BASE64_STANDARD.encode(format!("{}:{}", auth.username, password.expose()));
-        format!("Basic {credentials}")
+        header("Basic", &credentials)?
     } else {
         return Ok(request);
     };
-    let mut value = HeaderValue::from_str(&authorization)
-        .map_err(|_| AttemptFailure::local(false, "invalid webhook authorization header"))?;
-    value.set_sensitive(true);
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, value);
     // Explicit credentials replace any header reqwest created from URL userinfo.

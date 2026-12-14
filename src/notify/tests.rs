@@ -329,7 +329,10 @@ fn message_orders_alerts_and_computes_common_fields_after_truncating() {
     for (limit, count, truncated) in [(0, 4, 0), (1, 1, 3), (8, 4, 0)] {
         let message =
             serde_json::to_value(WebhookMessage::new(&flush, &flush.alerts, URL, limit)).unwrap();
-        assert_eq!(message["status"], "firing");
+        assert_eq!(
+            message["status"],
+            if limit == 1 { "resolved" } else { "firing" }
+        );
         if limit == 1 {
             assert_eq!(message["commonLabels"], message["alerts"][0]["labels"]);
             assert_eq!(
@@ -349,7 +352,12 @@ fn message_orders_alerts_and_computes_common_fields_after_truncating() {
         assert_eq!(message["truncatedAlerts"], truncated);
         let alerts = message["alerts"].as_array().unwrap();
         assert_eq!(alerts.len(), count);
-        for (actual, expected) in alerts.iter().zip([tied[0], tied[1], &later, &resolved]) {
+        let expected = if limit == 1 {
+            vec![&resolved]
+        } else {
+            vec![tied[0], tied[1], &later, &resolved]
+        };
+        for (actual, expected) in alerts.iter().zip(expected) {
             assert_eq!(
                 actual["fingerprint"],
                 expected.labels.fingerprint().to_string()
@@ -427,5 +435,14 @@ fn legacy_firing_is_refreshed_inside_the_repeat_interval() {
         run(Some(&legacy), &firing, &[], &[], true, 1),
         &firing,
         &firing,
+    );
+}
+
+#[test]
+fn external_url_normalizes_the_path_only() {
+    let url = url::Url::parse("https://example.org/am/?q=/").unwrap();
+    assert_eq!(
+        super::webhook_external_url(&url),
+        "https://example.org/am?q=/"
     );
 }

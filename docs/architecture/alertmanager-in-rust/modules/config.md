@@ -11,10 +11,13 @@ pub fn load(path: &Path) -> Result<Config, ConfigError>;
 /// `base` is the folder for relative file references.
 pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError>;
 
-pub struct Config {
+pub struct Global {
     pub resolve_timeout: Duration,
     pub max_groups: usize,
     pub max_concurrent_webhooks: usize,
+}
+pub struct Config {
+    pub global: Global,
     pub route: RouteConfig,
     pub receivers: BTreeMap<String, Arc<Receiver>>,
     pub inhibit_rules: Vec<InhibitRule>,
@@ -29,19 +32,22 @@ impl Config {
 pub struct RouteConfig {
     pub selector: Option<Selector>,        // None only for the root
     pub continue_matching: bool,
-    pub receiver: String,                  // this and the next four: after inheritance
-    pub group_by: GroupBy,
-    pub group_wait: Duration,
-    pub group_interval: Duration,
-    pub repeat_interval: Duration,
+    pub options: RouteOptions,
     pub mute_time_intervals: Vec<String>,
     pub active_time_intervals: Vec<String>,
     pub routes: Vec<RouteConfig>,
 }
+pub struct RouteOptions {
+    pub receiver: String,
+    pub group_by: GroupBy,
+    pub group_wait: Duration,
+    pub group_interval: Duration,
+    pub repeat_interval: Duration,
+}
 pub enum GroupBy { All, Labels(BTreeSet<String>) }
 
 pub struct InhibitRule { pub name: String, pub selector: PairSelector }
-pub struct Receiver { pub name: String, pub webhooks: Vec<WebhookConfig> }
+pub struct Receiver { pub name: String, pub webhooks: Vec<Arc<WebhookConfig>> }
 
 impl TimeInterval { pub fn contains(&self, at: DateTime<Utc>) -> bool; }
 

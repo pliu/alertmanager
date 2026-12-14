@@ -10,23 +10,24 @@ use uuid::Uuid;
 use crate::alerts::{Fingerprint, LabelSet};
 use crate::diagnostics::{Reporter, SelectorKind};
 use crate::selector::Selector;
-use crate::store::{Record, Silence, StateStore, StoreError, next_updated_at};
+use crate::store::{Silence, SilenceStore, StoreError, next_updated_at};
 use crate::time::{Clock, rfc3339_millis, truncate_to_millis};
 
 #[cfg(test)]
 mod tests;
 
 pub struct Silences {
-    pub(crate) reporter: Reporter,
+    reporter: Reporter,
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    store: Arc<dyn StateStore>,
+    store: Arc<dyn SilenceStore>,
     clock: Arc<dyn Clock>,
     retention: Duration,
     writer: AsyncMutex<()>,
     cache: RwLock<Arc<MatchCache>>,
+    refreshing: AsyncMutex<()>,
     alerts: Mutex<HashMap<Fingerprint, Arc<Mutex<AlertMatches>>>>,
 }
 
@@ -40,7 +41,8 @@ pub struct SilenceInput {
     pub comment: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SilenceState {
     Pending,
     Active,
@@ -50,7 +52,7 @@ pub enum SilenceState {
 impl SilenceState {
     pub(crate) const ALL: [Self; 3] = [Self::Pending, Self::Active, Self::Expired];
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Active => "active",
@@ -73,6 +75,8 @@ pub fn state(silence: &Silence, now: DateTime<Utc>) -> SilenceState {
 pub enum SilenceError {
     #[error("{0}")]
     Invalid(String),
+    #[error("This silence has changed or ended. Reload it before editing or create a new silence.")]
+    Conflict,
     #[error("silence not found")]
     NotFound,
     #[error(transparent)]
@@ -80,23 +84,54 @@ pub enum SilenceError {
 }
 
 impl Silences {
-    pub fn new(store: Arc<dyn StateStore>, clock: Arc<dyn Clock>, retention: Duration) -> Self {
+    pub fn new(store: Arc<dyn SilenceStore>, clock: Arc<dyn Clock>, retention: Duration) -> Self {
+        Self::with_reporter(store, clock, retention, Reporter::default())
+    }
+
+    pub(crate) fn with_reporter(
+        store: Arc<dyn SilenceStore>,
+        clock: Arc<dyn Clock>,
+        retention: Duration,
+        reporter: Reporter,
+    ) -> Self {
         Self {
-            reporter: Reporter::default(),
+            reporter,
             inner: Arc::new(Inner {
                 store,
                 clock,
                 retention,
                 writer: AsyncMutex::new(()),
                 cache: Default::default(),
+                refreshing: Default::default(),
                 alerts: Default::default(),
             }),
         }
     }
 
     pub async fn set(&self, input: SilenceInput) -> Result<Uuid, SilenceError> {
+        self.set_if_current(input, None).await
+    }
+
+    pub async fn set_if_current(
+        &self,
+        input: SilenceInput,
+        expected: Option<DateTime<Utc>>,
+    ) -> Result<Uuid, SilenceError> {
         let inner = self.inner.clone();
-        finish_change(async move { inner.set(input).await }).await
+        let source = input.selector.clone();
+        let validation = crate::selector::offload(move || {
+            let selector = Selector::cached(&source)
+                .map_err(|error| SilenceError::Invalid(format!("selector: {error}")))?;
+            if selector.matches(&LabelSet::empty()).unwrap_or(false) {
+                return Err(SilenceError::Invalid(
+                    "selector: at least one condition must require a label".into(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| StoreError::Io(error.to_string()))?;
+        finish_change(async move { inner.set(input, expected, validation).await }).await
     }
 
     pub async fn expire(&self, id: Uuid) -> Result<(), SilenceError> {
@@ -121,35 +156,36 @@ impl Silences {
 
     /// Returns matching active silence IDs in ascending order.
     pub fn silenced_by(&self, labels: &LabelSet, now: DateTime<Utc>) -> Vec<Uuid> {
-        let per_alert = self
-            .inner
-            .alerts
-            .lock()
-            .unwrap()
-            .entry(labels.fingerprint())
-            .or_default()
-            .clone();
-        let mut alert = per_alert.lock().unwrap();
-        let store = self.inner.store.as_ref();
-        let snapshot = loop {
-            let previous = self.inner.cache.read().unwrap().clone();
-            let revision = store.silence_revision();
-            if previous.revision == Some(revision)
-                && previous.expired_through.is_none_or(|end| now >= end)
-                && previous.next_expiry.is_none_or(|end| now < end)
-            {
-                break previous;
+        SilenceSnapshot {
+            owner: self,
+            now,
+            cache: self.inner.snapshot(now),
+        }
+        .matches(labels)
+    }
+
+    pub(crate) async fn snapshot(&self, now: DateTime<Utc>) -> SilenceSnapshot<'_> {
+        let cache = if let Some(cache) = self.inner.current(now) {
+            cache
+        } else {
+            let _refresh = self.inner.refreshing.lock().await;
+            if let Some(cache) = self.inner.current(now) {
+                return SilenceSnapshot {
+                    owner: self,
+                    now,
+                    cache,
+                };
             }
-            // Compile outside the shared lock. Never overwrite a snapshot a
-            // concurrent reader has already refreshed.
-            let next = Arc::new(previous.refresh(store, revision, now));
-            let mut cache = self.inner.cache.write().unwrap();
-            if Arc::ptr_eq(&previous, &cache) {
-                *cache = next.clone();
-                break next;
-            }
+            let inner = self.inner.clone();
+            crate::selector::offload(move || inner.snapshot(now))
+                .await
+                .expect("silence cache refresh failed")
         };
-        snapshot.matches(&mut alert, labels, now, &self.reporter)
+        SilenceSnapshot {
+            owner: self,
+            now,
+            cache,
+        }
     }
 
     /// Drops cached results for alerts that no longer exist.
@@ -171,8 +207,66 @@ async fn finish_change<T: Send + 'static>(
         .map_err(|error| StoreError::Io(error.to_string()))?
 }
 
+pub(crate) struct SilenceSnapshot<'a> {
+    owner: &'a Silences,
+    now: DateTime<Utc>,
+    cache: Arc<MatchCache>,
+}
+
+impl SilenceSnapshot<'_> {
+    pub(crate) fn matches(&self, labels: &LabelSet) -> Vec<Uuid> {
+        let inner = &self.owner.inner;
+        let per_alert = inner
+            .alerts
+            .lock()
+            .unwrap()
+            .entry(labels.fingerprint())
+            .or_default()
+            .clone();
+        let mut alert = per_alert.lock().unwrap();
+        // Late readers of a previous generation must not discard newer matches.
+        if !Arc::ptr_eq(&self.cache, &inner.cache.read().unwrap()) {
+            return self.cache.matches(
+                &mut AlertMatches::default(),
+                labels,
+                self.now,
+                &self.owner.reporter,
+            );
+        }
+        self.cache
+            .matches(&mut alert, labels, self.now, &self.owner.reporter)
+    }
+}
+
 impl Inner {
-    async fn set(&self, input: SilenceInput) -> Result<Uuid, SilenceError> {
+    fn current(&self, now: DateTime<Utc>) -> Option<Arc<MatchCache>> {
+        let cache = self.cache.read().unwrap().clone();
+        cache
+            .valid(self.store.silence_revision(), now)
+            .then_some(cache)
+    }
+
+    fn snapshot(&self, now: DateTime<Utc>) -> Arc<MatchCache> {
+        loop {
+            let previous = self.cache.read().unwrap().clone();
+            let revision = self.store.silence_revision();
+            if previous.valid(revision, now) {
+                return previous;
+            }
+            let next = Arc::new(previous.refresh(self.store.as_ref(), revision, now));
+            let mut cache = self.cache.write().unwrap();
+            if Arc::ptr_eq(&previous, &cache) {
+                *cache = next.clone();
+                return next;
+            }
+        }
+    }
+    async fn set(
+        &self,
+        input: SilenceInput,
+        expected: Option<DateTime<Utc>>,
+        validation: Result<(), SilenceError>,
+    ) -> Result<Uuid, SilenceError> {
         let _guard = self.writer.lock().await;
         let now = truncate_to_millis(self.clock.now());
         let previous = match input.id {
@@ -180,13 +274,17 @@ impl Inner {
             None => None,
         };
 
-        let selector = Selector::cached(&input.selector)
-            .map_err(|error| SilenceError::Invalid(format!("selector: {error}")))?;
-        if selector.matches(&LabelSet::empty()).unwrap_or(false) {
-            return Err(SilenceError::Invalid(
-                "selector: at least one condition must require a label".into(),
-            ));
+        if let Some(expected) = expected {
+            let old = previous
+                .as_ref()
+                .ok_or_else(|| SilenceError::Invalid("expectedUpdatedAt requires an id".into()))?;
+            if truncate_to_millis(old.updated_at) != expected
+                || state(old, now) == SilenceState::Expired
+            {
+                return Err(SilenceError::Conflict);
+            }
         }
+        validation?;
         if input.created_by.trim().is_empty() {
             return Err(SilenceError::Invalid("created_by must not be empty".into()));
         }
@@ -270,7 +368,7 @@ impl Inner {
     }
 
     async fn write(&self, silence: Silence, now: DateTime<Utc>) -> Result<(), SilenceError> {
-        if !self.store.merge(Record::Silence(silence), now).await? {
+        if !self.store.write_silence(silence, now).await? {
             return Err(StoreError::Io("silence write was rejected by the store".into()).into());
         }
         Ok(())
@@ -299,7 +397,13 @@ struct AlertMatches {
 }
 
 impl MatchCache {
-    fn refresh(&self, store: &dyn StateStore, revision: u64, now: DateTime<Utc>) -> Self {
+    fn valid(&self, revision: u64, now: DateTime<Utc>) -> bool {
+        self.revision == Some(revision)
+            && self.expired_through.is_none_or(|end| now >= end)
+            && self.next_expiry.is_none_or(|end| now < end)
+    }
+
+    fn refresh(&self, store: &dyn SilenceStore, revision: u64, now: DateTime<Utc>) -> Self {
         let mut next = Self {
             revision: Some(revision),
             latest_sequence: self.latest_sequence,

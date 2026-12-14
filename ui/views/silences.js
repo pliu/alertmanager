@@ -106,7 +106,7 @@ export function Silence({ id, edit, onSaved }) {
   const { data, error, loading, reload } = useApiResource(`silence/${segment}`);
   const missing = error?.status === 404 || error?.status === 400;
 
-  if (edit && data) return html`<${EditSilence} silence=${data} onSaved=${onSaved} />`;
+  if (edit && data) return html`<${EditSilence} missing=${missing} silence=${data} onSaved=${onSaved} />`;
   return html`<${SilenceDetails} silence=${missing ? null : data} loading=${loading}
     error=${missing ? { message: "This silence does not exist." } : error}
     onEnd=${reload} />`;
@@ -123,10 +123,11 @@ function SilenceDetails({ silence, loading, error, onEnd }) {
   `;
 }
 
-function EditSilence({ silence, onSaved }) {
+function EditSilence({ silence, missing, onSaved }) {
   const [original] = useState(silence);
   if (original.status.state !== "expired") {
-    return html`<${SilenceForm} silence=${original} onSaved=${onSaved} />`;
+    const stale = missing || silence.status.state === "expired" || silence.updatedAt !== original.updatedAt;
+    return html`<${SilenceForm} stale=${stale} silence=${original} onSaved=${onSaved} />`;
   }
   return html`<${SilenceDetails} silence=${original} />`;
 }

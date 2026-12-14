@@ -13,7 +13,7 @@ impl Notifier {
         config: Arc<Config>,
         silences: Arc<Silences>,
         inhibitor: Arc<Inhibitor>,
-        store: Arc<dyn StateStore>,
+        store: Arc<dyn NotificationLog>,
         clock: Arc<dyn Clock>,
         external_url: Url,
         retention: Duration,
@@ -77,8 +77,8 @@ The message is a `POST` with `Content-Type: application/json` and `User-Agent: a
 - The top-level `status` is `firing` if any alert in the message is firing, otherwise `resolved`.
 - `endsAt` of a firing alert is always the zero time shown above.
 - Common labels and annotations are those with the same value in all alerts.
-- Alerts are ordered with firing ones first, then by start time and fingerprint.
-- `max_alerts` truncates the sorted list before computing common labels and annotations. `truncatedAlerts` is the number removed. A limit of zero includes all alerts.
+- `max_alerts` selects the oldest alerts by start time and fingerprint. A limit of zero includes all alerts. The selected alerts are then ordered firing first and the status and common fields are computed from that subset. `truncatedAlerts` counts those omitted.
+- `externalURL` has no trailing path slash.
 
 ## Interactions
 
@@ -112,7 +112,7 @@ The webhooks of a receiver are handled concurrently and independently. The flush
 
 ### Decision
 
-Each successful delivery records a SHA-256 digest of the URL used by that attempt. The notifier checks the current destination, including changes to `url_file`, before using history from the same receiver and index. A different destination starts with empty history. A legacy record without a digest still counts for resolutions and triggers an early refresh for firing alerts.
+Each successful delivery records a SHA-256 digest of the URL used by that attempt. The notifier checks the current destination, including changes to `url_file`, before using history from the same receiver and index. The same URL is used for deciding and sending each attempt. Retries reread rotating files and recalculate the payload. A different destination starts with empty history for delivery. When only resolutions remain, remove the ended fingerprints from the old entry without notifying the new endpoint. Disabled or muted resolutions need no URL read. A legacy record without a digest still counts for resolutions and triggers an early refresh for firing alerts.
 
 `known` is the set `entry.firing`, or empty without an entry. `ended` is the set of alerts in `known` that are now resolved, muted or not. The first matching row applies:
 

@@ -29,11 +29,14 @@ The [example](examples/alertmanager.yml) keeps warnings local. Critical alerts g
 ## Operations
 
 - Use `GET /-/ready` for readiness, `GET /metrics` for Prometheus and `POST /-/reload` or `SIGHUP` for configuration reloads. A rejected configuration leaves the old pipeline running. Client validation checks local setup without sending webhooks.
+- Restrict reload access at the reverse proxy. The server accepts command-line POSTs without an Origin header. It rejects foreign browser origins and cross-site fetches with HTTP 403. These checks do not authenticate a client.
+- A new group with a firing alert older than `group_wait` flushes immediately. Reload preserves the running `group_interval` for an unchanged group and receiver. Reads remain available while in-flight webhooks finish.
+- The UI and CLI send `expectedUpdatedAt` when editing a silence. A changed or expired silence returns HTTP 409. API clients can opt in by copying `updatedAt` from the original response. Omitting the field retains the unconditional update behavior, including replacement of expired silences.
 - `global.max_groups` caps the number of live groups. The default of `0` disables the cap. The example allows 10,000. A batch exceeding the cap gets HTTP 503 before any of its alerts are stored. A reload that would exceed the cap gets HTTP 400.
 - `global.max_concurrent_webhooks` limits simultaneous delivery attempts across groups. It defaults to 64 and must be positive. Retry sleeps release the permit. Time spent waiting for a permit counts toward the flush deadline.
 - Silences and notification history live in `data/state.redb`. Use one process per data directory. To back up, stop the server and copy the file along with the configuration and referenced files. To recover, preserve the failed directory, restore a known good copy into a fresh directory and start the server with that `--data-dir`. Upstream snapshots use a different format.
 - Alerts and pending deliveries live in memory. After restart, senders must refresh alerts. A delivery can repeat if the server stops between webhook acceptance and saving history. Receivers should tolerate duplicates.
-- On upgrade, history without a destination digest can cause one early repeat of a firing group. Known resolutions still qualify for delivery. Changing the webhook URL starts fresh history for that integration. Selectors containing `%` or `}` and group label names containing punctuation other than `_` may also have new group keys.
+- On upgrade, history without a destination digest can cause one early repeat of a firing group. Known resolutions still qualify for delivery. Each attempt checks the current webhook URL. A rotated endpoint receives current firing alerts and only resolutions from its own history. Disabled and muted resolutions clear history even when the URL file is unavailable. History is keyed by group, receiver and integration index. Removing a route or receiver leaves its history until retention expires, so reusing a key can resume deduplication. Selectors containing `%` or `}` and group label names containing punctuation other than `_` may also have new group keys.
 
 ## Verification
 

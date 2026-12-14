@@ -15,7 +15,7 @@ use lru::LruCache;
 use regex::{Regex, RegexBuilder};
 use thiserror::Error;
 
-use crate::alerts::LabelSet;
+use crate::labels::LabelSet;
 
 mod pair;
 pub use pair::PairSelector;
@@ -92,8 +92,12 @@ fn cached_regex(pattern: &str) -> Result<Arc<Regex>, regex::Error> {
     if let Some(regex) = cache.get(pattern) {
         return Ok(Arc::clone(regex));
     }
+    drop(cache);
     let regex = Arc::new(RegexBuilder::new(pattern).size_limit(1024 * 1024).build()?);
-    cache.put(pattern.to_owned(), Arc::clone(&regex));
+    REGEX_CACHE
+        .lock()
+        .unwrap()
+        .put(pattern.to_owned(), Arc::clone(&regex));
     Ok(regex)
 }
 
@@ -282,15 +286,28 @@ pub struct Selector {
     depth: usize,
 }
 
+type SelectorCache = Mutex<LruCache<String, Arc<Selector>>>;
+fn selector_cache() -> SelectorCache {
+    Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap()))
+}
+
 impl Selector {
     pub(crate) fn cached(source: &str) -> Result<Arc<Self>, SelectorError> {
-        static CACHE: LazyLock<Mutex<LruCache<String, Arc<Selector>>>> =
-            LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())));
-        if let Some(hit) = CACHE.lock().unwrap().get(source) {
+        static SILENCES: LazyLock<SelectorCache> = LazyLock::new(selector_cache);
+        Self::cached_in(&SILENCES, source)
+    }
+
+    pub(crate) fn query_filter(source: &str) -> Result<Arc<Self>, SelectorError> {
+        static FILTERS: LazyLock<SelectorCache> = LazyLock::new(selector_cache);
+        Self::cached_in(&FILTERS, source)
+    }
+
+    fn cached_in(cache: &SelectorCache, source: &str) -> Result<Arc<Self>, SelectorError> {
+        if let Some(hit) = cache.lock().unwrap().get(source) {
             return Ok(hit.clone());
         }
         let compiled = Arc::new(Self::compile(source)?);
-        CACHE
+        cache
             .lock()
             .unwrap()
             .put(source.to_owned(), compiled.clone());
@@ -346,6 +363,20 @@ fn prepare(
     check(&expression, scope, &mut Vec::new(), &info, 0, &mut depth)?;
     rewrite(&mut expression, scope);
     Ok((expression, info, depth))
+}
+
+/// Queue async callers before entering the shared blocking pool so cold
+/// selectors cannot occupy all the threads needed for file and database I/O.
+pub(crate) async fn offload<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let slot = SLOTS.acquire().await.expect("selector queue stays open");
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        work()
+    })
+    .await
 }
 
 fn parse(source: &str) -> Result<(IdedExpr, SourceInfo), SelectorError> {

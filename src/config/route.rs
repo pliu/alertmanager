@@ -5,15 +5,23 @@ use serde::{Serialize, Serializer};
 use super::{Validation, serialize_duration, yaml::Node};
 use crate::selector::Selector;
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize)]
+pub struct RouteOptions {
+    pub receiver: String,
+    pub group_by: GroupBy,
+    #[serde(serialize_with = "serialize_duration")]
+    pub group_wait: Duration,
+    #[serde(serialize_with = "serialize_duration")]
+    pub group_interval: Duration,
+    #[serde(serialize_with = "serialize_duration")]
+    pub repeat_interval: Duration,
+}
+
+#[derive(Debug, Default)]
 pub struct RouteConfig {
     pub selector: Option<Selector>,
     pub continue_matching: bool,
-    pub receiver: String,
-    pub group_by: GroupBy,
-    pub group_wait: Duration,
-    pub group_interval: Duration,
-    pub repeat_interval: Duration,
+    pub options: RouteOptions,
     pub mute_time_intervals: Vec<String>,
     pub active_time_intervals: Vec<String>,
     pub routes: Vec<RouteConfig>,
@@ -25,19 +33,21 @@ pub enum GroupBy {
     Labels(BTreeSet<String>),
 }
 
-impl Default for RouteConfig {
+impl std::ops::Deref for RouteConfig {
+    type Target = RouteOptions;
+    fn deref(&self) -> &Self::Target {
+        &self.options
+    }
+}
+
+impl Default for RouteOptions {
     fn default() -> Self {
         Self {
-            selector: None,
-            continue_matching: false,
             receiver: String::new(),
             group_by: GroupBy::Labels(BTreeSet::new()),
             group_wait: Duration::from_secs(30),
             group_interval: Duration::from_secs(300),
             repeat_interval: Duration::from_secs(14_400),
-            mute_time_intervals: Vec::new(),
-            active_time_intervals: Vec::new(),
-            routes: Vec::new(),
         }
     }
 }
@@ -131,11 +141,13 @@ impl Compiler<'_> {
         let mut route = RouteConfig {
             selector,
             continue_matching: node.boolean("continue", false),
-            receiver,
-            group_by,
-            group_wait,
-            group_interval,
-            repeat_interval,
+            options: RouteOptions {
+                receiver,
+                group_by,
+                group_wait,
+                group_interval,
+                repeat_interval,
+            },
             mute_time_intervals: self.interval_refs(node, "mute_time_intervals"),
             active_time_intervals: self.interval_refs(node, "active_time_intervals"),
             routes: Vec::new(),
@@ -205,14 +217,8 @@ pub(super) struct RouteYaml<'a> {
     selector: Option<&'a str>,
     #[serde(rename = "continue", skip_serializing_if = "Option::is_none")]
     continue_matching: Option<bool>,
-    receiver: &'a str,
-    group_by: &'a GroupBy,
-    #[serde(serialize_with = "serialize_duration")]
-    group_wait: Duration,
-    #[serde(serialize_with = "serialize_duration")]
-    group_interval: Duration,
-    #[serde(serialize_with = "serialize_duration")]
-    repeat_interval: Duration,
+    #[serde(flatten)]
+    options: &'a RouteOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     mute_time_intervals: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -225,11 +231,7 @@ impl<'a> RouteYaml<'a> {
         Self {
             selector: route.selector.as_ref().map(Selector::source),
             continue_matching: (!root).then_some(route.continue_matching),
-            receiver: &route.receiver,
-            group_by: &route.group_by,
-            group_wait: route.group_wait,
-            group_interval: route.group_interval,
-            repeat_interval: route.repeat_interval,
+            options: &route.options,
             mute_time_intervals: (!root).then_some(&route.mute_time_intervals),
             active_time_intervals: (!root).then_some(&route.active_time_intervals),
             routes: route

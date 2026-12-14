@@ -3,6 +3,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use alertmanager::api::model::{SilenceRequest, SilenceView};
+use alertmanager::silences::SilenceState;
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
 
 use super::args::{Output, Silence};
@@ -83,6 +84,7 @@ pub(super) async fn run(
             let result = api
                 .post_silence(SilenceRequest {
                     id: None,
+                    expected_updated_at: None,
                     selector,
                     starts_at: Some(start.to_rfc3339()),
                     ends_at: end,
@@ -103,8 +105,8 @@ pub(super) async fn run(
             comment,
         } => {
             let silence: SilenceView = api.get(&["silence", &id], &[]).await?;
-            let state = silence.status.state.as_str();
-            if state == "expired" {
+            let state = silence.status.state;
+            if state == SilenceState::Expired {
                 return Err(Error::Failed(format!(
                     "silence {id} has expired. Create a new silence with 'amtool silence add'."
                 )));
@@ -113,7 +115,7 @@ pub(super) async fn run(
             let end = match (end, duration) {
                 (Some(end), _) => end.to_rfc3339(),
                 (None, Some(duration)) => {
-                    let base = if state == "pending" {
+                    let base = if state == SilenceState::Pending {
                         DateTime::parse_from_rfc3339(start)
                             .map_err(|_| {
                                 Error::Failed("invalid startsAt in server response".into())
@@ -130,6 +132,7 @@ pub(super) async fn run(
             let result = api
                 .post_silence(SilenceRequest {
                     id: Some(id.clone()),
+                    expected_updated_at: Some(silence.updated_at),
                     selector: silence.selector,
                     starts_at: Some(start.into()),
                     ends_at: end,

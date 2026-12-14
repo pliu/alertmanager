@@ -658,6 +658,6 @@ async fn group_limit_rejects_new_groups_before_publishing_any_alerts() {
         post(&router, two).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(app.pipeline().await.dispatcher.groups().len(), 1);
+    assert_eq!(app.pipeline().await.groups().len(), 1);
     assert_eq!(app.alerts.firing(now()).len(), 1);
 }

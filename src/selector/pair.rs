@@ -6,7 +6,7 @@ use super::{
     EvalError, LABEL_LOOKUP, LabelMap, LabelScope, SOURCE_LABELS, SelectorError, TARGET_LABELS,
     evaluate_bool, guard_value, prepare, validate_result,
 };
-use crate::alerts::LabelSet;
+use crate::labels::LabelSet;
 
 /// A CEL selector over the labels of a source alert and a target alert.
 #[derive(Clone, Debug)]

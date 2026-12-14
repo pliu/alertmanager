@@ -78,7 +78,7 @@ function Field({ id, label, error, hint, children }) {
   `;
 }
 
-export function SilenceForm({ silence, selector: prefill = "", comment: initialComment = "", onSaved }) {
+export function SilenceForm({ silence, stale = false, selector: prefill = "", comment: initialComment = "", onSaved }) {
   const [selector, setSelector] = useState(silence?.selector ?? prefill);
   const [createdBy, setCreatedBy] = useState(() => silence?.createdBy ?? rememberedCreator());
   const [comment, setComment] = useState(silence?.comment ?? initialComment);
@@ -166,7 +166,7 @@ export function SilenceForm({ silence, selector: prefill = "", comment: initialC
 
   async function save(event) {
     event.preventDefault();
-    if (saveRequest.current) return;
+    if (saveRequest.current || stale) return;
     setSubmitted(true);
     setSaveError(null);
 
@@ -189,6 +189,7 @@ export function SilenceForm({ silence, selector: prefill = "", comment: initialC
       signal: controller.signal,
       body: {
         id: silence?.id,
+        expectedUpdatedAt: silence?.updatedAt,
         selector,
         startsAt: startInput.wire,
         endsAt: enteredEnd?.wire ?? new Date(end).toISOString(),
@@ -216,6 +217,7 @@ export function SilenceForm({ silence, selector: prefill = "", comment: initialC
 
   return html`
     <div class="page-heading"><h1>${silence ? "Edit silence" : "New silence"}</h1></div>
+    ${stale && html`<p class="error" role="alert">This silence has changed or ended. Copy your draft before reloading or creating a new silence.</p>`}
     <form class="panel silence-form" ref=${form} noValidate onSubmit=${save}>
       <${Field} id="silence-selector" label="CEL selector"
         error=${fieldError("selector") || (preview.error?.status === 400 ? preview.error.message : null)}>
@@ -266,7 +268,7 @@ export function SilenceForm({ silence, selector: prefill = "", comment: initialC
       <div>
         <div class="silence-actions form-actions">
           <a class="button" href=${silence ? `#/silences/${encodeURIComponent(silence.id)}` : "#/silences"}>Cancel</a>
-          <button type="submit" class="button apply" disabled=${saving}>${saving ? "Saving…" : "Save silence"}</button>
+          <button type="submit" class="button apply" disabled=${saving || stale}>${saving ? "Saving…" : "Save silence"}</button>
         </div>
         <div role="alert">${saveError && !saveError.field && html`<p class="error">${saveError.message}</p>`}</div>
       </div>

@@ -27,9 +27,12 @@ fn at(s: i64) -> DateTime<Utc> {
 
 fn route(wait: u64, interval: u64) -> RouteConfig {
     RouteConfig {
-        receiver: "test".into(),
-        group_wait: seconds(wait),
-        group_interval: seconds(interval),
+        options: crate::config::RouteOptions {
+            receiver: "test".into(),
+            group_wait: seconds(wait),
+            group_interval: seconds(interval),
+            ..Default::default()
+        },
         ..RouteConfig::default()
     }
 }
@@ -133,7 +136,7 @@ async fn tick(s: u64) {
 #[tokio::test(start_paused = true)]
 async fn first_three_flushes_wait_from_group_creation_then_run_start_to_start() {
     let (dispatcher, _, mut flushes) = scripted(route(5, 8), [Step::SuccessAfter(3)]);
-    dispatcher.insert(alert("old", 1, -1_000, 500));
+    dispatcher.insert(alert("fresh", 1, 0, 500));
 
     tick(4).await;
     assert!(flushes.try_recv().is_err());
@@ -290,7 +293,10 @@ async fn routes_an_alert_to_two_groups_and_deduplicates_the_latest_revision_at_s
     let first = RouteConfig {
         selector: Some(Selector::compile("true").unwrap()),
         continue_matching: true,
-        group_by: GroupBy::All,
+        options: crate::config::RouteOptions {
+            group_by: GroupBy::All,
+            ..route(10, 20).options
+        },
         ..route(10, 20)
     };
     let second = RouteConfig {
@@ -353,7 +359,10 @@ fn concurrent_inserts_during_empty_group_removal_are_all_flushed() {
     let barrier = Arc::new(Barrier::new(WRITERS + 1));
     let (seen, mut flushed) = mpsc::unbounded_channel();
     let config = RouteConfig {
-        group_by: GroupBy::Labels(BTreeSet::from(["cluster".into()])),
+        options: crate::config::RouteOptions {
+            group_by: GroupBy::Labels(BTreeSet::from(["cluster".into()])),
+            ..route(1, 1).options
+        },
         ..route(1, 1)
     };
     let with_cluster = |cluster: usize, name: &str| {
@@ -431,12 +440,43 @@ async fn repeated_reloads_cannot_postpone_first_notification() {
         assert!(flushes.try_recv().is_err());
         let (alerts, deadlines) = dispatcher.drain(Duration::ZERO).await;
         (dispatcher, _, flushes) = scripted(route(10, 20), []);
-        for alert in alerts {
-            dispatcher.insert_with_deadlines(alert, &deadlines);
-        }
+        let plan = dispatcher
+            .plan(
+                alerts.iter().map(|a| a.labels.as_ref()),
+                &Default::default(),
+                0,
+            )
+            .unwrap();
+        dispatcher.publish(alerts, &plan, &deadlines);
     }
     let flush = flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(10));
     assert!(flush.alerts[0].is_firing(flush.now));
     dispatcher.stop(Duration::ZERO).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
+    let start = Instant::now();
+    let (dispatcher, _, mut flushes) = scripted(route(5, 20), []);
+    let alerts = vec![alert("fresh", 1, 0, 100), alert("old", 2, -60, 1)];
+    let plan = dispatcher
+        .plan(
+            alerts.iter().map(|a| a.labels.as_ref()),
+            &Default::default(),
+            0,
+        )
+        .unwrap();
+    dispatcher.publish(alerts, &plan, &Default::default());
+    let initial = flushes.recv().await.unwrap();
+    assert_eq!(initial.now, at(0));
+    assert_eq!(initial.alerts.len(), 2);
+    assert!(initial.alerts[0].is_firing(initial.now));
+    tick(2).await;
+    let (pending, deadlines) = dispatcher.drain(seconds(1)).await;
+    let (next, _, mut flushes) = scripted(route(5, 20), []);
+    next.publish(pending, &plan, &deadlines);
+    let _ = flushes.recv().await.unwrap();
+    assert_eq!(start.elapsed(), seconds(20));
+    next.stop(Duration::ZERO).await;
 }

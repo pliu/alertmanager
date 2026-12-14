@@ -1,8 +1,3 @@
-use std::sync::{Arc, Mutex};
-
-use axum::extract::State;
-use axum::http::{StatusCode, header::CONTENT_TYPE};
-use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use prometheus::{
     Encoder, Gauge, Histogram, HistogramOpts, HistogramTimer, IntCounter, IntCounterVec, IntGauge,
@@ -10,13 +5,13 @@ use prometheus::{
     register_int_counter_vec_with_registry, register_int_counter_with_registry,
     register_int_gauge_vec_with_registry, register_int_gauge_with_registry,
 };
+use std::sync::Mutex;
 
 use crate::config::Config;
-use crate::notify::is_suppressed;
-use crate::server::App;
-use crate::silences::{SilenceState, state};
+use crate::silences::SilenceState;
+use crate::suppression::AlertState;
 
-const ALERT_STATES: [&str; 2] = ["active", "suppressed"];
+const ALERT_STATES: [&str; 2] = [AlertState::Active.as_str(), AlertState::Suppressed.as_str()];
 const ALERT_STATUSES: [&str; 2] = ["firing", "resolved"];
 const WEBHOOK: &str = "webhook";
 
@@ -30,9 +25,7 @@ pub(crate) struct Metrics {
     alerts_invalid: IntCounter,
     silences: IntGaugeVec,
     groups: IntGauge,
-    notifications: IntCounterVec,
-    notifications_failed: IntCounterVec,
-    notification_latency: Histogram,
+    pub(crate) deliveries: DeliveryMetrics,
     pub(crate) reporter: crate::diagnostics::Reporter,
     reload_successful: IntGauge,
     reload_timestamp: Gauge,
@@ -148,9 +141,11 @@ impl Metrics {
             alerts_invalid,
             silences,
             groups,
-            notifications,
-            notifications_failed,
-            notification_latency,
+            deliveries: DeliveryMetrics {
+                notifications,
+                notifications_failed,
+                notification_latency,
+            },
             reporter: crate::diagnostics::Reporter::new(selector_errors),
             registry,
             reload_successful,
@@ -174,8 +169,11 @@ impl Metrics {
         let _snapshot = self.snapshot.lock().unwrap();
         for (name, receiver) in &config.receivers {
             if !receiver.webhooks.is_empty() {
-                self.notifications.with_label_values(&[WEBHOOK, name]);
-                self.notifications_failed
+                self.deliveries
+                    .notifications
+                    .with_label_values(&[WEBHOOK, name]);
+                self.deliveries
+                    .notifications_failed
                     .with_label_values(&[WEBHOOK, name]);
             }
         }
@@ -190,6 +188,13 @@ impl Metrics {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct DeliveryMetrics {
+    notifications: IntCounterVec,
+    notifications_failed: IntCounterVec,
+    notification_latency: Histogram,
+}
+
 /// Counts a started delivery as failed if its future returns an error or is dropped.
 pub(crate) struct Delivery {
     failed: Option<IntCounter>,
@@ -197,7 +202,7 @@ pub(crate) struct Delivery {
 }
 
 impl Delivery {
-    pub(crate) fn start(metrics: &Metrics, receiver: &str) -> Self {
+    pub(crate) fn start(metrics: &DeliveryMetrics, receiver: &str) -> Self {
         let labels = &[WEBHOOK, receiver];
         let failed = metrics.notifications_failed.with_label_values(labels);
         metrics.notifications.with_label_values(labels).inc();
@@ -224,50 +229,29 @@ impl Drop for Delivery {
     }
 }
 
-pub(crate) async fn scrape(State(app): State<Arc<App>>) -> Response {
-    let (pipeline, firing, groups, now) = app
-        .read_pipeline(|pipeline| {
-            let now = app.clock.now();
-            (
-                Arc::clone(pipeline),
-                app.alerts.firing(now),
-                pipeline.dispatcher.group_count(),
-                now,
-            )
-        })
-        .await;
-    let mut alerts = [0; ALERT_STATES.len()];
-    for alert in firing {
-        let suppressed = is_suppressed(&app.silences, &pipeline.inhibitor, &alert.labels, now);
-        alerts[usize::from(suppressed)] += 1;
-    }
-    let mut silences = [0; SilenceState::ALL.len()];
-    for silence in app.silences.list() {
-        silences[state(&silence, now) as usize] += 1;
-    }
-
-    let metrics = &app.metrics;
-    let families = {
-        let _snapshot = metrics.snapshot.lock().unwrap();
-        for (state, count) in ALERT_STATES.into_iter().zip(alerts) {
-            metrics.alerts.with_label_values(&[state]).set(count);
-        }
-        for (state, count) in SilenceState::ALL.into_iter().zip(silences) {
-            metrics
-                .silences
-                .with_label_values(&[state.as_str()])
-                .set(count);
-        }
-        metrics.groups.set(groups as i64);
-        metrics.registry.gather()
-    };
-    let encoder = TextEncoder::new();
-    let mut body = Vec::new();
-    match encoder.encode(&families, &mut body) {
-        Ok(()) => ([(CONTENT_TYPE, encoder.format_type())], body).into_response(),
-        Err(error) => {
-            tracing::error!(%error, "failed to encode metrics");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
+impl Metrics {
+    pub(crate) fn encode(
+        &self,
+        alerts: [i64; 2],
+        silences: [i64; 3],
+        groups: usize,
+    ) -> prometheus::Result<Vec<u8>> {
+        let families = {
+            let _snapshot = self.snapshot.lock().unwrap();
+            for (state, count) in ALERT_STATES.into_iter().zip(alerts) {
+                self.alerts.with_label_values(&[state]).set(count);
+            }
+            for (state, count) in SilenceState::ALL.into_iter().zip(silences) {
+                self.silences
+                    .with_label_values(&[state.as_str()])
+                    .set(count);
+            }
+            self.groups.set(groups as i64);
+            self.registry.gather()
+        };
+        let encoder = TextEncoder::new();
+        let mut body = Vec::new();
+        encoder.encode(&families, &mut body)?;
+        Ok(body)
     }
 }

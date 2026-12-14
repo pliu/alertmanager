@@ -23,7 +23,7 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 | `/api/v2/*` | [API](api.md) |
 | `GET /-/healthy` | 200 while the process runs |
 | `GET /-/ready` | 200 after startup, 503 during shutdown |
-| `POST /-/reload` | Reload the configuration; 200, or 400 with the problems as text |
+| `POST /-/reload` | 200 on success, 400 for configuration errors, 403 for cross-origin browser requests |
 | `GET /metrics` | Metrics in Prometheus text format |
 
 ```rust
@@ -38,9 +38,12 @@ pub struct App {
 pub struct Pipeline {
     pub notifier: Arc<Notifier>,
     pub config: Arc<Config>,
-    pub router: Arc<Router>,
-    pub inhibitor: Arc<Inhibitor>,
-    pub dispatcher: Arc<Dispatcher>,
+    /* dispatcher, suppression, cached routes */
+}
+impl Pipeline {
+    pub fn groups(&self) -> Vec<GroupView>;
+    pub fn group_count(&self) -> usize;
+    pub fn is_draining(&self) -> bool;
 }
 impl App {
     /// A copy of the reference; the lock is released at once.
@@ -54,7 +57,7 @@ impl App {
 
 ## Interactions
 
-This is the only module that knows all others. `App` is shared with the API handlers.
+`pipeline` owns `App` and the live configuration. `server` mounts the HTTP handlers and supplies scrape counts to `metrics`. The handlers use read-only group snapshots. Only the runtime can stop a live dispatcher.
 
 ## Behavior
 
@@ -67,11 +70,11 @@ This is the only module that knows all others. `App` is shared with the API hand
 
 ### Ingestion
 
-A mutex orders ingestion batches across all three indexes. While holding a pipeline read lock, `ingest` checks group capacity before updating the alert store. For each fingerprint it keeps the newest revision in the batch, observes all revisions in that set for inhibition, then inserts them into the dispatcher. All this is in memory, so the request is answered quickly and does not wait for notifications.
+A mutation lock orders ingestion, maintenance and pipeline handoff. The pipeline computes a routing plan for each distinct fingerprint and checks group capacity before writing any alerts. It keeps the latest revision per fingerprint, observes all sources for inhibition, then publishes the batch to the dispatcher. The API reuses these routes until garbage collection or reload.
 
 ### Reload
 
-A reload is started by `SIGHUP` or `POST /-/reload`. Reloads run one at a time.
+A reload is started by `SIGHUP` or `POST /-/reload`. Reloads run one at a time. Command-line requests need no body or Origin. Browser requests must have a matching Origin authority when supplied, and fetch metadata must indicate same-origin or direct navigation. Restrict access at a trusted proxy.
 
 ```mermaid
 sequenceDiagram
@@ -80,16 +83,16 @@ sequenceDiagram
   participant N as New pipeline
   R->>R: load and check file
   R->>N: build
-  R->>R: take write lock, ingestion waits
+  R->>R: pause mutations, keep old pipeline readable
   R->>O: stop, up to 5 s grace
   O-->>R: alerts held by groups
   R->>N: add alerts
-  R->>R: swap, release lock
+  R->>R: swap under publication lock, resume mutations
 ```
 
 - Everything that can fail, including the creation of the HTTP clients, happens before the old pipeline is stopped. A failure to create a client is reported as a `Problem` of its webhook. If anything fails, the old pipeline continues, the problems are logged, and the metric for the last reload is set to 0.
 - The new pipeline gets all firing alerts from the alert store, plus the alerts that the old groups still held. The second part has resolved alerts whose notification is still pending. If an alert is in both, the higher `revision` is used.
-- The new dispatcher keeps the earlier of the previous deadline for the same group key and a fresh `group_wait`. Repeated reloads cannot indefinitely delay the first delivery. The server rejects a reload if the new group limit cannot accommodate existing alerts.
+- For the same group and receiver, the dispatcher preserves the running interval deadline when the interval is unchanged. During the initial wait it takes the earlier of the saved and fresh deadlines. Repeated reloads cannot indefinitely delay the first delivery. The server rejects a reload if the new group limit cannot accommodate existing alerts.
 - Flags cannot be reloaded.
 
 ### Periodic work

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use crate::server::App;
+use crate::pipeline::App;
 use crate::silences::{SilenceError, SilenceInput, SilenceState, state};
 use crate::store::Silence;
 use crate::time::rfc3339_millis;
@@ -22,7 +22,7 @@ use super::{Timestamp, read_json_body};
 use super::model::{SilenceRequest, SilenceResult, SilenceStatus, SilenceView};
 
 impl SilenceRequest<Timestamp> {
-    fn parse(body: &[u8]) -> Result<SilenceInput, ApiError> {
+    fn parse(body: &[u8]) -> Result<(SilenceInput, Option<DateTime<Utc>>), ApiError> {
         // Check the raw fields first so a legacy request gets the selector hint
         // even when required fields are missing or a selector is already present.
         let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(body)
@@ -35,19 +35,22 @@ impl SilenceRequest<Timestamp> {
         let input: Self =
             serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(body))
                 .map_err(|error| ApiError::bad_request(format!("invalid silence: {error}")))?;
-        Ok(SilenceInput {
-            id: input
-                .id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .map(parse_id)
-                .transpose()?,
-            selector: input.selector,
-            starts_at: input.starts_at.map(|time| time.0),
-            ends_at: input.ends_at.0,
-            created_by: input.created_by,
-            comment: input.comment,
-        })
+        Ok((
+            SilenceInput {
+                id: input
+                    .id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .map(parse_id)
+                    .transpose()?,
+                selector: input.selector,
+                starts_at: input.starts_at.map(|time| time.0),
+                ends_at: input.ends_at.0,
+                created_by: input.created_by,
+                comment: input.comment,
+            },
+            input.expected_updated_at.map(|t| t.0),
+        ))
     }
 }
 
@@ -56,8 +59,12 @@ pub(super) async fn set(
     request: Request,
 ) -> Result<Json<SilenceResult>, ApiError> {
     let body = read_json_body(request).await?;
-    let input = SilenceRequest::parse(&body)?;
-    let id = app.silences.set(input).await.map_err(silence_error)?;
+    let (input, expected) = SilenceRequest::parse(&body)?;
+    let id = app
+        .silences
+        .set_if_current(input, expected)
+        .await
+        .map_err(silence_error)?;
     Ok(Json(SilenceResult { id: id.to_string() }))
 }
 
@@ -146,7 +153,7 @@ fn silence_view(silence: &Silence, now: DateTime<Utc>) -> SilenceView {
         comment: silence.comment.clone(),
         updated_at: rfc3339_millis::format(&silence.updated_at),
         status: SilenceStatus {
-            state: state(silence, now).as_str().into(),
+            state: state(silence, now),
         },
     }
 }
@@ -163,6 +170,7 @@ fn path_id(path: Result<Path<String>, PathRejection>) -> Result<Uuid, ApiError> 
 fn silence_error(error: SilenceError) -> ApiError {
     match error {
         SilenceError::Invalid(message) => ApiError::bad_request(message),
+        SilenceError::Conflict => ApiError::new(StatusCode::CONFLICT, error.to_string()),
         SilenceError::NotFound => ApiError::new(StatusCode::NOT_FOUND, error.to_string()),
         SilenceError::Store(error) => {
             tracing::error!(%error, "silence store operation failed");

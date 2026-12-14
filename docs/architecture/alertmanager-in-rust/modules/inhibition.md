@@ -23,7 +23,7 @@ impl Inhibitor {
 
 - `server::ingest` calls `observe` for every alert before it reaches `dispatch`. A source in the same request therefore already counts when a new group is flushed.
 - `notify` and `api` call `inhibited_by`.
-- On reload, `server` builds a new `Inhibitor` and calls `observe` for all firing alerts.
+- On reload, `pipeline` builds a new `Inhibitor` and calls `observe` for all firing alerts.
 
 ## Behavior
 
@@ -47,7 +47,7 @@ A source counts even if it is silenced or inhibited itself. Time intervals do no
 Each rule has an index of its possible sources: a map from the values of the join labels to a set of alerts ordered by fingerprint.
 
 - `observe` puts an alert into the index of each rule whose source-only part is true for it. An entry is replaced only by a higher `revision`.
-- `inhibited_by` goes through the rules in order. It checks the target-only part, looks up the entries for the target's join label values, and evaluates the residual part and then condition 4 for each. It returns the first match.
+- `inhibited_by` goes through the rules in order. It checks the target-only part, looks up the entries for the target's join label values, and checks the entire forward expression and then condition 4 for each. The full check enforces one CEL budget across all conjuncts. It returns the first match.
 
 A rule without join labels has a single entry list and compares the target with every possible source. At about half a microsecond per comparison, 1000 sources cost about half a millisecond per target. `config` warns about such rules.
 

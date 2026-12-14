@@ -201,6 +201,7 @@ async fn metrics_report_current_state_and_lifecycle_events() {
 
     let yaml = format!(
         r#"
+global: {{max_groups: 10}}
 route:
   receiver: test
   group_by: [alertname]
@@ -276,6 +277,12 @@ receivers:
         StatusCode::BAD_REQUEST,
     )
     .await;
+    for path in ["/api/v2/alerts", "/api/v2/alerts/groups"] {
+        assert_eq!(
+            request(&router, Method::GET, path, None, "").await.status(),
+            StatusCode::OK
+        );
+    }
     let ingested = Scrape::get(&router).await;
     for (series, delta) in [
         (r#"alerts{state="active"}"#, 5.0),
@@ -300,7 +307,6 @@ receivers:
     let notifier = &pipeline.notifier;
     let flush = |name: &str| {
         let group = pipeline
-            .dispatcher
             .groups()
             .into_iter()
             .find(|group| group.labels["alertname"] == name)
@@ -314,6 +320,12 @@ receivers:
         }
     };
 
+    // Time windows are scoped to groups. Silences and inhibition also count
+    // towards the alert-level gauges. All three prevent delivery.
+    for name in ["scheduled", "silenced", "inhibited"] {
+        notifier.flush(flush(name)).await.unwrap();
+    }
+    assert_eq!(attempts.load(Ordering::Relaxed), 0);
     let mut previous = ingested;
     for (name, failed, attempts) in [
         ("plain", 0.0, 1.0),

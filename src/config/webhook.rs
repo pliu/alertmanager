@@ -118,6 +118,15 @@ pub enum WebhookValueError {
     InvalidUrl,
 }
 
+impl Authorization {
+    pub(crate) fn inline_credentials(&self) -> Option<&str> {
+        match &self.credentials.value {
+            SecretValue::Inline(value) => Some(value.expose()),
+            SecretValue::File { .. } => None,
+        }
+    }
+}
+
 impl WebhookConfig {
     pub(crate) fn inline_url(&self) -> Option<&str> {
         match &self.url.value {

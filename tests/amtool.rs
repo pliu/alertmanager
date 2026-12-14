@@ -709,6 +709,7 @@ async fn update_reuses_exact_start_and_reports_replacement_id() {
             .route("/api/v2/silences", post(|Json(request): Json<Value>| async move {
                 let expected = json!({
                     "id": "old-id", "selector": "labels.team == 'db'", "startsAt": START,
+                    "expectedUpdatedAt": "2026-04-01T12:00:00Z",
                     "endsAt": "2099-02-01T00:00:00+00:00", "createdBy": "sam", "comment": "after",
                 });
                 if request == expected {

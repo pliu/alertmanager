@@ -278,10 +278,7 @@ async fn sends_and_deduplicates_across_notifiers_and_store_reopen() {
     );
     assert_eq!(request.body["version"], "4");
     assert_eq!(request.body["receiver"], "db");
-    assert_eq!(
-        request.body["externalURL"],
-        Url::parse(URL).unwrap().as_str()
-    );
+    assert_eq!(request.body["externalURL"], URL);
     assert_eq!(request.body["alerts"][0]["labels"]["node"], "n1");
     let entry = fixture.store.notification(&key).unwrap();
     assert_eq!(entry.firing, fingerprints(&alerts));
@@ -752,6 +749,7 @@ async fn webhook_limit_applies_to_active_attempts() {
     let mut fixture = Fixture::memory(&format!("  - url: {}", server.url()));
     Arc::get_mut(&mut fixture.config)
         .unwrap()
+        .global
         .max_concurrent_webhooks = 1;
     let notifier = fixture.notifier();
     let permit = notifier.concurrency.acquire().await.unwrap();
@@ -763,4 +761,132 @@ async fn webhook_limit_applies_to_active_attempts() {
     drop(permit);
     send.await.unwrap();
     server.received().await;
+}
+
+#[tokio::test]
+async fn history_of_ended_alert_is_cleared_even_when_endpoint_changes_across_restart() {
+    let mut first = Server::start(|_| 204.into()).await;
+    let mut other = Server::start(|_| 204.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("url");
+    for (time, url) in [(0, first.url()), (2, other.url()), (3, first.url())] {
+        fs::write(&file, url).unwrap();
+        let fixture = Fixture::new(
+            "  - url_file: url",
+            "",
+            dir.path(),
+            Arc::new(RedbStore::open(dir.path()).unwrap()),
+        );
+        let a = if time == 3 {
+            alert("n", 3, 50)
+        } else {
+            alert("n", -1, 1)
+        };
+        run(&fixture.notifier(), fixture.flush(vec![a], at(time)))
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(first.received().await.body["status"], "firing");
+    }
+    other.assert_idle();
+}
+
+#[tokio::test]
+async fn rotated_retry_rebuilds_payload_for_its_actual_destination() {
+    for mixed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("url");
+        let mut second = Server::start(|_| 204.into()).await;
+        let other = second.url();
+        let rotate = file.clone();
+        let mut first = Server::start(move |attempt| {
+            if attempt == 0 {
+                return 204.into();
+            }
+            fs::write(&rotate, &other).unwrap();
+            503.into()
+        })
+        .await;
+        fs::write(&file, first.url()).unwrap();
+        let fixture = Fixture::new(
+            "  - url_file: url",
+            "",
+            dir.path(),
+            Arc::new(MemoryStore::new()),
+        );
+        let notifier = fixture.notifier();
+        let mut alerts = vec![alert("old", -1, 1)];
+        run(&notifier, fixture.flush(alerts.clone(), at(0)))
+            .await
+            .unwrap();
+        if mixed {
+            alerts.push(alert("new", 1, 60));
+        }
+        run(&notifier, fixture.flush(alerts, at(2))).await.unwrap();
+        first.received().await;
+        first.received().await;
+        if mixed {
+            let body = second.received().await.body;
+            assert_eq!(body["alerts"].as_array().unwrap().len(), 1);
+            assert_eq!(body["alerts"][0]["labels"]["node"], "new");
+        }
+        second.assert_idle();
+    }
+}
+
+#[tokio::test]
+async fn record_only_resolution_does_not_need_a_readable_destination() {
+    for muted in [true, false] {
+        let mut server = Server::start(|_| 204.into()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("url");
+        fs::write(&file, server.url()).unwrap();
+        let fixture = Fixture::new(
+            &format!("  - url_file: url\n    send_resolved: {muted}"),
+            "",
+            dir.path(),
+            Arc::new(MemoryStore::new()),
+        );
+        let notifier = fixture.notifier();
+        let alerts = vec![alert("old", -1, 1)];
+        let flush = fixture.flush(alerts.clone(), at(0));
+        let id = key(&flush, 0);
+        run(&notifier, flush).await.unwrap();
+        server.received().await;
+        if muted {
+            fixture
+                .silences
+                .set(SilenceInput {
+                    id: None,
+                    selector: r#"labels.node == "old""#.into(),
+                    starts_at: None,
+                    ends_at: at(30),
+                    created_by: "test".into(),
+                    comment: "quiet".into(),
+                })
+                .await
+                .unwrap();
+        }
+        fs::write(file, "").unwrap();
+        run(&notifier, fixture.flush(alerts, at(2))).await.unwrap();
+        assert!(fixture.store.notification(&id).unwrap().firing.is_empty());
+        server.assert_idle();
+    }
+}
+
+#[test]
+fn validate_inline_headers_without_reading_rotating_secrets() {
+    for (block, valid) in [("|", false), ("|-", true)] {
+        let fixture = Fixture::memory(&format!(
+            "  - url: http://localhost\n    http_config:\n      authorization:\n        credentials: {block}\n          test-private-value\n"
+        ));
+        let result = Notifier::validate_clients(&fixture.config);
+        assert_eq!(result.is_ok(), valid);
+        assert!(!format!("{result:?}").contains("test-private-value"));
+    }
+    let fixture = Fixture::memory(
+        "  - url_file: absent\n    http_config:\n      authorization: {type: 'bad scheme', credentials_file: absent}",
+    );
+    assert!(Notifier::validate_clients(&fixture.config).is_err());
 }

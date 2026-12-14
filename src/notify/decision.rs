@@ -20,6 +20,7 @@ pub enum Decision {
     },
 }
 
+#[derive(Clone, Copy)]
 pub struct DecideInput<'a> {
     pub entry: Option<&'a NotificationEntry>,
     pub firing: &'a [Arc<Alert>],
@@ -30,20 +31,45 @@ pub struct DecideInput<'a> {
     pub now: DateTime<Utc>,
 }
 
-pub fn decide(input: DecideInput<'_>) -> Decision {
-    let known = |alert: &Arc<Alert>| {
-        input
-            .entry
+impl DecideInput<'_> {
+    fn known(&self, alert: &Alert) -> bool {
+        self.entry
             .is_some_and(|entry| entry.firing.contains(&alert.labels.fingerprint()))
-    };
+    }
+
+    // With no possible delivery, an unreadable destination must not block
+    // retiring muted or disabled resolutions.
+    pub(super) fn needs_destination(&self) -> bool {
+        !self.firing.is_empty()
+            || (self.send_resolved && self.resolved.iter().any(|a| self.known(a)))
+    }
+
+    pub(super) fn for_destination(mut self, digest: [u8; 32]) -> Decision {
+        if self
+            .entry
+            .and_then(|e| e.destination)
+            .is_some_and(|old| old != digest)
+        {
+            if self.firing.is_empty() {
+                // Retire ended fingerprints from the old log without sending them to a new endpoint.
+                self.send_resolved = false;
+            } else {
+                self.entry = None;
+            }
+        }
+        decide(self)
+    }
+}
+
+pub fn decide(input: DecideInput<'_>) -> Decision {
     let reported: Vec<_> = input
         .resolved
         .iter()
-        .filter(|alert| input.send_resolved && known(alert))
+        .filter(|alert| input.send_resolved && input.known(alert))
         .cloned()
         .collect();
 
-    if input.firing.iter().any(|alert| !known(alert))
+    if input.firing.iter().any(|alert| !input.known(alert))
         || !reported.is_empty()
         || (!input.firing.is_empty()
             && input.entry.is_some_and(|entry| {
@@ -70,7 +96,7 @@ pub fn decide(input: DecideInput<'_>) -> Decision {
         .resolved
         .iter()
         .chain(input.muted_resolved)
-        .filter(|alert| known(alert))
+        .filter(|alert| input.known(alert))
         .map(|alert| alert.labels.fingerprint())
         .collect();
     match input.entry {

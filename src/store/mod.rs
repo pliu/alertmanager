@@ -103,14 +103,13 @@ pub enum StoreError {
 }
 
 #[async_trait]
-pub trait StateStore: Send + Sync {
+pub trait SilenceStore: Send + Sync {
     fn silence(&self, id: Uuid) -> Option<Arc<Silence>>;
     fn silences(&self) -> Vec<Arc<Silence>>;
     /// Increases whenever any silence changes or is purged.
     fn silence_revision(&self) -> u64;
-    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>>;
-    /// Merges one record. Returns whether it replaced the stored version.
-    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
+    async fn write_silence(&self, silence: Silence, now: DateTime<Utc>)
+    -> Result<bool, StoreError>;
     /// Atomically publish the ended version and its replacement, or neither.
     async fn replace_silence(
         &self,
@@ -118,118 +117,143 @@ pub trait StateStore: Send + Sync {
         new: Silence,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError>;
+}
+
+#[async_trait]
+pub trait NotificationLog: Send + Sync {
+    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>>;
+    async fn write_notification(
+        &self,
+        entry: NotificationEntry,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
+}
+
+#[async_trait]
+pub trait StateStore: SilenceStore + NotificationLog {
+    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        match record {
+            Record::Silence(silence) => self.write_silence(silence, now).await,
+            Record::Notification(entry) => self.write_notification(entry, now).await,
+        }
+    }
     /// All records, for a full exchange between instances.
     fn snapshot(&self) -> Vec<Record>;
     async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
 }
 
-#[derive(Debug)]
-pub struct RedbStore {
-    inner: Arc<Store>,
+/// Both backends share the same merge and publication logic.
+#[derive(Debug, Default)]
+pub struct Store {
+    inner: Arc<StoreInner>,
 }
 
-impl RedbStore {
+pub type MemoryStore = Store;
+pub type RedbStore = Store;
+
+impl Store {
+    pub fn new() -> Self {
+        Self::default()
+    }
     pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
         let (disk, state) = disk::open(data_dir)?;
         Ok(Self {
-            inner: Arc::new(Store {
+            inner: Arc::new(StoreInner {
                 state: RwLock::new(state),
                 writer: Arc::new(Mutex::new(Some(disk))),
             }),
         })
     }
-}
-
-#[derive(Debug, Default)]
-pub struct MemoryStore {
-    inner: Arc<Store>,
-}
-
-impl MemoryStore {
-    pub fn new() -> Self {
-        Self::default()
+    async fn write(&self, mut record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        if record.truncate_timestamps() <= now {
+            return Ok(false);
+        }
+        self.inner
+            .update(move |store, database| store.merge(database, [record]))
+            .await
     }
 }
 
-macro_rules! impl_state_store {
-    ($store:ty) => {
-        #[async_trait]
-        impl StateStore for $store {
-            fn silence(&self, id: Uuid) -> Option<Arc<Silence>> {
-                self.inner.state.read().unwrap().silences.get(&id).cloned()
-            }
+#[async_trait]
+impl SilenceStore for Store {
+    fn silence(&self, id: Uuid) -> Option<Arc<Silence>> {
+        self.inner.state.read().unwrap().silences.get(&id).cloned()
+    }
 
-            fn silences(&self) -> Vec<Arc<Silence>> {
-                self.inner
-                    .state
-                    .read()
-                    .unwrap()
-                    .silences
-                    .values()
-                    .cloned()
-                    .collect()
-            }
+    fn silences(&self) -> Vec<Arc<Silence>> {
+        self.inner
+            .state
+            .read()
+            .unwrap()
+            .silences
+            .values()
+            .cloned()
+            .collect()
+    }
 
-            fn silence_revision(&self) -> u64 {
-                self.inner.state.read().unwrap().silence_revision
-            }
+    fn silence_revision(&self) -> u64 {
+        self.inner.state.read().unwrap().silence_revision
+    }
 
-            fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
-                self.inner
-                    .state
-                    .read()
-                    .unwrap()
-                    .notifications
-                    .get(key)
-                    .cloned()
-            }
-
-            async fn merge(
-                &self,
-                mut record: Record,
-                now: DateTime<Utc>,
-            ) -> Result<bool, StoreError> {
-                if record.truncate_timestamps() <= now {
-                    return Ok(false);
-                }
-                self.inner
-                    .update(move |store, database| store.merge(database, [record]))
-                    .await
-            }
-
-            async fn replace_silence(
-                &self,
-                ended: Silence,
-                new: Silence,
-                now: DateTime<Utc>,
-            ) -> Result<bool, StoreError> {
-                if ended.id == new.id {
-                    return Ok(false);
-                }
-                let mut records = [Record::Silence(ended), Record::Silence(new)];
-                if records.iter_mut().any(|r| r.truncate_timestamps() <= now) {
-                    return Ok(false);
-                }
-                self.inner
-                    .update(move |store, database| store.merge(database, records))
-                    .await
-            }
-
-            fn snapshot(&self) -> Vec<Record> {
-                self.inner.state.read().unwrap().snapshot()
-            }
-
-            async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
-                self.inner
-                    .update(move |store, database| store.purge(database, now))
-                    .await
-            }
+    async fn write_silence(
+        &self,
+        silence: Silence,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.write(Record::Silence(silence), now).await
+    }
+    async fn replace_silence(
+        &self,
+        ended: Silence,
+        new: Silence,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        if ended.id == new.id {
+            return Ok(false);
         }
-    };
+        let mut records = [Record::Silence(ended), Record::Silence(new)];
+        if records.iter_mut().any(|r| r.truncate_timestamps() <= now) {
+            return Ok(false);
+        }
+        self.inner
+            .update(move |store, database| store.merge(database, records))
+            .await
+    }
 }
 
-impl_state_store!(RedbStore);
-impl_state_store!(MemoryStore);
+#[async_trait]
+impl NotificationLog for Store {
+    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
+        self.inner
+            .state
+            .read()
+            .unwrap()
+            .notifications
+            .get(key)
+            .cloned()
+    }
+
+    async fn write_notification(
+        &self,
+        entry: NotificationEntry,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.write(Record::Notification(entry), now).await
+    }
+}
+
+#[async_trait]
+impl StateStore for Store {
+    fn snapshot(&self) -> Vec<Record> {
+        self.inner.state.read().unwrap().snapshot()
+    }
+
+    async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
+        self.inner
+            .update(move |store, database| store.purge(database, now))
+            .await
+    }
+}
 
 #[derive(Debug, Default)]
 struct State {
@@ -268,12 +292,12 @@ impl State {
 }
 
 #[derive(Debug, Default)]
-struct Store {
+struct StoreInner {
     state: RwLock<State>,
     writer: Arc<Mutex<Option<disk::Disk>>>,
 }
 
-impl Store {
+impl StoreInner {
     async fn update<T: Send + 'static>(
         self: &Arc<Self>,
         operation: impl FnOnce(&Self, Option<&redb::Database>) -> Result<T, StoreError> + Send + 'static,

@@ -216,3 +216,5 @@ receivers: [{name: default}, {name: second}]
         routes[0].group_key(second.as_map())
     );
 }
+
+use std::time::Duration;

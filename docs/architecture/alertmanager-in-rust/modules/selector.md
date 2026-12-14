@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Compiles CEL source text into a checked selector and evaluates it against label sets. It is the only module that uses the `cel` crate. It knows nothing about routes, silences or HTTP.
+Compiles CEL source text into a checked selector and evaluates it against label sets. The only other code using `cel` is the private map adapter in `labels`. It knows nothing about routes, silences or HTTP.
 
 ## Interface
 
@@ -75,13 +75,13 @@ Reading a missing label gives `""` instead of an error. This applies to `labels.
 - `config` compiles the selectors of routes and inhibition rules.
 - `silences` compiles and evaluates silence selectors. `dispatch` evaluates route selectors and `api` filters.
 - `inhibition` uses the parts of a `PairSelector` to avoid comparing all pairs.
-- `LabelSet` from [alerts](alerts.md) holds a `LabelMap` made when the alert is received, so evaluation does not copy labels.
+- `LabelSet` from [alerts](alerts.md) holds a `LabelMap` initialized on first use, so evaluation does not copy labels.
 
 ## Behavior
 
 ### Compilation
 
-Two parser threads share a bounded queue of 16 jobs. A 256-entry LRU cache reuses successfully compiled selectors for API filters and silences.
+Two parser threads share a bounded queue of 16 jobs. Filters and silences have separate 256-entry LRU caches. Async callers wait for a bounded blocking worker slot before compiling filters, validating silences or refreshing cold snapshots.
 
 1. Reject source that is longer than 4096 bytes, empty or only whitespace.
 2. Parse with the parser of the shared CEL environment, with optional syntax disabled. Return the first parse error with its position. The parser itself limits nesting depth.
@@ -123,4 +123,4 @@ The rewritten tree is split at its top-level `&&` operators, recursively. Each p
 | Target only | Refers to `target` but not `source` |
 | Residual | Everything else, including parts that refer to neither |
 
-The whole expression is true exactly when all parts are true, so checking the parts in any order gives the same answer. A class without parts matches everything. An expression with a top-level `||` is a single residual part, which is correct but slow.
+The parts narrow the candidates. Only evaluation of the entire expression establishes a match within the shared iteration and value budgets. A class without parts matches everything. An expression with a top-level `||` is a single residual part, which is correct but slow.

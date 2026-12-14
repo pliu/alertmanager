@@ -81,8 +81,7 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
             let mut written = Ok(());
             for file in files {
                 match load_config(&file).and_then(|config| {
-                    alertmanager::notify::Notifier::validate_clients(&config)
-                        .map_err(alertmanager::server::webhook_problem)?;
+                    alertmanager::notify::Notifier::validate_clients(&config)?;
                     Ok(config)
                 }) {
                     Ok(config) => {
@@ -184,7 +183,7 @@ async fn alerts(api: &Api, output: Output, command: Alert, out: &mut impl Write)
             if silenced != inhibited {
                 alerts.retain(|alert| {
                     let status = &alert.status;
-                    status.state == "active"
+                    status.state == alertmanager::suppression::AlertState::Active
                         || (silenced && !status.silenced_by.is_empty())
                         || (inhibited && !status.inhibited_by.is_empty())
                 });
@@ -198,7 +197,7 @@ async fn alerts(api: &Api, output: Output, command: Alert, out: &mut impl Write)
                         [
                             alert.labels.get("alertname").map_or("", String::as_str),
                             &alert.starts_at,
-                            &alert.status.state,
+                            alert.status.state.as_str(),
                             alert.annotations.get("summary").map_or("", String::as_str),
                         ]
                     }),

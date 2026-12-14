@@ -1,25 +1,20 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::alerts::LabelSet;
-use crate::config::{GroupBy, RouteConfig};
+use crate::config::{GroupBy, RouteConfig, RouteOptions};
 use crate::diagnostics::{Reporter, SelectorKind};
 use crate::selector::Selector;
 
 pub struct Router {
     root: RouteNode,
-    pub(crate) reporter: Reporter,
+    reporter: Reporter,
 }
 
 #[derive(Debug)]
 pub struct Route {
     pub id: String,
-    pub receiver: String,
-    pub group_by: GroupBy,
-    pub group_wait: Duration,
-    pub group_interval: Duration,
-    pub repeat_interval: Duration,
+    pub options: RouteOptions,
     pub mute_time_intervals: Vec<String>,
     pub active_time_intervals: Vec<String>,
 }
@@ -33,8 +28,12 @@ struct RouteNode {
 
 impl Router {
     pub fn new(root: &RouteConfig) -> Self {
+        Self::with_reporter(root, Reporter::default())
+    }
+
+    pub(crate) fn with_reporter(root: &RouteConfig, reporter: Reporter) -> Self {
         Self {
-            reporter: Reporter::default(),
+            reporter,
             root: RouteNode::new(root, "{}".into()),
         }
     }
@@ -71,11 +70,7 @@ impl RouteNode {
         Self {
             route: Arc::new(Route {
                 id,
-                receiver: config.receiver.clone(),
-                group_by: config.group_by.clone(),
-                group_wait: config.group_wait,
-                group_interval: config.group_interval,
-                repeat_interval: config.repeat_interval,
+                options: config.options.clone(),
                 mute_time_intervals: config.mute_time_intervals.clone(),
                 active_time_intervals: config.active_time_intervals.clone(),
             }),
@@ -114,6 +109,13 @@ impl RouteNode {
                 })
                 .unwrap_or(false)
         })
+    }
+}
+
+impl std::ops::Deref for Route {
+    type Target = RouteOptions;
+    fn deref(&self) -> &Self::Target {
+        &self.options
     }
 }
 

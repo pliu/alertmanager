@@ -18,7 +18,21 @@ pub(super) struct AlertQuery {
 }
 
 impl AlertQuery {
-    pub(super) fn parse(query: Option<String>, groups: bool) -> Result<Self, ApiError> {
+    pub(super) async fn parse(query: Option<String>, groups: bool) -> Result<Self, ApiError> {
+        if query.is_none() {
+            return Self::parse_params(query, groups);
+        }
+        crate::selector::offload(move || Self::parse_params(query, groups))
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "query parser failed",
+                )
+            })?
+    }
+
+    fn parse_params(query: Option<String>, groups: bool) -> Result<Self, ApiError> {
         let mut params = Self {
             filters: Vec::new(),
             receiver: None,
@@ -73,7 +87,7 @@ fn compile_filter(source: &str) -> Result<Arc<Selector>, ApiError> {
         Regex::new(r"^\s*\{?\s*[a-zA-Z_][a-zA-Z0-9_]*\s*(?:=~|!~|!=|=)[^=]")
             .expect("valid matcher pattern")
     });
-    Selector::cached(source).map_err(|error| {
+    Selector::query_filter(source).map_err(|error| {
         let mut message = format!("filter: {error}");
         if LEGACY_MATCHER.is_match(source) {
             message.push_str(r#". Use a CEL selector such as labels.team == "db""#);

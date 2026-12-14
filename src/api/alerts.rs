@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -9,8 +9,8 @@ use serde_json::value::RawValue;
 
 use crate::alerts::{Alert, LabelSet};
 use crate::config::Config;
-use crate::notify::muted_by_time;
-use crate::server::{App, Pipeline};
+use crate::pipeline::App;
+use crate::suppression::{AlertState, Evaluation, muted_by_time};
 use crate::time::rfc3339_millis;
 
 use super::error::ApiError;
@@ -36,7 +36,7 @@ impl AlertRequest<Timestamp> {
         let starts_at = start.unwrap_or_else(|| end.map_or(now, |end| now.min(end)));
         let ends_at = match end {
             Some(end) => end,
-            None => TimeDelta::from_std(config.resolve_timeout)
+            None => TimeDelta::from_std(config.global.resolve_timeout)
                 .ok()
                 .and_then(|timeout| now.checked_add_signed(timeout))
                 .filter(|end| rfc3339_millis::validate_year(end).is_ok())
@@ -106,22 +106,25 @@ pub(super) async fn list(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<AlertView>>, ApiError> {
-    let query = AlertQuery::parse(query, false)?;
-    let (pipeline, alerts, now) = app
+    let query = AlertQuery::parse(query, false).await?;
+    let (pipeline, alerts, routes, now) = app
         .read_pipeline(|pipeline| {
             let now = app.clock.now();
-            (Arc::clone(pipeline), app.alerts.firing(now), now)
+            let alerts = app.alerts.firing(now);
+            let routes = pipeline.receivers(alerts.iter());
+            (Arc::clone(pipeline), alerts, routes, now)
         })
         .await;
+    let evaluation = pipeline.suppression.at(now).await;
     let alerts = alerts
         .iter()
         .filter(|alert| query.matches_labels(&alert.labels))
         .filter_map(|alert| {
-            let receivers = alert_receivers(&pipeline, &alert.labels);
+            let receivers = routes.get(&alert.labels.fingerprint())?;
             if !receivers.iter().any(|name| query.matches_receiver(name)) {
                 return None;
             }
-            let status = AlertStatus::new(&app, &pipeline, &alert.labels, now, &[]);
+            let status = AlertStatus::new(&evaluation, &alert.labels, &[]);
             status
                 .included(&query)
                 .then(|| AlertView::new(alert, receivers, status))
@@ -134,13 +137,16 @@ pub(super) async fn groups(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<GroupView>>, ApiError> {
-    let query = AlertQuery::parse(query, true)?;
-    let (pipeline, mut groups, now) = app
+    let query = AlertQuery::parse(query, true).await?;
+    let (pipeline, mut groups, routes, now) = app
         .read_pipeline(|pipeline| {
             let now = app.clock.now();
-            (Arc::clone(pipeline), pipeline.dispatcher.groups(), now)
+            let groups = pipeline.groups();
+            let routes = pipeline.receivers(groups.iter().flat_map(|group| &group.alerts));
+            (Arc::clone(pipeline), groups, routes, now)
         })
         .await;
+    let evaluation = pipeline.suppression.at(now).await;
     groups.sort_unstable_by(|a, b| {
         (&a.labels, &a.route.receiver, &a.key).cmp(&(&b.labels, &b.route.receiver, &b.key))
     });
@@ -155,12 +161,12 @@ pub(super) async fn groups(
                 .iter()
                 .filter(|alert| alert.is_firing(now) && query.matches_labels(&alert.labels))
                 .filter_map(|alert| {
-                    let status = AlertStatus::new(&app, &pipeline, &alert.labels, now, &muted_by);
+                    let status = AlertStatus::new(&evaluation, &alert.labels, &muted_by);
                     if !status.included(&query) {
                         return None;
                     }
-                    any_active |= status.state == "active";
-                    let receivers = alert_receivers(&pipeline, &alert.labels);
+                    any_active |= status.state == AlertState::Active;
+                    let receivers = routes.get(&alert.labels.fingerprint())?;
                     Some(AlertView::new(alert, receivers, status))
                 })
                 .collect();
@@ -182,52 +188,29 @@ pub(super) async fn groups(
 }
 
 impl AlertStatus {
-    fn new(
-        app: &App,
-        pipeline: &Pipeline,
-        labels: &LabelSet,
-        now: DateTime<Utc>,
-        muted_by: &[String],
-    ) -> Self {
-        let silenced_by = app.silences.silenced_by(labels, now);
-        let inhibited_by: Vec<_> = pipeline
-            .inhibitor
-            .inhibited_by(labels, now)
-            .map(|fingerprint| fingerprint.to_string())
-            .into_iter()
-            .collect();
-        let state = if silenced_by.is_empty() && inhibited_by.is_empty() && muted_by.is_empty() {
-            "active"
-        } else {
-            "suppressed"
-        };
+    fn new(evaluation: &Evaluation<'_>, labels: &LabelSet, muted_by: &[String]) -> Self {
+        let causes = evaluation.explain(labels);
         Self {
-            state: state.into(),
-            silenced_by,
-            inhibited_by,
+            state: causes.state(muted_by),
+            silenced_by: causes.silenced_by,
+            inhibited_by: causes
+                .inhibited_by
+                .into_iter()
+                .map(|fp| fp.to_string())
+                .collect(),
             muted_by: muted_by.to_vec(),
         }
     }
 
     fn included(&self, query: &AlertQuery) -> bool {
-        (query.active || self.state != "active")
+        (query.active || self.state != AlertState::Active)
             && (query.silenced || self.silenced_by.is_empty())
             && (query.inhibited || self.inhibited_by.is_empty())
     }
 }
 
-fn alert_receivers(pipeline: &Pipeline, labels: &LabelSet) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let routes = pipeline.router.find(labels);
-    routes
-        .iter()
-        .filter(|route| seen.insert(route.receiver.as_str()))
-        .map(|route| route.receiver.clone())
-        .collect()
-}
-
 impl AlertView {
-    fn new(alert: &Alert, receivers: Vec<String>, status: AlertStatus) -> Self {
+    fn new(alert: &Alert, receivers: &[String], status: AlertStatus) -> Self {
         Self {
             labels: alert.labels.as_map().clone(),
             annotations: alert.annotations.clone(),
@@ -237,7 +220,8 @@ impl AlertView {
             generator_url: alert.generator_url.clone(),
             fingerprint: alert.labels.fingerprint().to_string(),
             receivers: receivers
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|name| Receiver { name })
                 .collect(),
             status,
