@@ -205,7 +205,8 @@ async fn failed_flush_keeps_alerts_and_success_removes_only_unchanged_resolved_a
     assert_eq!(dispatcher.groups()[0].alerts.len(), 3);
 
     let retry = flushes.recv().await.unwrap();
-    assert_eq!(retry.now, at(6));
+    assert_eq!(failed.now, at(0));
+    assert_eq!(retry.now, at(5));
     assert_eq!(retry.alerts.len(), 3);
     dispatcher.insert(alert("updating", 4, -5, 500));
     dispatcher.insert(updating);
@@ -218,7 +219,7 @@ async fn failed_flush_keeps_alerts_and_success_removes_only_unchanged_resolved_a
         .collect::<Vec<_>>();
     remaining.sort_unstable();
     assert_eq!(remaining, [3, 4]);
-    assert_eq!(flushes.recv().await.unwrap().now, at(11));
+    assert_eq!(flushes.recv().await.unwrap().now, at(10));
     let remaining = dispatcher.stop(Duration::ZERO).await;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].revision, 4);
@@ -255,7 +256,7 @@ async fn logs_flusher_panics_and_retries_the_group() {
 async fn stop_keeps_the_result_of_a_flush_that_finishes_within_grace() {
     let (dispatcher, flusher, mut flushes) = scripted(route(1, 2), [Step::SuccessAfter(4)]);
     dispatcher.insert(alert("resolved", 1, -2, 0));
-    dispatcher.insert(alert("firing", 2, -2, 500));
+    dispatcher.insert(alert("firing", 2, 0, 500));
     assert_eq!(flushes.recv().await.unwrap().now, at(1));
 
     let start = Instant::now();
@@ -440,14 +441,7 @@ async fn repeated_reloads_cannot_postpone_first_notification() {
         assert!(flushes.try_recv().is_err());
         let (alerts, deadlines) = dispatcher.drain(Duration::ZERO).await;
         (dispatcher, _, flushes) = scripted(route(10, 20), []);
-        let plan = dispatcher
-            .plan(
-                alerts.iter().map(|a| a.labels.as_ref()),
-                &Default::default(),
-                0,
-            )
-            .unwrap();
-        dispatcher.publish(alerts, &plan, &deadlines);
+        dispatcher.publish(dispatcher.route(alerts), Some(&deadlines));
     }
     let flush = flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(10));
@@ -460,14 +454,7 @@ async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
     let start = Instant::now();
     let (dispatcher, _, mut flushes) = scripted(route(5, 20), []);
     let alerts = vec![alert("fresh", 1, 0, 100), alert("old", 2, -60, 1)];
-    let plan = dispatcher
-        .plan(
-            alerts.iter().map(|a| a.labels.as_ref()),
-            &Default::default(),
-            0,
-        )
-        .unwrap();
-    dispatcher.publish(alerts, &plan, &Default::default());
+    dispatcher.publish(dispatcher.route(alerts), None);
     let initial = flushes.recv().await.unwrap();
     assert_eq!(initial.now, at(0));
     assert_eq!(initial.alerts.len(), 2);
@@ -475,8 +462,48 @@ async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
     tick(2).await;
     let (pending, deadlines) = dispatcher.drain(seconds(1)).await;
     let (next, _, mut flushes) = scripted(route(5, 20), []);
-    next.publish(pending, &plan, &deadlines);
+    next.publish(next.route(pending), Some(&deadlines));
     let _ = flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(20));
     next.stop(Duration::ZERO).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn later_aged_member_advances_only_the_initial_wait() {
+    let (dispatcher, _, mut flushes) = scripted(route(10, 20), []);
+    dispatcher.insert(alert("fresh", 1, 0, 90));
+    tick(1).await;
+    dispatcher.insert(alert("old", 2, -100, 3));
+    let initial = flushes.recv().await.unwrap();
+    assert_eq!(initial.now, at(1));
+    assert_eq!(initial.alerts.len(), 2);
+    dispatcher.insert(alert("another", 3, -60, 100));
+    assert_eq!(flushes.recv().await.unwrap().now, at(21));
+    dispatcher.stop(Duration::ZERO).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_retries_an_interrupted_flush_immediately() {
+    let start = Instant::now();
+    let (dispatcher, _, mut flushes) = scripted(route(0, 300), [Step::Hang]);
+    dispatcher.insert(alert("page", 1, 0, 30));
+    flushes.recv().await.unwrap();
+    let (pending, deadlines) = dispatcher.drain(seconds(5)).await;
+    let (next, _, mut flushes) = scripted(route(0, 300), []);
+    next.publish(next.route(pending), Some(&deadlines));
+    flushes.recv().await.unwrap();
+    assert_eq!(start.elapsed(), seconds(5));
+    next.stop(Duration::ZERO).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_time_is_bounded_and_only_granted_once() {
+    let queue = QueueWait::default();
+    assert_eq!(queue.allowance(), Duration::ZERO);
+    queue.measure(sleep(seconds(2))).await;
+    queue.measure(sleep(seconds(8))).await;
+    assert_eq!(queue.allowance(), seconds(2));
+    let slow = QueueWait::default();
+    slow.measure(sleep(seconds(30))).await;
+    assert_eq!(slow.allowance(), seconds(10));
 }

@@ -26,6 +26,20 @@ use crate::{
 
 use yaml::Node;
 
+/// Require an explicit HTTP authority before URL normalization can repair it.
+pub fn parse_http_url(text: &str) -> Option<url::Url> {
+    let (_, authority) = text.split_once("://")?;
+    if authority.is_empty()
+        || authority.starts_with(['/', '?', '#'])
+        || text.contains(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '\\')
+    {
+        return None;
+    }
+    url::Url::parse(text)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+}
+
 #[derive(Debug, Serialize)]
 pub struct Global {
     #[serde(serialize_with = "serialize_duration")]
@@ -130,7 +144,7 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
         let Some(node) = root.get("global").and_then(|g| g.get(name)) else {
             return default;
         };
-        match node.value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+        match node.unsigned().and_then(|n| usize::try_from(n).ok()) {
             Some(n) if (min..=max).contains(&n) => n,
             _ => {
                 validation.problem(
@@ -181,8 +195,10 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
     let mut inhibit_rules = Vec::new();
     for (index, node) in root.list("inhibit_rules").iter().enumerate() {
         let name = validation.name(node, Some(format!("rule-{}", index + 1)), &mut rule_names);
-        if let Some(source) = validation.required(node, "selector") {
-            match PairSelector::compile(source.value.as_str().unwrap()) {
+        if let Some(source) = validation.required(node, "selector")
+            && let Some(text) = source.string()
+        {
+            match PairSelector::compile(text) {
                 Ok(selector) => {
                     if let Some(name) = name {
                         if selector.join_labels().is_empty() {
@@ -200,7 +216,7 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
 
     let route = validation
         .required(&root, "route")
-        .map(|node| route::compile_tree(&node, &receiver_names, &interval_names, &mut validation));
+        .map(|node| route::compile_tree(&node, &receiver_names, &time_intervals, &mut validation));
     if !validation.problems.is_empty() {
         return Err(ConfigError {
             problems: validation.problems,
@@ -268,7 +284,7 @@ impl Validation {
         let Some(field) = node.get(key) else {
             return default;
         };
-        match parse_duration(field.value.as_str().unwrap_or("0")) {
+        match parse_duration(field.string().unwrap_or("0")) {
             Ok(duration) if allow_zero || !duration.is_zero() => return duration,
             Ok(_) => self.problem(field.path, "duration must be greater than zero"),
             Err(error) => self.problem(field.path, error.to_string()),
@@ -283,7 +299,7 @@ impl Config {
         #[derive(Serialize)]
         struct Document<'a> {
             global: &'a Global,
-            route: route::RouteYaml<'a>,
+            route: &'a RouteConfig,
             receivers: Vec<&'a Receiver>,
             inhibit_rules: &'a [InhibitRule],
             time_intervals: Vec<&'a TimeInterval>,
@@ -291,7 +307,7 @@ impl Config {
 
         let document = Document {
             global: &self.global,
-            route: route::RouteYaml::new(&self.route, true),
+            route: &self.route,
             receivers: self.receivers.values().map(Arc::as_ref).collect(),
             inhibit_rules: &self.inhibit_rules,
             time_intervals: self.time_intervals.values().collect(),

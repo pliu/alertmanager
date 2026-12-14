@@ -52,12 +52,12 @@ impl Disk {
 }
 
 pub(super) fn open(data_dir: &Path) -> Result<(Disk, State), StoreError> {
-    open_with_directory_sync(data_dir, |dir| fs::File::open(dir))
+    open_with_directory_sync(data_dir, |dir| fs::File::open(dir)?.sync_all())
 }
 
 fn open_with_directory_sync(
     data_dir: &Path,
-    open_dir: impl FnMut(&Path) -> std::io::Result<fs::File>,
+    sync_dir: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<(Disk, State), StoreError> {
     let data_dir = std::path::absolute(data_dir).map_err(io_error)?;
     let created_parents = create_data_dir(&data_dir).map_err(io_error)?;
@@ -73,7 +73,7 @@ fn open_with_directory_sync(
         Err(error) => return Err(open_error(error)),
     };
     let state = load(&database)?;
-    sync_directory_chain(&data_dir, &created_parents, open_dir)?;
+    sync_directory_chain(&data_dir, &created_parents, sync_dir)?;
     Ok((Disk::new(path, database), state))
 }
 
@@ -115,13 +115,24 @@ fn create_data_dir(data_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 fn sync_directory_chain(
     data_dir: &Path,
     created_parents: &[PathBuf],
-    mut open: impl FnMut(&Path) -> std::io::Result<fs::File>,
+    mut sync_dir: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<(), StoreError> {
     let data_dir = fs::canonicalize(data_dir).map_err(io_error)?;
     let mut sync = |dir: &Path, required: bool| {
-        match open(dir) {
-            Err(error) if !required && error.kind() == ErrorKind::PermissionDenied => return Ok(()),
-            result => result.and_then(|file| file.sync_all()),
+        match sync_dir(dir) {
+            Err(error)
+                if !required
+                    && matches!(
+                        error.kind(),
+                        ErrorKind::PermissionDenied
+                            | ErrorKind::Unsupported
+                            | ErrorKind::InvalidInput
+                            | ErrorKind::ReadOnlyFilesystem
+                    ) =>
+            {
+                return Ok(());
+            }
+            result => result,
         }
         .map_err(|error| io_error(format!("sync directory {}: {error}", dir.display())))
     };
@@ -145,7 +156,7 @@ fn sync_directory_chain(
 fn sync_directory_chain(
     _: &Path,
     _: &[PathBuf],
-    _: impl FnMut(&Path) -> std::io::Result<fs::File>,
+    _: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<(), StoreError> {
     Ok(())
 }
@@ -316,7 +327,7 @@ mod tests {
                     "injected failure opening a required parent",
                 ));
             }
-            fs::File::open(dir)
+            fs::File::open(dir)?.sync_all()
         });
         assert!(matches!(
             result,
@@ -328,7 +339,7 @@ mod tests {
         let mut retried = Vec::new();
         let (_, state) = open_with_directory_sync(&data_dir, |dir| {
             retried.push(dir.to_owned());
-            fs::File::open(dir)
+            fs::File::open(dir)?.sync_all()
         })
         .unwrap();
         assert_eq!(retried, canonical.ancestors().collect::<Vec<_>>());
@@ -350,7 +361,7 @@ mod tests {
                 // Exercise the permission error even when tests run as root.
                 return Err(ErrorKind::PermissionDenied.into());
             }
-            fs::File::open(dir)
+            fs::File::open(dir)?.sync_all()
         });
         let first = first.map(|(_, state)| state);
         let reopened = open(&data_dir);
@@ -359,6 +370,23 @@ mod tests {
         assert!(first.unwrap().snapshot().is_empty());
         assert!(reopened.unwrap().1.snapshot().is_empty());
         assert_eq!(attempted, data_dir.ancestors().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn unsupported_sync_on_an_existing_ancestor_is_optional() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let data = parent.join("db");
+        fs::create_dir(&data).unwrap();
+        let sync = |dir: &Path| {
+            if dir == parent {
+                Err(ErrorKind::Unsupported.into())
+            } else {
+                fs::File::open(dir)?.sync_all()
+            }
+        };
+        sync_directory_chain(&data, &[], sync).unwrap();
+        assert!(sync_directory_chain(&data, std::slice::from_ref(&parent), sync).is_err());
     }
 
     #[test]

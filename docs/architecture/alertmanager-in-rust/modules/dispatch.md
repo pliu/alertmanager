@@ -17,8 +17,8 @@ impl Router {
 pub struct Route {
     pub id: String,
     pub options: RouteOptions,
-    pub mute_time_intervals: Vec<String>,
-    pub active_time_intervals: Vec<String>,
+    pub mute_time_intervals: Vec<TimeInterval>,
+    pub active_time_intervals: Vec<TimeInterval>,
 }
 
 pub struct Dispatcher;
@@ -93,9 +93,9 @@ stateDiagram-v2
 
 - All groups are in one map behind a lock that is never held across an `await`. Each group has a Tokio task for its timer. `insert` adds the alert to the group of each matching route, and creates the group and its task if necessary.
 - A group has at most one version of each alert. A version with a lower `revision` than the stored one is ignored, so concurrent requests cannot bring back an old state.
-- The first flush waits `group_wait` from group creation unless a firing alert in the initial batch has already been firing longer. That group flushes immediately. An unchanged reload preserves a running interval. Pending first flushes keep the earlier deadline.
+- The first flush waits `group_wait` from group creation unless a firing member has already been firing longer. A later arrival can wake this initial wait. Subsequent intervals keep their cadence. An unchanged reload preserves a running interval. Pending first flushes keep the earlier deadline.
 - Further flushes happen every `group_interval`, measured between the starts of flushes. If a flush takes longer, the next one follows immediately. Flushes of one group never overlap.
-- A flush takes a copy of the alerts and fixes `now`. It is cancelled after `group_interval`, or 10 seconds if that is longer.
+- A flush takes a copy of the alerts and fixes `now`. Its delivery budget is the longer of `group_interval` and 10 seconds. The first wait for a busy delivery slot can extend that budget by the elapsed queue time, up to 10 additional seconds. Retries share the same bound. Reload and shutdown grace still take precedence. A late firing uses the original snapshot and the next flush checks for resolution.
 - If the flush succeeds, alerts that were resolved at `now` and have not been updated since are removed. If it fails, all alerts stay and are tried again at the next flush.
 - An empty group is removed. This is checked and done under the map lock, so that a simultaneous `insert` either reaches the group or creates a new one.
 

@@ -1,5 +1,5 @@
 import { html, useLayoutEffect, useState } from "../vendor/htm-preact.js";
-import { alertsPath, useApiResource } from "../api.js";
+import { alertsPath, visibleGroups, useApiResource } from "../api.js";
 import { joinConditions, labelCondition, selectorForLabels } from "./selector.js";
 import { newSilenceAddress, silenceAddress } from "./silences.js";
 import { apiTime, LocalTime } from "./status.js";
@@ -128,7 +128,8 @@ export function Alerts({ onApply, ...options }) {
   const [draftReceiver, setDraftReceiver] = useState(receiver);
   const [opened, setOpened] = useState(() => new Set());
   const path = alertsPath(options);
-  const { data: groups, error, loading, updatedAt, loadedPath } = useApiResource(path);
+  const { data, error, loading, updatedAt, loadedPath } = useApiResource(path);
+  const groups = visibleGroups(data, options);
   const stale = groups && (error || loadedPath !== path);
   const filterCount = [filter, receiver, silenced, inhibited].filter(Boolean).length;
   const [filtersOpen, setFiltersOpen] = useState(false);

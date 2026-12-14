@@ -21,7 +21,7 @@ impl Notifier {
 }
 
 /// Names of the intervals that mute this route now. Also used by the API.
-pub fn muted_by_time(config: &Config, route: &Route, now: DateTime<Utc>) -> Vec<String>;
+pub fn muted_by_time(route: &Route, now: DateTime<Utc>) -> Vec<String>;
 
 pub enum Decision {
     Skip,
@@ -77,14 +77,14 @@ The message is a `POST` with `Content-Type: application/json` and `User-Agent: a
 - The top-level `status` is `firing` if any alert in the message is firing, otherwise `resolved`.
 - `endsAt` of a firing alert is always the zero time shown above.
 - Common labels and annotations are those with the same value in all alerts.
-- `max_alerts` selects the oldest alerts by start time and fingerprint. A limit of zero includes all alerts. The selected alerts are then ordered firing first and the status and common fields are computed from that subset. `truncatedAlerts` counts those omitted.
+- `max_alerts` selects the oldest alerts by start time and fingerprint. A limit of zero includes all alerts. The payload preserves this order. Status and common fields are computed from the selected subset. `truncatedAlerts` counts those omitted.
 - `externalURL` has no trailing path slash.
 
 ## Interactions
 
 - Called by `dispatch` for every flush.
 - Asks [silences](silences.md) and [inhibition](inhibition.md) about each alert.
-- Reads and writes the notification log in [store](store.md). The key has the group key, the receiver name and the integration `webhook[<index>]`.
+- Reads and writes the notification log in [store](store.md). The key has the group key, the receiver name and a stable integration identifier. It uses a digest of the configured URL or file path plus an ordinal among duplicates. This preserves independent deliveries when the receiver list changes order. Older positional history is read on upgrade.
 
 ## Behavior
 
@@ -112,7 +112,7 @@ The webhooks of a receiver are handled concurrently and independently. The flush
 
 ### Decision
 
-Each successful delivery records a SHA-256 digest of the URL used by that attempt. The notifier checks the current destination, including changes to `url_file`, before using history from the same receiver and index. The same URL is used for deciding and sending each attempt. Retries reread rotating files and recalculate the payload. A different destination starts with empty history for delivery. When only resolutions remain, remove the ended fingerprints from the old entry without notifying the new endpoint. Disabled or muted resolutions need no URL read. A legacy record without a digest still counts for resolutions and triggers an early refresh for firing alerts.
+Each successful delivery records a SHA-256 digest of the URL used by that attempt. The notifier checks the current destination, including changes to `url_file`, before using history from the same receiver and integration. The same URL is used for deciding and sending each attempt. Retries reread rotating files and recalculate the payload. A different destination starts with empty history for delivery. When only resolutions remain, remove the ended fingerprints from the old entry without notifying the new endpoint. Disabled or muted resolutions need no URL read. A legacy record without a digest still counts for resolutions and triggers an early refresh for firing alerts.
 
 `known` is the set `entry.firing`, or empty without an entry. `ended` is the set of alerts in `known` that are now resolved, muted or not. The first matching row applies:
 
@@ -135,9 +135,11 @@ Consequences:
 
 ### Recording
 
-After a delivery, `notified_at` is the flush's `now`. `RecordOnly` keeps the old `notified_at`. In both cases, `expires_at` is now plus the longer of the retention time and twice the repeat interval.
+After a delivery, `notified_at` is the flush's `now`. `RecordOnly` keeps the old `notified_at`. In both cases, `expires_at` starts at the later of flush and write time plus the longer of the retention time and twice the repeat interval.
 
-If delivery succeeded but recording fails, the webhook counts as failed. The next flush may send a duplicate, which is better than losing track. The error is logged.
+If delivery succeeds but recording fails, the webhook counts as failed. A shared in-memory map retains the latest acknowledgement across retries and reloads. The next flush uses that state and retries persistence or supersedes it with a later delivery. A process crash can still lose an acknowledgement that has yet to reach disk.
+
+Muted and disabled resolutions are retired before destination lookup, even when other members keep firing.
 
 ### Delivery
 
@@ -146,7 +148,7 @@ If delivery succeeded but recording fails, the webhook counts as failed. The nex
 | Status 2xx | Success |
 | Status 429 or 5xx, timeout, connection or TLS error | Try again |
 | Any other status, including redirects | Fail at once |
-| A URL or credential file is unreadable, or the URL in it is invalid | Try again |
+| A URL or credential file is unreadable, the URL is invalid, or a rotating authorization token is empty or malformed | Try again |
 
 The wait before a retry starts at 500 ms, doubles up to 30 s, and varies randomly by up to 20 percent. Retries continue until the flush is cancelled by its time limit. A webhook that failed is tried again at the group's next flush, with the then current alerts.
 

@@ -1,7 +1,6 @@
 //! Alert-level suppression is independent of the route's time windows.
 use crate::{
     alerts::{Fingerprint, LabelSet},
-    config::Config,
     dispatch::Route,
     inhibition::Inhibitor,
     silences::{SilenceSnapshot, Silences},
@@ -77,21 +76,24 @@ impl Evaluation<'_> {
 }
 
 /// Names of the intervals that mute this route now.
-pub fn muted_by_time(config: &Config, route: &Route, now: DateTime<Utc>) -> Vec<String> {
-    let contains_now = |name: &String| {
-        config
-            .time_intervals
-            .get(name)
-            .is_some_and(|interval| interval.contains(now))
-    };
+pub fn muted_by_time(route: &Route, now: DateTime<Utc>) -> Vec<String> {
     let mut muted: Vec<_> = route
         .mute_time_intervals
         .iter()
-        .filter(|name| contains_now(name))
-        .cloned()
+        .filter(|interval| interval.contains(now))
+        .map(|interval| interval.name().to_owned())
         .collect();
-    if !route.active_time_intervals.iter().any(contains_now) {
-        muted.extend(route.active_time_intervals.iter().cloned());
+    if !route
+        .active_time_intervals
+        .iter()
+        .any(|interval| interval.contains(now))
+    {
+        muted.extend(
+            route
+                .active_time_intervals
+                .iter()
+                .map(|interval| interval.name().to_owned()),
+        );
     }
     muted
 }

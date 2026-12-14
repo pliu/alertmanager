@@ -355,7 +355,7 @@ fn message_orders_alerts_and_computes_common_fields_after_truncating() {
         let expected = if limit == 1 {
             vec![&resolved]
         } else {
-            vec![tied[0], tied[1], &later, &resolved]
+            vec![&resolved, tied[0], tied[1], &later]
         };
         for (actual, expected) in alerts.iter().zip(expected) {
             assert_eq!(
@@ -401,27 +401,24 @@ time_intervals:
     let route = router.find(&labels(&[("alertname", "Down")])).remove(0);
     let root = router.find(&labels(&[("alertname", "Up")])).remove(0);
 
-    assert!(muted_by_time(&config, &root, at(0)).is_empty());
+    assert!(muted_by_time(&root, at(0)).is_empty());
     assert_eq!(
-        muted_by_time(&config, &route, at(0)),
+        muted_by_time(&route, at(0)),
         ["morning", "midday", "afternoon", "office"]
     );
-    assert_eq!(muted_by_time(&config, &route, at(3600)), ["midday"]);
-    assert!(muted_by_time(&config, &route, at(7200)).is_empty());
-    assert_eq!(
-        muted_by_time(&config, &route, at(7 * 3600)),
-        ["afternoon", "office"]
-    );
+    assert_eq!(muted_by_time(&route, at(3600)), ["midday"]);
+    assert!(muted_by_time(&route, at(7200)).is_empty());
+    assert_eq!(muted_by_time(&route, at(7 * 3600)), ["afternoon", "office"]);
 
     let mute_only = RouteConfig {
-        mute_time_intervals: vec!["morning".into()],
+        mute_time_intervals: vec![config.time_intervals["morning"].clone()],
         ..RouteConfig::default()
     };
     let route = Router::new(&mute_only)
         .find(&labels(&[("alertname", "Down")]))
         .remove(0);
-    assert_eq!(muted_by_time(&config, &route, at(0)), ["morning"]);
-    assert!(muted_by_time(&config, &route, at(3600)).is_empty());
+    assert_eq!(muted_by_time(&route, at(0)), ["morning"]);
+    assert!(muted_by_time(&route, at(3600)).is_empty());
 }
 
 mod delivery;

@@ -1,4 +1,5 @@
 #[allow(dead_code)]
+#[path = "../../tests/common/mod.rs"]
 mod common;
 
 use std::collections::BTreeMap;
@@ -7,12 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use alertmanager::config;
-use alertmanager::dispatch::{Flush, Flusher};
-use alertmanager::server::{self, App};
-use alertmanager::silences::SilenceInput;
-use alertmanager::store::MemoryStore;
-use alertmanager::time::Clock;
+use crate::config;
+use crate::dispatch::{Flush, Flusher};
+use crate::server::{self, App};
+use crate::silences::SilenceInput;
+use crate::store::MemoryStore;
+use crate::time::Clock;
 use axum::Router;
 use axum::body::to_bytes;
 use axum::http::{Method, StatusCode, header::CONTENT_TYPE};
@@ -242,7 +243,7 @@ receivers:
     assert_initial_metrics(&initial);
 
     for (start, end) in [(0, 5), (30, 40)] {
-        app.silences
+        app.silences()
             .set(SilenceInput {
                 id: None,
                 selector: r#"labels.alertname == "silenced""#.into(),

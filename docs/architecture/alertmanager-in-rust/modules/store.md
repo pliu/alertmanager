@@ -40,6 +40,7 @@ pub trait SilenceStore: Send + Sync {
     fn silences(&self) -> Vec<Arc<Silence>>;
     /// Increases whenever any silence changes or is purged.
     fn silence_revision(&self) -> u64;
+    async fn commit_silence(&self, previous: Option<Arc<Silence>>, ended: Option<Silence>, new: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
     async fn write_silence(&self, silence: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
     async fn replace_silence(&self, ended: Silence, new: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
 }
@@ -62,7 +63,8 @@ pub type RedbStore = Store;
 pub type MemoryStore = Store;
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Store, StoreError>;
-    pub fn new() -> Store; // in memory
+    pub fn in_memory() -> Store;
+    pub fn new() -> Store; // compatibility alias
 }
 
 pub enum StoreError { Locked, UnsupportedVersion(u32), Corrupt(String), Io(String) }
@@ -97,6 +99,7 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 | `notifications` | JSON array of group key, receiver and integration | Record as JSON |
 
 - At startup all records are read into memory, and reads never touch the file.
+- `commit_silence` compares the previously read silence with the recovered version under the writer lock. A changed or expired version rejects the edit before either record is written.
 - `replace_silence` checks both records, commits them in one transaction and publishes the pair under one cache write lock. A failed comparison changes neither record.
 - `merge` is serialized by one async lock. It compares, commits a durable transaction on a blocking thread, then updates memory. When it returns, the change survives a crash.
 - If the commit fails, memory stays unchanged and the caller gets the error.

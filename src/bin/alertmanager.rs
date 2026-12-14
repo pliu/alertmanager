@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alertmanager::config::{self, ConfigError};
-use alertmanager::server::{self, App, SHUTDOWN_GRACE};
-use alertmanager::store::{RedbStore, StoreError};
+use alertmanager::pipeline::{self, App, SHUTDOWN_GRACE};
+use alertmanager::server;
+use alertmanager::store::{Store, StoreError};
 use alertmanager::time::{SystemClock, parse_duration};
 use clap::{Parser, ValueEnum};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -67,11 +68,8 @@ fn retention(value: &str) -> Result<Duration, String> {
 }
 
 fn external_url(value: &str) -> Result<Url, String> {
-    let url = Url::parse(value).map_err(|error| error.to_string())?;
-    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
-        return Err("expected an HTTP or HTTPS URL with a host".into());
-    }
-    Ok(url)
+    alertmanager::config::parse_http_url(value)
+        .ok_or_else(|| "expected an HTTP or HTTPS URL with a host".into())
 }
 
 fn default_external_url(port: u16) -> Url {
@@ -128,7 +126,7 @@ async fn main() -> ExitCode {
     match run(flags).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(ServerError::Config(error)) => {
-            server::log_config_error("configuration startup failed", &error);
+            pipeline::log_config_error("configuration startup failed", &error);
             ExitCode::FAILURE
         }
         Err(error) => {
@@ -141,8 +139,8 @@ async fn main() -> ExitCode {
 async fn run(flags: Flags) -> Result<(), ServerError> {
     let mut signals = signals::Signals::new().map_err(ServerError::Signals)?;
     let config = config::load(&flags.config_file)?;
-    server::log_config_warnings(&config);
-    let store = Arc::new(RedbStore::open(&flags.data_dir)?);
+    pipeline::log_config_warnings(&config);
+    let store = Arc::new(Store::open(&flags.data_dir)?);
     let listen_error = |source| ServerError::Listen {
         address: flags.listen_address,
         source,

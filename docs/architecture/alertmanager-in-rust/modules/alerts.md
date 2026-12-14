@@ -39,12 +39,12 @@ impl Alert {
 
 pub struct AlertStore;
 impl AlertStore {
-    pub fn put(&self, alert: Alert, now: DateTime<Utc>) -> Arc<Alert>;
+    pub(crate) fn put(&self, alert: Alert, now: DateTime<Utc>) -> Arc<Alert>;
     pub fn get(&self, fp: Fingerprint) -> Option<Arc<Alert>>;
     /// Firing alerts, ordered by fingerprint.
     pub fn firing(&self, now: DateTime<Utc>) -> Vec<Arc<Alert>>;
     /// Removes resolved alerts and returns them.
-    pub fn collect_garbage(&self, now: DateTime<Utc>) -> Vec<Arc<Alert>>;
+    pub(crate) fn collect_garbage(&self, now: DateTime<Utc>) -> Vec<Arc<Alert>>;
     pub fn fingerprints(&self) -> HashSet<Fingerprint>;
 }
 ```

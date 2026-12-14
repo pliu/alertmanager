@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::alerts::LabelSet;
-use crate::config::{GroupBy, RouteConfig, RouteOptions};
+use crate::config::{GroupBy, RouteConfig, RouteOptions, TimeInterval};
 use crate::diagnostics::{Reporter, SelectorKind};
 use crate::selector::Selector;
 
@@ -15,8 +15,8 @@ pub struct Router {
 pub struct Route {
     pub id: String,
     pub options: RouteOptions,
-    pub mute_time_intervals: Vec<String>,
-    pub active_time_intervals: Vec<String>,
+    pub mute_time_intervals: Vec<TimeInterval>,
+    pub active_time_intervals: Vec<TimeInterval>,
 }
 
 struct RouteNode {

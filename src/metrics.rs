@@ -81,6 +81,15 @@ impl Metrics {
             registry
         )
         .unwrap();
+        let queue = register_histogram_vec_with_registry!(
+            HistogramOpts::new(
+                "alertmanager_notification_queue_seconds",
+                "Time waiting for a webhook attempt permit, including cancelled waits."
+            ),
+            &["receiver"],
+            registry
+        )
+        .unwrap();
         let notification_latency = register_histogram_vec_with_registry!(
             HistogramOpts::new(
                 "alertmanager_notification_latency_seconds",
@@ -145,6 +154,7 @@ impl Metrics {
                 notifications,
                 notifications_failed,
                 notification_latency,
+                queue,
             },
             reporter: crate::diagnostics::Reporter::new(selector_errors),
             registry,
@@ -153,16 +163,13 @@ impl Metrics {
         }
     }
 
-    pub(crate) fn alerts_received(&self, firing: u64, resolved: u64) {
+    pub(crate) fn alerts_received(&self, firing: u64, resolved: u64, invalid: u64) {
+        self.alerts_invalid.inc_by(invalid);
         for (status, count) in ALERT_STATUSES.into_iter().zip([firing, resolved]) {
             self.alerts_received
                 .with_label_values(&[status])
                 .inc_by(count);
         }
-    }
-
-    pub(crate) fn invalid_alert(&self) {
-        self.alerts_invalid.inc();
     }
 
     pub(crate) fn config_loaded(&self, config: &Config, now: DateTime<Utc>) {
@@ -193,6 +200,13 @@ pub(crate) struct DeliveryMetrics {
     notifications: IntCounterVec,
     notifications_failed: IntCounterVec,
     notification_latency: Histogram,
+    queue: prometheus::HistogramVec,
+}
+
+impl DeliveryMetrics {
+    pub(crate) fn queue_timer(&self, receiver: &str) -> HistogramTimer {
+        self.queue.with_label_values(&[receiver]).start_timer()
+    }
 }
 
 /// Counts a started delivery as failed if its future returns an error or is dropped.

@@ -267,7 +267,7 @@ fn unknown_field(shape: Shape, root: bool, key: &str) -> &'static str {
 }
 
 pub(super) struct Node<'a> {
-    pub value: &'a Value,
+    value: &'a Value,
     pub path: String,
 }
 
@@ -279,6 +279,17 @@ impl<'a> Node<'a> {
         }
     }
 
+    pub fn decode<T: serde::de::DeserializeOwned>(
+        &self,
+        validation: &mut super::Validation,
+    ) -> Option<T> {
+        serde_yaml_ng::from_value(self.value.clone())
+            .map_err(|_| {
+                validation.problem(&self.path, "invalid field type");
+            })
+            .ok()
+    }
+
     pub fn field(&self, key: &str) -> String {
         field_path(&self.path, key)
     }
@@ -288,6 +299,14 @@ impl<'a> Node<'a> {
             value: self.value.get(key)?,
             path: self.field(key),
         })
+    }
+
+    pub fn string(&self) -> Option<&'a str> {
+        self.value.as_str()
+    }
+
+    pub fn unsigned(&self) -> Option<u64> {
+        self.value.as_u64()
     }
 
     pub fn text(&self, key: &str) -> Option<&'a str> {

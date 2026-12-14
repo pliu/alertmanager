@@ -33,8 +33,8 @@ pub struct RouteConfig {
     pub selector: Option<Selector>,        // None only for the root
     pub continue_matching: bool,
     pub options: RouteOptions,
-    pub mute_time_intervals: Vec<String>,
-    pub active_time_intervals: Vec<String>,
+    pub mute_time_intervals: Vec<TimeInterval>,
+    pub active_time_intervals: Vec<TimeInterval>,
     pub routes: Vec<RouteConfig>,
 }
 pub struct RouteOptions {
@@ -112,7 +112,8 @@ time_intervals:
 
 - `server` loads the file at startup and on reload, and logs `warnings`.
 - `cli` uses `load` for `check-config` and `config routes test`, so that results agree with the server.
-- `dispatch`, `inhibition` and `notify` are built from `Config`.
+- `dispatch`, `inhibition` and `notify` are built from `Config`. Each route holds the validated calendar references. The effective YAML lists their names.
+- A webhook with `ca_file` trusts only that bundle. Omitting the field uses the built-in roots. Configuration loading checks the client certificate against its key and validates inline authorization headers. Rotating URL and token files are read on each attempt.
 
 ## Behavior
 

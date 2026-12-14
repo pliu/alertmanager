@@ -61,7 +61,7 @@ pub(super) async fn set(
     let body = read_json_body(request).await?;
     let (input, expected) = SilenceRequest::parse(&body)?;
     let id = app
-        .silences
+        .silences()
         .set_if_current(input, expected)
         .await
         .map_err(silence_error)?;
@@ -73,9 +73,9 @@ pub(super) async fn get(
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<SilenceView>, ApiError> {
     let id = path_id(path)?;
-    let now = app.clock.now();
+    let now = app.now();
     let silence = app
-        .silences
+        .silences()
         .get(id)
         .ok_or(SilenceError::NotFound)
         .map_err(silence_error)?;
@@ -86,7 +86,7 @@ pub(super) async fn expire(
     State(app): State<Arc<App>>,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<StatusCode, ApiError> {
-    app.silences
+    app.silences()
         .expire(path_id(path)?)
         .await
         .map_err(silence_error)?;
@@ -112,9 +112,9 @@ pub(super) async fn list(
         }
     }
 
-    let now = app.clock.now();
+    let now = app.now();
     let mut silences: Vec<_> = app
-        .silences
+        .silences()
         .list()
         .into_iter()
         .filter_map(|silence| {

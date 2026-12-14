@@ -434,24 +434,17 @@ impl SilenceStore for FailingStore {
         self.inner.silence_revision()
     }
 
-    async fn write_silence(&self, record: Silence, now: DateTime<Utc>) -> Result<bool, StoreError> {
-        if self.fail.load(Ordering::Relaxed) {
-            Err(StoreError::Io("private store error details".into()))
-        } else {
-            self.inner.write_silence(record, now).await
-        }
-    }
-
-    async fn replace_silence(
+    async fn commit_silence(
         &self,
-        ended: Silence,
+        previous: Option<Arc<Silence>>,
+        ended: Option<Silence>,
         new: Silence,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
         if self.fail.load(Ordering::Relaxed) {
             return Err(StoreError::Io("private store error details".into()));
         }
-        self.inner.replace_silence(ended, new, now).await
+        self.inner.commit_silence(previous, ended, new, now).await
     }
 }
 #[async_trait]

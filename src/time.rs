@@ -137,7 +137,7 @@ pub mod rfc3339_millis {
         .unwrap()
         .and_utc();
 
-    pub(crate) fn validate_year(time: &DateTime<Utc>) -> Result<(), &'static str> {
+    pub fn validate_year(time: &DateTime<Utc>) -> Result<(), &'static str> {
         if (0..=9999).contains(&time.year()) {
             Ok(())
         } else {

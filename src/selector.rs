@@ -282,38 +282,32 @@ pub struct EvalError {
 #[derive(Clone, Debug)]
 pub struct Selector {
     source: String,
-    expression: IdedExpr,
+    expression: Arc<IdedExpr>,
     depth: usize,
 }
 
-type SelectorCache = Mutex<LruCache<String, Arc<Selector>>>;
-fn selector_cache() -> SelectorCache {
-    Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap()))
+pub(crate) struct SelectorCache(Mutex<LruCache<String, Arc<Selector>>>);
+impl Default for SelectorCache {
+    fn default() -> Self {
+        Self(Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())))
+    }
 }
 
-impl Selector {
-    pub(crate) fn cached(source: &str) -> Result<Arc<Self>, SelectorError> {
-        static SILENCES: LazyLock<SelectorCache> = LazyLock::new(selector_cache);
-        Self::cached_in(&SILENCES, source)
-    }
-
-    pub(crate) fn query_filter(source: &str) -> Result<Arc<Self>, SelectorError> {
-        static FILTERS: LazyLock<SelectorCache> = LazyLock::new(selector_cache);
-        Self::cached_in(&FILTERS, source)
-    }
-
-    fn cached_in(cache: &SelectorCache, source: &str) -> Result<Arc<Self>, SelectorError> {
-        if let Some(hit) = cache.lock().unwrap().get(source) {
+impl SelectorCache {
+    pub(crate) fn compile(&self, source: &str) -> Result<Arc<Selector>, SelectorError> {
+        if let Some(hit) = self.0.lock().unwrap().get(source) {
             return Ok(hit.clone());
         }
-        let compiled = Arc::new(Self::compile(source)?);
-        cache
+        let compiled = Arc::new(Selector::compile(source)?);
+        self.0
             .lock()
             .unwrap()
             .put(source.to_owned(), compiled.clone());
         Ok(compiled)
     }
+}
 
+impl Selector {
     pub fn compile(source: &str) -> Result<Self, SelectorError> {
         let (mut expression, info, depth) = prepare(source, LabelScope::Single)?;
         guard_value(&mut expression);
@@ -323,7 +317,7 @@ impl Selector {
 
         Ok(Self {
             source: info.source,
-            expression,
+            expression: Arc::new(expression),
             depth,
         })
     }
@@ -363,20 +357,6 @@ fn prepare(
     check(&expression, scope, &mut Vec::new(), &info, 0, &mut depth)?;
     rewrite(&mut expression, scope);
     Ok((expression, info, depth))
-}
-
-/// Queue async callers before entering the shared blocking pool so cold
-/// selectors cannot occupy all the threads needed for file and database I/O.
-pub(crate) async fn offload<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-    let slot = SLOTS.acquire().await.expect("selector queue stays open");
-    tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        work()
-    })
-    .await
 }
 
 fn parse(source: &str) -> Result<(IdedExpr, SourceInfo), SelectorError> {

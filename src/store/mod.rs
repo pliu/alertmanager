@@ -108,15 +108,29 @@ pub trait SilenceStore: Send + Sync {
     fn silences(&self) -> Vec<Arc<Silence>>;
     /// Increases whenever any silence changes or is purged.
     fn silence_revision(&self) -> u64;
-    async fn write_silence(&self, silence: Silence, now: DateTime<Utc>)
-    -> Result<bool, StoreError>;
-    /// Atomically publish the ended version and its replacement, or neither.
+    /// Compare with the recovered previous version and publish the edit atomically.
+    async fn commit_silence(
+        &self,
+        previous: Option<Arc<Silence>>,
+        ended: Option<Silence>,
+        new: Silence,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
+    async fn write_silence(
+        &self,
+        silence: Silence,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.commit_silence(None, None, silence, now).await
+    }
     async fn replace_silence(
         &self,
         ended: Silence,
         new: Silence,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError>;
+    ) -> Result<bool, StoreError> {
+        self.commit_silence(None, Some(ended), new, now).await
+    }
 }
 
 #[async_trait]
@@ -153,6 +167,9 @@ pub type RedbStore = Store;
 
 impl Store {
     pub fn new() -> Self {
+        Self::in_memory()
+    }
+    pub fn in_memory() -> Self {
         Self::default()
     }
     pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
@@ -169,7 +186,7 @@ impl Store {
             return Ok(false);
         }
         self.inner
-            .update(move |store, database| store.merge(database, [record]))
+            .update(move |store, database| store.merge(database, std::iter::once(record)))
             .await
     }
 }
@@ -195,28 +212,34 @@ impl SilenceStore for Store {
         self.inner.state.read().unwrap().silence_revision
     }
 
-    async fn write_silence(
+    async fn commit_silence(
         &self,
-        silence: Silence,
-        now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
-        self.write(Record::Silence(silence), now).await
-    }
-    async fn replace_silence(
-        &self,
-        ended: Silence,
+        previous: Option<Arc<Silence>>,
+        ended: Option<Silence>,
         new: Silence,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        if ended.id == new.id {
+        if ended.as_ref().is_some_and(|old| old.id == new.id) {
             return Ok(false);
         }
-        let mut records = [Record::Silence(ended), Record::Silence(new)];
+        let mut records: Vec<_> = ended
+            .into_iter()
+            .chain([new])
+            .map(Record::Silence)
+            .collect();
         if records.iter_mut().any(|r| r.truncate_timestamps() <= now) {
             return Ok(false);
         }
         self.inner
-            .update(move |store, database| store.merge(database, records))
+            .update(move |store, database| {
+                if let Some(old) = previous {
+                    let state = store.state.read().unwrap();
+                    if state.silences.get(&old.id) != Some(&old) || old.ends_at <= now {
+                        return Ok(false);
+                    }
+                }
+                store.merge(database, records.into_iter())
+            })
             .await
     }
 }
@@ -332,12 +355,12 @@ impl StoreInner {
         .map_err(|error| StoreError::Io(error.to_string()))?
     }
 
-    fn merge<const N: usize>(
+    fn merge(
         &self,
         database: Option<&redb::Database>,
-        records: [Record; N],
+        records: impl ExactSizeIterator<Item = Record>,
     ) -> Result<bool, StoreError> {
-        let mut writes = Vec::with_capacity(N);
+        let mut writes = Vec::with_capacity(records.len());
         for record in records {
             let state = self.state.read().unwrap();
             let json = match &record {

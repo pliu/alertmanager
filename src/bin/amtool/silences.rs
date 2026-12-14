@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use alertmanager::api::model::{SilenceRequest, SilenceView};
 use alertmanager::silences::SilenceState;
-use chrono::{DateTime, Datelike, TimeDelta, Utc};
+use alertmanager::time::rfc3339_millis;
+use chrono::{DateTime, TimeDelta, Utc};
 
 use super::args::{Output, Silence};
 use super::client::Api;
@@ -73,20 +74,26 @@ pub(super) async fn run(
             end,
             author,
         } => {
-            let author = author.or_else(|| env::var("USER").ok()).ok_or_else(|| {
-                Error::Usage("silence add requires --author when USER is unset".into())
-            })?;
-            let start = start.map_or_else(Utc::now, |time| time.to_utc());
+            let author = author
+                .or_else(|| env::var("USER").ok())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    Error::Usage("silence add requires --author when USER is unset".into())
+                })?;
+            let start = start.map(|time| time.to_utc());
             let end = match end {
                 Some(end) => end.to_rfc3339(),
-                None => end_after(start, duration.unwrap_or(DEFAULT_DURATION))?,
+                None => end_after(
+                    start.unwrap_or_else(Utc::now),
+                    duration.unwrap_or(DEFAULT_DURATION),
+                )?,
             };
             let result = api
                 .post_silence(SilenceRequest {
                     id: None,
                     expected_updated_at: None,
                     selector,
-                    starts_at: Some(start.to_rfc3339()),
+                    starts_at: start.map(|time| time.to_rfc3339()),
                     ends_at: end,
                     created_by: author,
                     comment,
@@ -141,7 +148,7 @@ pub(super) async fn run(
                 })
                 .await?;
             let result_id = result.id.as_str();
-            if result_id != id {
+            if result_id != silence.id.as_str() {
                 diagnostic(format_args!("silence {id} was replaced by {result_id}"));
             }
             match output {
@@ -169,7 +176,7 @@ fn end_after(start: DateTime<Utc>, duration: Duration) -> Result<String> {
     TimeDelta::from_std(duration)
         .ok()
         .and_then(|delta| start.checked_add_signed(delta))
-        .filter(|end| (0..=9999).contains(&end.year()))
+        .filter(|end| rfc3339_millis::validate_year(end).is_ok())
         .map(|time| time.to_rfc3339())
         .ok_or_else(|| Error::Usage("duration puts the end time out of range".into()))
 }

@@ -142,8 +142,22 @@ time_intervals:
     assert_eq!(route.group_wait, Duration::from_secs(7));
     assert_eq!(route.group_interval, Duration::from_secs(120));
     assert_eq!(route.repeat_interval, Duration::from_secs(1200));
-    assert_eq!(route.mute_time_intervals, ["weekends"]);
-    assert_eq!(route.active_time_intervals, ["business-hours"]);
+    assert_eq!(
+        route
+            .mute_time_intervals
+            .iter()
+            .map(|t| t.name())
+            .collect::<Vec<_>>(),
+        ["weekends"]
+    );
+    assert_eq!(
+        route
+            .active_time_intervals
+            .iter()
+            .map(|t| t.name())
+            .collect::<Vec<_>>(),
+        ["business-hours"]
+    );
     let group_labels = route.group_labels(&labels);
     assert_eq!(
         group_labels,

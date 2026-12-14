@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { watchApiResource } from "../../ui/api.js";
+import { alertsPath, visibleGroups, watchApiResource } from "../../ui/api.js";
 
 const unreachable = "Cannot reach the server. Retrying automatically.";
 const settle = () => new Promise(setImmediate);
@@ -125,4 +125,16 @@ test("failed filters keep the last successful path and time until recovery", asy
     data: [], error: null, loading: false,
     loadedPath: "alerts/groups?filter=false", updatedAt: new Date(30_000).toISOString(),
   });
+});
+
+test("either suppression filter includes dual-suppressed alerts", () => {
+  const alerts = [0, 1, 2, 3].map(id => ({
+    id, status: { silencedBy: id & 1 ? ["s"] : [], inhibitedBy: id & 2 ? ["i"] : [] },
+  }));
+  for (const silenced of [true, false]) {
+    const options = { filter: "", silenced, inhibited: !silenced };
+    assert.equal(alertsPath(options), "alerts/groups?silenced=true&inhibited=true");
+    const groups = visibleGroups([{ alerts }, { alerts: [alerts[silenced ? 2 : 1]] }], options);
+    assert.deepEqual(groups.map(g => g.alerts.map(a => a.id)), [[0, silenced ? 1 : 2, 3]]);
+  }
 });

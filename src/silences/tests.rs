@@ -485,44 +485,32 @@ impl SilenceStore for PausedMergeStore {
         self.memory.silence_revision()
     }
 
-    async fn write_silence(
+    async fn commit_silence(
         &self,
-        silence: Silence,
+        previous: Option<Arc<Silence>>,
+        ended: Option<Silence>,
+        new: Silence,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        let pause = if self.pause_extensions {
-            self.memory
-                .silence(silence.id)
-                .is_some_and(|old| silence.ends_at > old.ends_at)
-        } else {
-            silence.ends_at <= now
-        };
+        let pause = ended.is_some()
+            || if self.pause_extensions {
+                self.memory
+                    .silence(new.id)
+                    .is_some_and(|old| new.ends_at > old.ends_at)
+            } else {
+                new.ends_at <= now
+            };
         if pause {
             self.merging.notify_one();
             self.resume.notified().await;
             if self.fail_end {
                 return Err(StoreError::Io("simulated end failure".into()));
             }
-            let result = self.memory.write_silence(silence, now).await;
+        }
+        let result = self.memory.commit_silence(previous, ended, new, now).await;
+        if pause {
             self.merged.notify_one();
-            return result;
         }
-        self.memory.write_silence(silence, now).await
-    }
-
-    async fn replace_silence(
-        &self,
-        ended: Silence,
-        new: Silence,
-        now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
-        self.merging.notify_one();
-        self.resume.notified().await;
-        if self.fail_end {
-            return Err(StoreError::Io("simulated end failure".into()));
-        }
-        let result = self.memory.replace_silence(ended, new, now).await;
-        self.merged.notify_one();
         result
     }
 }

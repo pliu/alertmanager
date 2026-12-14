@@ -4,7 +4,7 @@ use regex::Regex;
 use regex_syntax::hir::{Hir, Look};
 
 use crate::alerts::LabelSet;
-use crate::selector::Selector;
+use crate::selector::{Selector, SelectorCache};
 
 use super::error::ApiError;
 
@@ -18,11 +18,18 @@ pub(super) struct AlertQuery {
 }
 
 impl AlertQuery {
-    pub(super) async fn parse(query: Option<String>, groups: bool) -> Result<Self, ApiError> {
-        if query.is_none() {
-            return Self::parse_params(query, groups);
+    pub(super) async fn parse(
+        query: Option<String>,
+        groups: bool,
+        cache: Arc<SelectorCache>,
+    ) -> Result<Self, ApiError> {
+        let expensive =
+            url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
+                .any(|(name, _)| matches!(name.as_ref(), "filter" | "receiver"));
+        if !expensive {
+            return Self::parse_params(query, groups, &cache);
         }
-        crate::selector::offload(move || Self::parse_params(query, groups))
+        crate::blocking::offload(move || Self::parse_params(query, groups, &cache))
             .await
             .map_err(|_| {
                 ApiError::new(
@@ -32,7 +39,11 @@ impl AlertQuery {
             })?
     }
 
-    fn parse_params(query: Option<String>, groups: bool) -> Result<Self, ApiError> {
+    fn parse_params(
+        query: Option<String>,
+        groups: bool,
+        cache: &SelectorCache,
+    ) -> Result<Self, ApiError> {
         let mut params = Self {
             filters: Vec::new(),
             receiver: None,
@@ -43,7 +54,7 @@ impl AlertQuery {
         };
         for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
             match name.as_ref() {
-                "filter" => params.filters.push(compile_filter(&value)?),
+                "filter" => params.filters.push(compile_filter(&value, cache)?),
                 "receiver" => params.receiver = Some(compile_receiver(&value)?),
                 "active" => params.active = parse_bool(&name, &value)?,
                 "silenced" => params.silenced = parse_bool(&name, &value)?,
@@ -82,12 +93,12 @@ fn compile_receiver(source: &str) -> Result<Regex, ApiError> {
         .map_err(|error| ApiError::bad_request(format!("receiver: {error}")))
 }
 
-fn compile_filter(source: &str) -> Result<Arc<Selector>, ApiError> {
+fn compile_filter(source: &str, cache: &SelectorCache) -> Result<Arc<Selector>, ApiError> {
     static LEGACY_MATCHER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*\{?\s*[a-zA-Z_][a-zA-Z0-9_]*\s*(?:=~|!~|!=|=)[^=]")
             .expect("valid matcher pattern")
     });
-    Selector::query_filter(source).map_err(|error| {
+    cache.compile(source).map_err(|error| {
         let mut message = format!("filter: {error}");
         if LEGACY_MATCHER.is_match(source) {
             message.push_str(r#". Use a CEL selector such as labels.team == "db""#);

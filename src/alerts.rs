@@ -39,7 +39,7 @@ impl AlertStore {
         Self::default()
     }
 
-    pub fn put(&self, mut alert: Alert, now: DateTime<Utc>) -> Arc<Alert> {
+    pub(crate) fn put(&self, mut alert: Alert, now: DateTime<Utc>) -> Arc<Alert> {
         let fingerprint = alert.labels.fingerprint();
         let mut state = self.state.lock().expect("alert store lock poisoned");
         if let Some(existing) = state.alerts.get(&fingerprint).filter(|a| a.is_firing(now)) {
@@ -75,7 +75,7 @@ impl AlertStore {
             .collect()
     }
 
-    pub fn collect_garbage(&self, now: DateTime<Utc>) -> Vec<Arc<Alert>> {
+    pub(crate) fn collect_garbage(&self, now: DateTime<Utc>) -> Vec<Arc<Alert>> {
         let mut state = self.state.lock().expect("alert store lock poisoned");
         let mut resolved = Vec::new();
         state.alerts.retain(|_, alert| {

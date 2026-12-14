@@ -78,11 +78,9 @@ fn loads_both_approved_examples() {
     let webhook = &config.receivers["db"].webhooks[0];
     let tls = &webhook.http_config.tls_config;
     assert_eq!(tls.ca_certificates[0].as_ref(), ca.cert.der().as_ref());
-    assert_eq!(
-        tls.client_certificates[0].as_ref(),
-        client.cert.der().as_ref()
-    );
-    assert!(tls.client_key.is_some());
+    assert!(!tls.use_builtin_roots());
+    assert!(super::TlsConfig::default().use_builtin_roots());
+    assert!(tls.identity.is_some());
     assert!(webhook.read_credentials().is_err());
     assert!(
         config.time_intervals["weekends"]
@@ -189,8 +187,22 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
     let great_grandchild = &grandchild.routes[0];
     assert_eq!(root.group_by, GroupBy::All);
     assert_eq!(child.group_by, GroupBy::All);
-    assert_eq!(child.mute_time_intervals, ["weekends"]);
-    assert_eq!(child.active_time_intervals, ["weekends"]);
+    assert_eq!(
+        child
+            .mute_time_intervals
+            .iter()
+            .map(|t| t.name())
+            .collect::<Vec<_>>(),
+        ["weekends"]
+    );
+    assert_eq!(
+        child
+            .active_time_intervals
+            .iter()
+            .map(|t| t.name())
+            .collect::<Vec<_>>(),
+        ["weekends"]
+    );
     assert!(child.continue_matching);
     for descendant in [grandchild, great_grandchild] {
         assert_eq!(descendant.receiver, "other");
@@ -499,11 +511,7 @@ receivers:
         let config = parse(yaml, directory.path()).unwrap();
         let tls = &config.receivers["r"].webhooks[0].http_config.tls_config;
         assert_eq!(tls.ca_certificates, [identity.cert.der().clone()]);
-        assert_eq!(tls.client_certificates, [identity.cert.der().clone()]);
-        assert_eq!(
-            tls.client_key.as_ref().unwrap().secret_der(),
-            identity.signing_key.serialize_der()
-        );
+        assert!(tls.identity.is_some());
     }
 
     const TLS: &str = "receivers[0].webhook_configs[0].http_config.tls_config";

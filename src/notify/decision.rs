@@ -37,11 +37,24 @@ impl DecideInput<'_> {
             .is_some_and(|entry| entry.firing.contains(&alert.labels.fingerprint()))
     }
 
-    // With no possible delivery, an unreadable destination must not block
-    // retiring muted or disabled resolutions.
-    pub(super) fn needs_destination(&self) -> bool {
-        !self.firing.is_empty()
-            || (self.send_resolved && self.resolved.iter().any(|a| self.known(a)))
+    /// Retire ended alerts that can never require transport, even when a
+    /// sibling needs a URL lookup or an HTTP request that might time out.
+    pub(super) fn retirement(&self) -> Option<BTreeSet<Fingerprint>> {
+        let old = self.entry?;
+        let ended = self
+            .muted_resolved
+            .iter()
+            .chain(self.resolved.iter().filter(|_| !self.send_resolved));
+        let mut remaining = None;
+        for alert in ended {
+            let fp = alert.labels.fingerprint();
+            if old.firing.contains(&fp) {
+                remaining
+                    .get_or_insert_with(|| old.firing.clone())
+                    .remove(&fp);
+            }
+        }
+        remaining
     }
 
     pub(super) fn for_destination(mut self, digest: [u8; 32]) -> Decision {
@@ -92,17 +105,8 @@ pub fn decide(input: DecideInput<'_>) -> Decision {
         return Decision::Send { alerts, firing };
     }
 
-    let ended: BTreeSet<_> = input
-        .resolved
-        .iter()
-        .chain(input.muted_resolved)
-        .filter(|alert| input.known(alert))
-        .map(|alert| alert.labels.fingerprint())
-        .collect();
-    match input.entry {
-        Some(entry) if !ended.is_empty() => Decision::RecordOnly {
-            firing: entry.firing.difference(&ended).copied().collect(),
-        },
-        _ => Decision::Skip,
+    match input.retirement() {
+        Some(firing) => Decision::RecordOnly { firing },
+        None => Decision::Skip,
     }
 }

@@ -5,10 +5,22 @@ const requestDeadline = 20_000;
 const connectionError = { message: "Cannot reach the server. Retrying automatically." };
 
 export function alertsPath({ filter, receiver, silenced, inhibited }) {
-  const query = new URLSearchParams({ silenced, inhibited });
+  // Fetch both suppression causes so a dual-suppressed alert matches either checkbox.
+  const suppressed = silenced || inhibited;
+  const query = new URLSearchParams({ silenced: suppressed, inhibited: suppressed });
   if (filter.trim()) query.set("filter", filter);
   if (receiver) query.set("receiver", receiver);
   return `alerts/groups?${query}`;
+}
+
+export function visibleGroups(groups, { silenced, inhibited }) {
+  if (!groups || silenced === inhibited) return groups;
+  return groups.map(group => ({
+    ...group,
+    alerts: group.alerts.filter(({ status }) =>
+      !(status.silencedBy.length || status.inhibitedBy.length) ||
+      (silenced && status.silencedBy.length) || (inhibited && status.inhibitedBy.length)),
+  })).filter(group => group.alerts.length);
 }
 
 export function useApiResource(path) {

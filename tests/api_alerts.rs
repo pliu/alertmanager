@@ -255,7 +255,7 @@ async fn applies_every_time_default_with_missing_null_and_go_zero_times() {
     empty_ok(post(&router, json!(inputs).to_string()).await).await;
     for (index, (_, _, start, end, defaulted)) in cases.into_iter().enumerate() {
         let labels = LabelSet::new([("alertname".into(), index.to_string())].into()).unwrap();
-        let stored = app.alerts.get(labels.fingerprint()).unwrap();
+        let stored = app.alerts().get(labels.fingerprint()).unwrap();
         assert_eq!(
             (
                 stored.starts_at,
@@ -285,7 +285,7 @@ async fn truncates_received_times_before_validation_and_storage() {
 
     let labels =
         LabelSet::new([("alertname".into(), "MillisecondBoundary".into())].into()).unwrap();
-    let stored = app.alerts.get(labels.fingerprint()).unwrap();
+    let stored = app.alerts().get(labels.fingerprint()).unwrap();
     assert_eq!(stored.starts_at, now());
     assert_eq!(stored.ends_at, now());
     for path in [ALERTS, GROUPS] {
@@ -342,7 +342,7 @@ async fn rejects_bad_elements_individually_and_never_stores_a_malformed_document
         assert!(error.as_str().unwrap().contains("invalid alert array"));
     }
     empty_ok(post(&router, "[]").await).await;
-    assert_eq!(app.alerts.fingerprints().len(), 2);
+    assert_eq!(app.alerts().fingerprints().len(), 2);
     assert_eq!(
         get(&router, ALERTS, &[], StatusCode::OK).await,
         json!(sorted(vec![
@@ -374,7 +374,7 @@ time_intervals:
 "#,
     );
     let silence_id = app
-        .silences
+        .silences()
         .set(SilenceInput {
             id: None,
             selector: r#"labels.alertname == "Silenced""#.into(),
@@ -627,7 +627,7 @@ async fn invalid_queries_and_http_errors_use_json_strings() {
         .await
         .is_string()
     );
-    assert!(app.alerts.fingerprints().is_empty());
+    assert!(app.alerts().fingerprints().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -639,7 +639,7 @@ async fn rejects_starts_after_the_default_end() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert!(app.alerts.firing(now()).is_empty());
+    assert!(app.alerts().firing(now()).is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -651,7 +651,7 @@ async fn group_limit_rejects_new_groups_before_publishing_any_alerts() {
         post(&router, two).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert!(app.alerts.firing(now()).is_empty());
+    assert!(app.alerts().firing(now()).is_empty());
     empty_ok(post(&router, one).await).await;
     empty_ok(post(&router, one).await).await;
     assert_eq!(
@@ -659,5 +659,5 @@ async fn group_limit_rejects_new_groups_before_publishing_any_alerts() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(app.pipeline().await.groups().len(), 1);
-    assert_eq!(app.alerts.firing(now()).len(), 1);
+    assert_eq!(app.alerts().firing(now()).len(), 1);
 }

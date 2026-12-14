@@ -1,7 +1,12 @@
+// Shared HTTP fixtures also compile as integration tests.
+#[cfg(test)]
+extern crate self as alertmanager;
+
 pub mod alerts;
 pub mod api;
+mod blocking;
 pub mod config;
-pub mod diagnostics;
+mod diagnostics;
 pub mod dispatch;
 pub mod inhibition;
 mod labels;

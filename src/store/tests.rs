@@ -539,3 +539,47 @@ async fn sync_failure_cannot_split_a_silence_replacement() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn guarded_silence_update_after_ambiguous_expiry() {
+    use crate::silences::{SilenceError, SilenceInput, Silences};
+    use crate::time::TokioClock;
+    use std::time::Duration;
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, fault) = store_with_sync_fault(dir.path());
+        let store = Arc::new(store);
+        let silences = Silences::new(
+            store.clone(),
+            Arc::new(TokioClock::new(NOW)),
+            Duration::from_secs(3600),
+        );
+        let mut draft = SilenceInput {
+            id: None,
+            selector: "labels.env == 'prod'".into(),
+            starts_at: Some(NOW),
+            ends_at: NOW + TimeDelta::minutes(10),
+            created_by: "operator".into(),
+            comment: "original".into(),
+        };
+        let id = silences.set(draft.clone()).await.unwrap();
+        let expected = silences.get(id).unwrap().updated_at;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        fault.store(2, Ordering::Relaxed);
+        let result = silences.expire(id).await;
+        assert!(matches!(
+            result,
+            Err(SilenceError::Store(StoreError::Io(_)))
+        ));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        if replace {
+            draft.selector = "labels.env == 'qa'".into();
+        }
+        draft.id = Some(id);
+        draft.comment = "stale draft".into();
+        let result = silences.set_if_current(draft, Some(expected)).await;
+        assert_eq!(result, Err(SilenceError::Conflict));
+    }
+
+    // This probe reuses the existing redb fault injector. Run inside src/store/tests.rs.
+}

@@ -2,7 +2,7 @@ use std::ops::{Range, RangeInclusive};
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use chrono_tz::Tz;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::{Validation, yaml::Node};
 
@@ -10,7 +10,7 @@ use super::{Validation, yaml::Node};
 #[derive(Clone, Debug, Serialize)]
 pub struct TimeInterval {
     name: String,
-    time_intervals: Vec<Entry>,
+    time_intervals: std::sync::Arc<[Entry]>,
 }
 
 impl TimeInterval {
@@ -21,11 +21,11 @@ impl TimeInterval {
     pub(super) fn compile(name: String, entries: &Node<'_>, validation: &mut Validation) -> Self {
         let time_intervals = entries
             .items()
-            .map(|entry| {
-                let yaml = EntryYaml::from_node(&entry);
-                Entry::compile(yaml, |path, reason| {
+            .filter_map(|entry| {
+                let yaml = entry.decode(validation)?;
+                Some(Entry::compile(yaml, |path, reason| {
                     validation.problem(entry.field(path), reason);
-                })
+                }))
             })
             .collect();
         Self {
@@ -81,7 +81,7 @@ fn matches_field<T>(field: &Option<Vec<T>>, matches: impl FnMut(&T) -> bool) -> 
 
 // Keep the original scalar spellings and omitted fields for YAML serialization.
 // Matching uses only the parsed ranges and time zone.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct EntryYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     times: Option<Vec<TimeRangeYaml>>,
@@ -93,40 +93,12 @@ struct EntryYaml {
     months: Option<Vec<RangeYaml>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     years: Option<Vec<RangeYaml>>,
+    #[serde(default = "default_location")]
     location: String,
 }
 
-impl EntryYaml {
-    fn from_node(entry: &Node<'_>) -> Self {
-        let ranges = |key| {
-            entry.get(key).map(|list| {
-                list.items()
-                    .map(|node| {
-                        if let Some(number) = node.value.as_i64() {
-                            RangeYaml::Number(number)
-                        } else {
-                            RangeYaml::Text(node.value.as_str().unwrap().to_owned())
-                        }
-                    })
-                    .collect()
-            })
-        };
-        Self {
-            times: entry.get("times").map(|list| {
-                list.items()
-                    .map(|range| TimeRangeYaml {
-                        start_time: range.text("start_time").map(str::to_owned),
-                        end_time: range.text("end_time").map(str::to_owned),
-                    })
-                    .collect()
-            }),
-            weekdays: ranges("weekdays"),
-            days_of_month: ranges("days_of_month"),
-            months: ranges("months"),
-            years: ranges("years"),
-            location: entry.text("location").unwrap_or("UTC").to_owned(),
-        }
-    }
+fn default_location() -> String {
+    "UTC".into()
 }
 
 impl Serialize for Entry {
@@ -210,7 +182,7 @@ fn parse_field(
     })
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct TimeRangeYaml {
     start_time: Option<String>,
     end_time: Option<String>,
@@ -258,7 +230,7 @@ fn parse_minute(value: &str, end: bool) -> Option<u32> {
     ((hour < 24 && minute < 60) || (end && hour == 24 && minute == 0)).then_some(hour * 60 + minute)
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 enum RangeYaml {
     Number(i64),

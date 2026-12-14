@@ -1,8 +1,11 @@
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use serde::{Serialize, Serializer};
 
-use super::{Validation, serialize_duration, yaml::Node};
+use super::{TimeInterval, Validation, serialize_duration, yaml::Node};
 use crate::selector::Selector;
 
 #[derive(Clone, Debug, Serialize)]
@@ -22,8 +25,8 @@ pub struct RouteConfig {
     pub selector: Option<Selector>,
     pub continue_matching: bool,
     pub options: RouteOptions,
-    pub mute_time_intervals: Vec<String>,
-    pub active_time_intervals: Vec<String>,
+    pub mute_time_intervals: Vec<TimeInterval>,
+    pub active_time_intervals: Vec<TimeInterval>,
     pub routes: Vec<RouteConfig>,
 }
 
@@ -55,7 +58,7 @@ impl Default for RouteOptions {
 pub(super) fn compile_tree(
     node: &Node<'_>,
     receivers: &BTreeSet<String>,
-    intervals: &BTreeSet<String>,
+    intervals: &BTreeMap<String, TimeInterval>,
     validation: &mut Validation,
 ) -> RouteConfig {
     let mut compiler = Compiler {
@@ -76,7 +79,7 @@ pub(super) fn compile_tree(
 
 struct Compiler<'a> {
     receivers: &'a BTreeSet<String>,
-    intervals: &'a BTreeSet<String>,
+    intervals: &'a BTreeMap<String, TimeInterval>,
     used_receivers: BTreeSet<String>,
     validation: &'a mut Validation,
 }
@@ -97,20 +100,19 @@ impl Compiler<'_> {
             }
             self.validation.required(node, "receiver");
         }
-        let selector =
-            if !root {
-                self.validation.required(node, "selector").and_then(
-                    |field| match Selector::compile(field.value.as_str().unwrap()) {
-                        Ok(selector) => Some(selector),
-                        Err(error) => {
-                            self.validation.problem(field.path, error.to_string());
-                            None
-                        }
-                    },
-                )
-            } else {
-                None
-            };
+        let selector = if !root {
+            self.validation
+                .required(node, "selector")
+                .and_then(|field| match Selector::compile(field.string()?) {
+                    Ok(selector) => Some(selector),
+                    Err(error) => {
+                        self.validation.problem(field.path, error.to_string());
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         let receiver = if let Some(receiver) = node.text("receiver") {
             if self.receivers.contains(receiver) {
                 self.used_receivers.insert(receiver.to_owned());
@@ -166,7 +168,9 @@ impl Compiler<'_> {
         };
         let mut labels = BTreeSet::new();
         for entry in list.items() {
-            let label = entry.value.as_str().unwrap();
+            let Some(label) = entry.string() else {
+                continue;
+            };
             if label.is_empty() {
                 self.validation
                     .problem(&entry.path, "label name must not be empty");
@@ -187,16 +191,16 @@ impl Compiler<'_> {
         }
     }
 
-    fn interval_refs(&mut self, node: &Node<'_>, key: &str) -> Vec<String> {
+    fn interval_refs(&mut self, node: &Node<'_>, key: &str) -> Vec<TimeInterval> {
         node.list(key)
             .into_iter()
-            .map(|entry| {
-                let name = entry.value.as_str().unwrap();
-                if !self.intervals.contains(name) {
+            .filter_map(|entry| {
+                let name = entry.string()?;
+                self.intervals.get(name).cloned().or_else(|| {
                     self.validation
                         .problem(entry.path, "undefined time interval");
-                }
-                name.to_owned()
+                    None
+                })
             })
             .collect()
     }
@@ -211,34 +215,42 @@ impl Serialize for GroupBy {
     }
 }
 
-#[derive(Serialize)]
-pub(super) struct RouteYaml<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    selector: Option<&'a str>,
-    #[serde(rename = "continue", skip_serializing_if = "Option::is_none")]
-    continue_matching: Option<bool>,
-    #[serde(flatten)]
-    options: &'a RouteOptions,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mute_time_intervals: Option<&'a [String]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    active_time_intervals: Option<&'a [String]>,
-    routes: Vec<Self>,
-}
-
-impl<'a> RouteYaml<'a> {
-    pub fn new(route: &'a RouteConfig, root: bool) -> Self {
-        Self {
-            selector: route.selector.as_ref().map(Selector::source),
-            continue_matching: (!root).then_some(route.continue_matching),
-            options: &route.options,
-            mute_time_intervals: (!root).then_some(&route.mute_time_intervals),
-            active_time_intervals: (!root).then_some(&route.active_time_intervals),
-            routes: route
-                .routes
-                .iter()
-                .map(|route| Self::new(route, false))
-                .collect(),
+impl Serialize for RouteConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            #[serde(flatten)]
+            options: &'a RouteOptions,
+            #[serde(flatten)]
+            child: Option<Child<'a>>,
+            routes: &'a [RouteConfig],
         }
+        #[derive(Serialize)]
+        struct Child<'a> {
+            selector: &'a str,
+            #[serde(rename = "continue")]
+            continue_matching: bool,
+            mute_time_intervals: Vec<&'a str>,
+            active_time_intervals: Vec<&'a str>,
+        }
+        View {
+            options: &self.options,
+            routes: &self.routes,
+            child: self.selector.as_ref().map(|s| Child {
+                selector: s.source(),
+                continue_matching: self.continue_matching,
+                mute_time_intervals: self
+                    .mute_time_intervals
+                    .iter()
+                    .map(TimeInterval::name)
+                    .collect(),
+                active_time_intervals: self
+                    .active_time_intervals
+                    .iter()
+                    .map(TimeInterval::name)
+                    .collect(),
+            }),
+        }
+        .serialize(serializer)
     }
 }

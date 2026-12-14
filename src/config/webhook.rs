@@ -1,6 +1,7 @@
 use std::{
     fmt, fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -10,7 +11,6 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use serde::{Serialize, Serializer};
-use url::Url;
 
 use super::{Validation, serialize_duration, yaml::Node};
 
@@ -94,9 +94,13 @@ pub struct TlsConfig {
     #[serde(skip)]
     pub ca_certificates: Vec<CertificateDer<'static>>,
     #[serde(skip)]
-    pub client_certificates: Vec<CertificateDer<'static>>,
-    #[serde(skip)]
-    pub client_key: Option<PrivateKeyDer<'static>>,
+    pub(crate) identity: Option<reqwest::Identity>,
+}
+
+impl TlsConfig {
+    pub(crate) fn use_builtin_roots(&self) -> bool {
+        self.ca_file.is_none()
+    }
 }
 
 impl fmt::Debug for TlsConfig {
@@ -116,9 +120,27 @@ pub enum WebhookValueError {
     Read(std::io::ErrorKind),
     #[error("expected an absolute HTTP or HTTPS URL")]
     InvalidUrl,
+    #[error("invalid webhook authorization header")]
+    InvalidHeader,
 }
 
 impl Authorization {
+    pub(crate) fn header(
+        &self,
+        credentials: &str,
+    ) -> Result<reqwest::header::HeaderValue, WebhookValueError> {
+        use reqwest::header::{HeaderName, HeaderValue};
+        HeaderName::from_bytes(self.scheme.as_bytes())
+            .map_err(|_| WebhookValueError::InvalidHeader)?;
+        if credentials.is_empty() && self.inline_credentials().is_none() {
+            return Err(WebhookValueError::InvalidHeader);
+        }
+        let mut header = HeaderValue::from_str(&format!("{} {credentials}", self.scheme))
+            .map_err(|_| WebhookValueError::InvalidHeader)?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+
     pub(crate) fn inline_credentials(&self) -> Option<&str> {
         match &self.credentials.value {
             SecretValue::Inline(value) => Some(value.expose()),
@@ -128,6 +150,24 @@ impl Authorization {
 }
 
 impl WebhookConfig {
+    // Identify a file by its configured path so it can rotate independently of
+    // the other webhooks. Never put plaintext URLs or paths in history keys.
+    pub(crate) fn source_digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        match &self.url.value {
+            SecretValue::Inline(url) => {
+                digest.update(b"url:");
+                digest.update(url.expose());
+            }
+            SecretValue::File { resolved, .. } => {
+                digest.update(b"file:");
+                digest.update(resolved.as_os_str().as_encoded_bytes());
+            }
+        }
+        digest.finalize().into()
+    }
+
     pub(crate) fn inline_url(&self) -> Option<&str> {
         match &self.url.value {
             SecretValue::Inline(secret) => Some(secret.expose()),
@@ -232,18 +272,9 @@ fn secret_source(
 }
 
 fn validate_url(text: &str) -> Result<(), WebhookValueError> {
-    let has_authority = text
-        .split_once("://")
-        .is_some_and(|(_, tail)| !tail.is_empty() && !tail.starts_with(['/', '?', '#']));
-    if has_authority
-        && !text.contains(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '\\')
-        && Url::parse(text)
-            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
-    {
-        Ok(())
-    } else {
-        Err(WebhookValueError::InvalidUrl)
-    }
+    super::parse_http_url(text)
+        .map(drop)
+        .ok_or(WebhookValueError::InvalidUrl)
 }
 
 pub(super) fn compile(
@@ -259,9 +290,8 @@ pub(super) fn compile(
     }
     let send_resolved = node.boolean("send_resolved", true);
     let max_alerts = node
-        .value
         .get("max_alerts")
-        .and_then(serde_yaml_ng::Value::as_u64)
+        .and_then(|field| field.unsigned())
         .map_or(0, |limit| match usize::try_from(limit) {
             Ok(limit) => limit,
             Err(_) => {
@@ -299,10 +329,17 @@ fn compile_http(node: &Node<'_>, base: &Path, validation: &mut Validation) -> Ht
     let authorization = auth.and_then(|node| {
         let credentials =
             secret_source(&node, "credentials", "credentials_file", base, validation)?;
-        Some(Authorization {
+        let auth = Authorization {
             scheme: node.text("type").unwrap_or("Bearer").to_owned(),
             credentials,
-        })
+        };
+        if auth
+            .header(auth.inline_credentials().unwrap_or("placeholder"))
+            .is_err()
+        {
+            validation.problem(&node.path, "invalid webhook authorization header");
+        }
+        Some(auth)
     });
     let basic_auth = basic.and_then(|node| {
         let password = secret_source(&node, "password", "password_file", base, validation);
@@ -341,16 +378,51 @@ fn compile_tls(node: &Node<'_>, base: &Path, validation: &mut Validation) -> Tls
     }
     let ca_certificates =
         load_tls_file(node, "ca_file", base, certificates, validation).unwrap_or_default();
-    let client_certificates =
-        load_tls_file(node, "cert_file", base, certificates, validation).unwrap_or_default();
-    let client_key = load_tls_file(node, "key_file", base, private_key, validation);
+    let cert = load_tls_file(
+        node,
+        "cert_file",
+        base,
+        |pem| Some((certificates(pem)?, pem.to_vec())),
+        validation,
+    );
+    let key = load_tls_file(
+        node,
+        "key_file",
+        base,
+        |pem| Some((private_key(pem)?, pem.to_vec())),
+        validation,
+    );
+    let identity = cert
+        .zip(key)
+        .and_then(|((chain, mut cert_pem), (key, key_pem))| {
+            // Keep the original PEM for reqwest. The parser above also accepts a
+            // combined certificate and private key file in either order.
+            if rustls::sign::CertifiedKey::new(chain, key)
+                .keys_match()
+                .is_err()
+            {
+                validation.problem(
+                    node.field("key_file"),
+                    "client certificate and key do not match",
+                );
+                return None;
+            }
+            if cert_pem != key_pem {
+                cert_pem.push(b'\n');
+                cert_pem.extend(key_pem);
+            }
+            reqwest::Identity::from_pem(&cert_pem)
+                .map_err(|_| {
+                    validation.problem(node.field("cert_file"), "invalid client identity");
+                })
+                .ok()
+        });
     TlsConfig {
         ca_file: ca_file.map(str::to_owned),
         cert_file: cert_file.map(str::to_owned),
         key_file: key_file.map(str::to_owned),
         ca_certificates,
-        client_certificates,
-        client_key,
+        identity,
         insecure_skip_verify: node.boolean("insecure_skip_verify", false),
     }
 }
@@ -390,12 +462,14 @@ fn certificates(bytes: &[u8]) -> Option<Vec<CertificateDer<'static>>> {
     (!certificates.is_empty()).then_some(certificates)
 }
 
-fn private_key(bytes: &[u8]) -> Option<PrivateKeyDer<'static>> {
+fn private_key(bytes: &[u8]) -> Option<Arc<dyn rustls::sign::SigningKey>> {
     let mut first_key = None;
     for key in PrivateKeyDer::pem_slice_iter(bytes) {
         let key = key.ok()?;
-        any_supported_type(&key).ok()?;
-        first_key.get_or_insert(key);
+        if first_key.is_some() {
+            return None;
+        }
+        first_key = Some(any_supported_type(&key).ok()?);
     }
     first_key
 }

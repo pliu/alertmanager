@@ -45,7 +45,8 @@ impl From<reqwest::Error> for Error {
     }
 }
 
-pub(super) async fn run() -> ExitCode {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(args) => args,
         Err(error) => {

@@ -14,7 +14,7 @@ pub(super) struct Args {
     #[arg(long, global = true, value_enum, default_value = "simple")]
     pub output: Output,
     /// Timeout for each HTTP request
-    #[arg(long, global = true, default_value = "30s", value_parser = parse_duration)]
+    #[arg(long, global = true, default_value = "30s", value_parser = positive_timeout)]
     pub timeout: Duration,
     #[command(subcommand)]
     pub command: Command,
@@ -24,6 +24,14 @@ pub(super) struct Args {
 pub(super) enum Output {
     Simple,
     Json,
+}
+
+fn positive_timeout(value: &str) -> Result<Duration, String> {
+    let duration = parse_duration(value).map_err(|e| e.to_string())?;
+    if duration.is_zero() {
+        return Err("timeout must be positive".into());
+    }
+    Ok(duration)
 }
 
 type Assignment = (String, String);

@@ -28,15 +28,10 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 
 ```rust
 pub struct App {
-    pub alerts: Arc<AlertStore>,
-    pub store: Arc<dyn StateStore>,
-    pub silences: Arc<Silences>,
-    pub clock: Arc<dyn Clock>,
     pub started_at: DateTime<Utc>,
-    /* pipeline: tokio::sync::RwLock<Arc<Pipeline>>, flags */
+    /* runtime, filter cache and maintenance task */
 }
 pub struct Pipeline {
-    pub notifier: Arc<Notifier>,
     pub config: Arc<Config>,
     /* dispatcher, suppression, cached routes */
 }
@@ -46,7 +41,11 @@ impl Pipeline {
     pub fn is_draining(&self) -> bool;
 }
 impl App {
-    /// A copy of the reference; the lock is released at once.
+    pub fn alerts(&self) -> &AlertStore;
+    pub fn store(&self) -> &dyn StateStore;
+    pub fn silences(&self) -> &Silences;
+    pub fn now(&self) -> DateTime<Utc>;
+    /// The publication lock is released before returning the snapshot.
     pub async fn pipeline(&self) -> Arc<Pipeline>;
     /// Alerts as received. The API has validated them and applied the default times.
     pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), IngestError>;
@@ -70,7 +69,7 @@ impl App {
 
 ### Ingestion
 
-A mutation lock orders ingestion, maintenance and pipeline handoff. The pipeline computes a routing plan for each distinct fingerprint and checks group capacity before writing any alerts. It keeps the latest revision per fingerprint, observes all sources for inhibition, then publishes the batch to the dispatcher. The API reuses these routes until garbage collection or reload.
+The lifecycle lock serializes reload and shutdown. A mutation lock orders ingestion, collection of expired alerts and pipeline handoff. Persistent purge uses the store writer independently. The publication lock protects snapshots during batch publication and the final pipeline swap. Reads remain available while old HTTP requests drain. The pipeline computes a routing plan for each distinct fingerprint and checks group capacity before writing any alerts. It keeps the latest revision per fingerprint, observes all sources for inhibition, then publishes the batch to the dispatcher. The API reuses these routes until garbage collection or reload. At capacity, ingestion can discard an already settled resolution before retrying admission. Unknown resolutions still require capacity.
 
 ### Reload
 
@@ -85,7 +84,7 @@ sequenceDiagram
   R->>N: build
   R->>R: pause mutations, keep old pipeline readable
   R->>O: stop, up to 5 s grace
-  O-->>R: alerts held by groups
+  O-->>R: pending membership and deadlines by group
   R->>N: add alerts
   R->>R: swap under publication lock, resume mutations
 ```
@@ -93,6 +92,8 @@ sequenceDiagram
 - Everything that can fail, including the creation of the HTTP clients, happens before the old pipeline is stopped. A failure to create a client is reported as a `Problem` of its webhook. If anything fails, the old pipeline continues, the problems are logged, and the metric for the last reload is set to 0.
 - The new pipeline gets all firing alerts from the alert store, plus the alerts that the old groups still held. The second part has resolved alerts whose notification is still pending. If an alert is in both, the higher `revision` is used.
 - For the same group and receiver, the dispatcher preserves the running interval deadline when the interval is unchanged. During the initial wait it takes the earlier of the saved and fresh deadlines. Repeated reloads cannot indefinitely delay the first delivery. The server rejects a reload if the new group limit cannot accommodate existing alerts.
+- Preflight and handoff count an ended alert only in groups that still hold it. A grace interruption makes the group due immediately. Added delivery targets trigger an early evaluation and existing integrations keep their history. The inhibitor only receives live sources.
+- Shutdown prevents an in-progress reload from publishing a new pipeline after drain.
 - Flags cannot be reloaded.
 
 ### Periodic work
@@ -122,6 +123,7 @@ Each `App` owns its registry and selector diagnostics. Reloads reuse both.
 | `alertmanager_silences` | Gauge | `state`: `pending`, `active`, `expired` |
 | `alertmanager_dispatcher_aggregation_groups` | Gauge | |
 | `alertmanager_notifications_total` | Counter | `integration`: `webhook`; `receiver` |
+| `alertmanager_notification_queue_seconds` | Histogram | `receiver` |
 | `alertmanager_notifications_failed_total` | Counter | `integration`, `receiver` |
 | `alertmanager_notification_latency_seconds` | Histogram | `integration` |
 | `alertmanager_selector_errors_total` | Counter | `kind`: `route`, `silence`, `inhibit_rule` |
@@ -129,4 +131,4 @@ Each `App` owns its registry and selector diagnostics. Reloads reuse both.
 | `alertmanager_config_last_reload_success_timestamp_seconds` | Gauge | |
 | `alertmanager_build_info` | Gauge, always 1 | `version`, `revision` |
 
-Gauges for alerts, silences and groups are computed when metrics are requested. `notifications_total` counts deliveries that were tried, once each regardless of retries. `notifications_failed_total` counts those that finally failed.
+Gauges for alerts, silences and groups are computed when metrics are requested. `notifications_total` counts started deliveries, including those queued for an HTTP slot, once each regardless of retries. `notifications_failed_total` counts those that finally failed.

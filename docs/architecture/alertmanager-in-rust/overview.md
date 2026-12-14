@@ -51,7 +51,7 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 | [notify](modules/notify.md) | Muting, deduplication, webhook delivery and retries |
 | [api](modules/api.md) | HTTP API |
 | [ui](modules/ui.md) | Web UI, static files in `ui/` embedded in the server binary |
-| [cli](modules/cli.md) | The `amtool` binary, `src/bin/amtool.rs` |
+| [cli](modules/cli.md) | The `amtool` binary, `src/bin/amtool/main.rs` |
 | [server](modules/server.md) | The `alertmanager` binary: startup, reload, shutdown, metrics |
 
 Main dependencies:

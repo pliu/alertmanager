@@ -75,10 +75,11 @@ impl<'a> WebhookMessage<'a> {
         };
         ordered.truncate(ordered.len() - truncated_alerts);
 
-        ordered.sort_by_key(|(status, _)| *status);
-        let status = ordered
-            .first()
-            .map_or(Status::Resolved, |(status, _)| *status);
+        let status = if ordered.iter().any(|(status, _)| *status == Status::Firing) {
+            Status::Firing
+        } else {
+            Status::Resolved
+        };
         let mut common_labels = BTreeMap::new();
         let mut common_annotations = BTreeMap::new();
         if let Some(((_, first), rest)) = ordered.split_first() {

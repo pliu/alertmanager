@@ -155,11 +155,11 @@ async fn reload_keeps_pending_resolved_notification() {
     assert_eq!(body["receiver"], "db");
     assert_eq!(body["externalURL"], EXTERNAL_URL);
     assert_eq!(body["alerts"][0]["labels"]["alertname"], "DatabaseDown");
-    wait_for_notification_record(&*server.app.store).await;
+    wait_for_notification_record(server.app.store()).await;
 
     alert.ends_at = Utc::now() - TimeDelta::seconds(1);
     server.app.ingest(vec![alert]).await.unwrap();
-    assert!(server.app.alerts.firing(Utc::now()).is_empty());
+    assert!(server.app.alerts().firing(Utc::now()).is_empty());
     server.app.reload().await.unwrap();
 
     let body = server.deliver().await;
@@ -187,7 +187,7 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
         .await
         .unwrap();
     assert_eq!(server.deliver().await["status"], "firing");
-    wait_for_notification_record(&*server.app.store).await;
+    wait_for_notification_record(server.app.store()).await;
 
     let original = server.app.pipeline().await;
     for header in [
@@ -277,7 +277,7 @@ async fn reload_reports_client_creation_failure_at_named_webhook() {
         "  - url: {url}\n    http_config:\n      tls_config:\n        cert_file: client.crt\n        key_file: client.key\n"
     ));
     std::fs::write(&server.config_file, config).unwrap();
-    assert!(config::load(&server.config_file).is_ok());
+    assert!(config::load(&server.config_file).is_err());
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_amtool"))
         .arg("check-config")
         .arg(&server.config_file)
@@ -300,7 +300,7 @@ async fn reload_reports_client_creation_failure_at_named_webhook() {
     let body = response.text().await.unwrap();
     assert_eq!(body.lines().count(), 1);
     assert!(
-        body.starts_with(r#"receivers["db"].webhook_configs[1]: "#),
+        body.starts_with("receivers[0].webhook_configs[1].http_config.tls_config.key_file: "),
         "{body}"
     );
     assert!(Arc::ptr_eq(&original, &server.app.pipeline().await));
@@ -416,10 +416,10 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
     resolved.ends_at = now;
     let fingerprint = resolved.labels.fingerprint();
     app.ingest(vec![resolved]).await.unwrap();
-    assert!(app.alerts.get(fingerprint).is_some());
+    assert!(app.alerts().get(fingerprint).is_some());
 
     sleep(Duration::from_secs(61)).await;
-    assert!(app.alerts.get(fingerprint).is_none());
+    assert!(app.alerts().get(fingerprint).is_none());
     assert!(store.notification(&record.key).is_some());
 
     sleep(Duration::from_secs(14 * 60)).await;
@@ -446,7 +446,7 @@ async fn concurrent_ingestion_publishes_the_last_store_revision() {
     }
     let current = server
         .app
-        .alerts
+        .alerts()
         .get(firing_alert("Race").labels.fingerprint())
         .unwrap();
     let groups = server.app.pipeline().await.groups();
@@ -481,4 +481,158 @@ async fn lowering_group_capacity_preserves_the_live_pipeline_on_rejection() {
     assert_eq!(delivered[0]["groupLabels"]["alertname"], "A");
     assert_eq!(delivered[1]["groupLabels"]["alertname"], "B");
     server.app.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_dead_source_after_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("am.yml");
+    std::fs::write(&file,"route: {receiver: db, group_wait: 3m}\nreceivers: [{name: db}]\ninhibit_rules:\n  - selector: 'source.labels.alertname == \"Source\" && target.labels.alertname == \"Target\"'\n").unwrap();
+    let now = DateTime::UNIX_EPOCH;
+    let app = App::new(
+        file.clone(),
+        config::load(&file).unwrap(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(TokioClock::new(now)),
+        Url::parse(EXTERNAL_URL).unwrap(),
+        Duration::from_secs(3600),
+    )
+    .unwrap();
+    let mut alert = firing_alert("Source");
+    alert.starts_at = now - TimeDelta::seconds(1);
+    alert.ends_at = now;
+    let fp = alert.labels.fingerprint();
+    app.ingest(vec![alert]).await.unwrap();
+    let weak = Arc::downgrade(&app.alerts().get(fp).unwrap());
+    sleep(Duration::from_secs(61)).await;
+    assert!(app.alerts().get(fp).is_none());
+    assert_eq!(app.pipeline().await.group_count(), 1);
+    app.reload().await.unwrap();
+    sleep(Duration::from_secs(300)).await;
+    assert_eq!(app.pipeline().await.group_count(), 0);
+    assert!(
+        weak.upgrade().is_none(),
+        "resolved source retained after dispatcher and store released it"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_during_drain_never_installs_replacement() {
+    let gate = Arc::new(Notify::new());
+    let mut server = TestApp::start_with_delivery_gate(Some(gate.clone())).await;
+    let original = server.app.pipeline().await;
+    server.app.ingest(vec![firing_alert("A")]).await.unwrap();
+    server.deliver().await;
+    let app = server.app.clone();
+    let reload = tokio::spawn(async move { app.reload().await });
+    timeout(TEST_TIMEOUT, async {
+        while !original.is_draining() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    server.app.begin_shutdown();
+    gate.notify_one();
+    assert!(reload.await.unwrap().is_err());
+    assert!(Arc::ptr_eq(&original, &server.app.pipeline().await));
+    server.app.shutdown().await;
+}
+
+#[tokio::test]
+async fn additional_integration_is_due_before_next_group_interval() {
+    let mut server = TestApp::start().await;
+    server.app.ingest(vec![firing_alert("A")]).await.unwrap();
+    server.deliver().await;
+    wait_for_notification_record(server.app.store()).await;
+    // Even two identical URLs are independent integrations.
+    let url = &server.webhook.url;
+    std::fs::write(
+        &server.config_file,
+        format!("{}  - url: {url}\n", yaml(url)),
+    )
+    .unwrap();
+    server.app.reload().await.unwrap();
+    assert_eq!(server.deliver().await["status"], "firing");
+    server.app.shutdown().await;
+    assert_eq!(server.app.store().snapshot().len(), 2);
+    assert!(server.deliveries.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_preserves_only_the_pending_branch_at_capacity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("am.yml");
+    std::fs::write(
+        &file,
+        r#"
+global: {max_groups: 2}
+route:
+  receiver: main
+  group_by: [alertname]
+  group_wait: 0s
+  group_interval: 1s
+  routes:
+    - {receiver: fast, selector: 'true', continue: true}
+    - {receiver: slow, selector: 'labels.alertname == "A"', group_interval: 1h}
+receivers: [{name: main}, {name: fast}, {name: slow}]
+"#,
+    )
+    .unwrap();
+    let now = Utc::now();
+    let app = App::new(
+        file.clone(),
+        config::load(&file).unwrap(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(TokioClock::new(now)),
+        Url::parse(EXTERNAL_URL).unwrap(),
+        Duration::from_secs(3600),
+    )
+    .unwrap();
+    let mut a = firing_alert("A");
+    app.ingest(vec![a.clone()]).await.unwrap();
+    sleep(Duration::from_secs(2)).await;
+    a.ends_at = now;
+    app.ingest(vec![a.clone()]).await.unwrap();
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(app.pipeline().await.group_count(), 1);
+    app.ingest(vec![firing_alert("B")]).await.unwrap();
+    app.reload().await.unwrap();
+    let groups = app.pipeline().await.groups();
+    assert_eq!(groups.len(), 2);
+    assert!(
+        groups
+            .iter()
+            .all(|g| g.labels["alertname"] != "A" || g.route.receiver == "slow")
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replayed_resolution_does_not_displace_a_live_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("am.yml");
+    std::fs::write(&file,"global: {max_groups: 1}\nroute: {receiver: main, group_by: [alertname], group_wait: 0s, group_interval: 1s}\nreceivers: [{name: main}]").unwrap();
+    let now = Utc::now();
+    let app = App::new(
+        file.clone(),
+        config::load(&file).unwrap(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(TokioClock::new(now)),
+        Url::parse(EXTERNAL_URL).unwrap(),
+        Duration::from_secs(3600),
+    )
+    .unwrap();
+    let mut old = firing_alert("old");
+    old.ends_at = now;
+    app.ingest(vec![old.clone()]).await.unwrap();
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(app.pipeline().await.group_count(), 0);
+    let live = firing_alert("live");
+    app.ingest(vec![live.clone()]).await.unwrap();
+    app.ingest(vec![live.clone(), old]).await.unwrap();
+    let mut unknown = firing_alert("unknown");
+    unknown.ends_at = now;
+    assert!(app.ingest(vec![live, unknown]).await.is_err());
+    app.shutdown().await;
 }

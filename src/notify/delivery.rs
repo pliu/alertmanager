@@ -2,11 +2,10 @@ use std::sync::Arc;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use reqwest::{
-    Certificate, Client, Identity, RequestBuilder, StatusCode,
+    Certificate, Client, RequestBuilder, StatusCode,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
     redirect, retry,
 };
-use rustls::pki_types::PrivateKeyDer;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -21,6 +20,8 @@ pub(super) fn client(webhook: &WebhookConfig) -> Result<Client, reqwest::Error> 
     // reqwest discovers proxies from the environment by default.
     let mut builder = Client::builder()
         .use_rustls_tls()
+        // A configured CA bundle is the complete trust store for this endpoint.
+        .tls_built_in_root_certs(tls.use_builtin_roots())
         .redirect(redirect::Policy::none())
         .retry(retry::never())
         .timeout(webhook.timeout)
@@ -29,24 +30,10 @@ pub(super) fn client(webhook: &WebhookConfig) -> Result<Client, reqwest::Error> 
     for certificate in &tls.ca_certificates {
         builder = builder.add_root_certificate(Certificate::from_der(certificate.as_ref())?);
     }
-    if let Some(key) = &tls.client_key {
-        let label = match key {
-            PrivateKeyDer::Pkcs1(_) => "RSA PRIVATE KEY",
-            PrivateKeyDer::Sec1(_) => "EC PRIVATE KEY",
-            _ => "PRIVATE KEY",
-        };
-        let mut pem = encode_pem(label, key.secret_der());
-        for certificate in &tls.client_certificates {
-            pem.push_str(&encode_pem("CERTIFICATE", certificate.as_ref()));
-        }
-        builder = builder.identity(Identity::from_pem(pem.as_bytes())?);
+    if let Some(identity) = &tls.identity {
+        builder = builder.identity(identity.clone());
     }
     builder.build()
-}
-
-fn encode_pem(label: &str, der: &[u8]) -> String {
-    let body = BASE64_STANDARD.encode(der);
-    format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
 }
 
 pub(super) struct AttemptFailure {
@@ -76,21 +63,16 @@ pub(super) fn destination(url: &str) -> [u8; 32] {
 }
 
 pub(super) struct Webhook {
+    pub integration: String,
     pub config: Arc<WebhookConfig>,
     client: Client,
 }
 
 impl Webhook {
-    pub fn new(config: &Arc<WebhookConfig>) -> Result<Self, String> {
-        if let Some(auth) = &config.http_config.authorization {
-            header(
-                &auth.scheme,
-                auth.inline_credentials().unwrap_or("placeholder"),
-            )
-            .map_err(|err| err.reason)?;
-        }
+    pub fn new(config: &Arc<WebhookConfig>, integration: String) -> Result<Self, String> {
         let client = client(config).map_err(|err| err.without_url().to_string())?;
         Ok(Self {
+            integration,
             config: config.clone(),
             client,
         })
@@ -122,15 +104,6 @@ impl Webhook {
     }
 }
 
-fn header(scheme: &str, credentials: &str) -> Result<HeaderValue, AttemptFailure> {
-    let invalid = || AttemptFailure::local(false, "invalid webhook authorization header");
-    reqwest::header::HeaderName::from_bytes(scheme.as_bytes()).map_err(|_| invalid())?;
-    let mut value =
-        HeaderValue::from_str(&format!("{scheme} {credentials}")).map_err(|_| invalid())?;
-    value.set_sensitive(true);
-    Ok(value)
-}
-
 fn prepare(
     client: &Client,
     webhook: &WebhookConfig,
@@ -140,13 +113,16 @@ fn prepare(
     let value = if let Some(auth) = &webhook.http_config.authorization
         && let Some(credentials) = webhook.read_credentials()?
     {
-        header(&auth.scheme, credentials.expose())?
+        auth.header(credentials.expose())?
     } else if let Some(auth) = &webhook.http_config.basic_auth
         && let Some(password) = webhook.read_password()?
     {
         let credentials =
             BASE64_STANDARD.encode(format!("{}:{}", auth.username, password.expose()));
-        header("Basic", &credentials)?
+        let mut value = HeaderValue::from_str(&format!("Basic {credentials}"))
+            .expect("base64 is valid header text");
+        value.set_sensitive(true);
+        value
     } else {
         return Ok(request);
     };
