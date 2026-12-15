@@ -60,6 +60,17 @@ impl TestApp {
     }
 
     async fn start_with_delivery_gate(gate: Option<Arc<Notify>>) -> Self {
+        Self::configured(gate, |file, url| {
+            std::fs::write(file, yaml(url)).unwrap();
+            config::load(file).unwrap()
+        })
+        .await
+    }
+
+    async fn configured(
+        gate: Option<Arc<Notify>>,
+        configure: impl FnOnce(&std::path::Path, &str) -> config::Config,
+    ) -> Self {
         let (sender, deliveries) = mpsc::unbounded_channel();
         let webhook = HttpServer::start(Router::new().route(
             "/",
@@ -79,11 +90,11 @@ impl TestApp {
 
         let dir = tempfile::tempdir().unwrap();
         let config_file = dir.path().join("alertmanager.yml");
-        std::fs::write(&config_file, yaml(&webhook.url)).unwrap();
+        let config = configure(&config_file, &webhook.url);
         let app = Arc::new(
             App::new(
                 config_file.clone(),
-                config::load(&config_file).unwrap(),
+                config,
                 Arc::new(MemoryStore::new()),
                 Arc::new(SystemClock),
                 Url::parse(EXTERNAL_URL).unwrap(),
@@ -756,4 +767,90 @@ async fn replayed_resolution_does_not_displace_a_live_refresh() {
     unknown.ends_at = now;
     assert!(app.ingest(vec![live, unknown]).await.is_err());
     app.shutdown().await;
+}
+
+// A single stored revision fans out to two groups even when they share a client.
+#[tokio::test]
+async fn two_teams_share_one_receiver_but_keep_independent_delivery_history() {
+    use alertmanager::store::Record;
+    let mut recorder = TestApp::configured(None, |main, url| {
+        std::fs::write(
+            main,
+            format!(
+                r#"teams_dir: teams
+global: {{max_groups: 2}}
+route: {{receiver: fallback, group_by: [alertname], group_wait: 0s, group_interval: 200ms}}
+receivers:
+  - name: fallback
+  - name: log
+    webhook_configs: [{{url: {}, send_resolved: true}}]
+"#,
+                url
+            ),
+        )
+        .unwrap();
+        for (team, interval) in [("db", "150ms"), ("ops", "1s")] {
+            let dir = main.parent().unwrap().join("teams").join(team);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("alertmanager.yml"),
+                format!(
+                    r#"
+route:
+  group_interval: {interval}
+  routes: [{{selector: 'true', receiver: shared/log}}]
+"#
+                ),
+            )
+            .unwrap();
+        }
+        config::load_teams(main).unwrap()
+    })
+    .await;
+    let app = recorder.app.clone();
+    let mut a = firing_alert("A");
+    assert!(
+        app.ingest(vec![a.clone(), firing_alert("B")])
+            .await
+            .is_err()
+    );
+    assert!(app.alerts().fingerprints().is_empty());
+    assert_eq!(app.pipeline().await.group_count(), 0);
+    app.ingest(vec![a.clone()]).await.unwrap();
+    assert_eq!(app.alerts().fingerprints().len(), 1);
+    let groups = app.pipeline().await.groups();
+    assert_eq!(groups.len(), 2);
+    assert!(Arc::ptr_eq(&groups[0].alerts[0], &groups[1].alerts[0]));
+    assert_ne!(
+        groups[0].route.group_interval,
+        groups[1].route.group_interval
+    );
+    for status in ["firing", "resolved"] {
+        if status == "resolved" {
+            a.ends_at = Utc::now();
+            app.ingest(vec![a.clone()]).await.unwrap();
+        }
+        let mut keys = groups
+            .iter()
+            .map(|g| g.key.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for _ in 0..2 {
+            let body = recorder.deliver().await;
+            assert_eq!(body["status"], status);
+            assert_eq!(body["receiver"], "shared/log");
+            if status == "resolved" && keys.len() == 2 {
+                assert!(body["groupKey"].as_str().unwrap().starts_with("team/db/"));
+            }
+            assert!(keys.remove(body["groupKey"].as_str().unwrap()));
+        }
+    }
+    app.shutdown().await;
+    let records = app.store().snapshot();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|r| matches!(r,Record::Notification(n) if n.firing.is_empty()))
+    );
+    assert!(recorder.deliveries.try_recv().is_err());
 }

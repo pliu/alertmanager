@@ -429,3 +429,76 @@ async fn application_registries_do_not_share_alert_counters() {
     assert_eq!(Scrape::get(&first).await.samples[name], 1.0);
     assert_eq!(Scrape::get(&second).await.samples[name], 0.0);
 }
+
+#[tokio::test]
+async fn staged_multi_team_match_consumes_one_buffer_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alertmanager.yml");
+    fs::write(&path, "teams_dir: teams\nglobal: {max_reload_buffer_alerts: 1}\nroute: {receiver: local}\nreceivers: [{name: local}]\ninhibit_rules:\n- selector: 'int(source.labels.port) > 0 && target.labels.alertname == \"unused\"'").unwrap();
+    for id in ["one", "two"] {
+        let folder = dir.path().join("teams").join(id);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("alertmanager.yml"),
+            "route: {routes: [{selector: 'true', receiver: shared/local}]}",
+        )
+        .unwrap();
+    }
+    let app = Arc::new(
+        App::new(
+            path.clone(),
+            config::load_teams(&path).unwrap(),
+            Arc::new(MemoryStore::new()),
+            Arc::new(TestClock::default()),
+            "http://localhost".parse().unwrap(),
+            RETENTION,
+        )
+        .unwrap(),
+    );
+    let staged = app
+        .runtime
+        .resources
+        .build(config::load_teams(&path).unwrap())
+        .unwrap();
+    app.runtime
+        .stage(app.pipeline().await.as_ref(), &staged)
+        .unwrap();
+    app.runtime.pipelines.write().await.staged = Some(super::StagedPipeline {
+        pipeline: staged.clone(),
+        buffered: Default::default(),
+    });
+    let router = server::routes(app.clone());
+    for (name, code) in [("a", 200), ("a", 200), ("b", 503)] {
+        let response = request(
+            &router,
+            Method::POST,
+            "/api/v2/alerts",
+            Some("application/json"),
+            serde_json::json!([{"labels":{"alertname":name}}]).to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), code);
+    }
+    // An invalid port exercises the source selector once per successful
+    // submission, irrespective of the number of matching teams.
+    let samples = Scrape::get(&router).await.samples;
+    assert_eq!(
+        samples[r#"selector_errors_total{kind="inhibit_rule"}"#],
+        2.0
+    );
+    assert_eq!(
+        app.runtime
+            .pipelines
+            .read()
+            .await
+            .staged
+            .as_ref()
+            .unwrap()
+            .buffered
+            .len(),
+        1
+    );
+    assert_eq!(staged.group_count(), 2);
+    assert_eq!(app.alerts().fingerprints().len(), 1);
+    app.shutdown().await;
+}
