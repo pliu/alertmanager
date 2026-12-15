@@ -79,9 +79,11 @@ async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
 }
 
 async fn status(State(app): State<Arc<App>>) -> Json<Value> {
-    let pipeline = app.read_pipeline(Arc::clone).await;
-    let config =
-        json!({"original":pipeline.config.to_redacted_yaml(), "teams":pipeline.config.report});
+    let (active, rejection) = app.config_status().await;
+    let mut config = json!({"original":active.to_redacted_yaml(), "teams":active.report});
+    if let Some(errors) = rejection {
+        config["rejectedReloadErrors"] = json!(errors);
+    }
     Json(json!({
         "cluster": { "status": "disabled" },
         "versionInfo": {

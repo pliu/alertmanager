@@ -145,10 +145,16 @@ impl Silences {
         let inner = self.inner.clone();
         finish_change(async move {
             let _guard = inner.writer.lock().await;
-            let silence = inner.store.silence(id).ok_or(SilenceError::NotFound)?;
-            inner
-                .end(&silence, truncate_to_millis(inner.clock.now()))
-                .await
+            let now = truncate_to_millis(inner.clock.now());
+            if inner
+                .store
+                .expire_silence(id, now, inner.expires_at(now)?)
+                .await?
+            {
+                Ok(())
+            } else {
+                Err(SilenceError::NotFound)
+            }
         })
         .await
     }
@@ -337,7 +343,7 @@ impl Inner {
         let ended = previous
             .as_ref()
             .filter(|old| old.id != id)
-            .map(|old| self.ended(old, now))
+            .map(|old| self.expires_at(now).map(|expiry| old.ended(now, expiry)))
             .transpose()?;
         let editing = previous.is_some();
         if !self.store.commit_silence(previous, ended, new, now).await? {
@@ -349,22 +355,6 @@ impl Inner {
         Ok(id)
     }
 
-    async fn end(&self, old: &Silence, now: DateTime<Utc>) -> Result<(), SilenceError> {
-        if state(old, now) == SilenceState::Expired {
-            return Ok(());
-        }
-        self.write(self.ended(old, now)?, now).await
-    }
-
-    fn ended(&self, old: &Silence, now: DateTime<Utc>) -> Result<Silence, SilenceError> {
-        let mut silence = old.clone();
-        silence.starts_at = silence.starts_at.min(now);
-        silence.ends_at = now;
-        silence.updated_at = next_updated_at(now, Some(old.updated_at));
-        silence.expires_at = self.expires_at(now)?;
-        Ok(silence)
-    }
-
     fn expires_at(&self, ends_at: DateTime<Utc>) -> Result<DateTime<Utc>, SilenceError> {
         let expires_at = TimeDelta::from_std(self.retention)
             .ok()
@@ -374,12 +364,5 @@ impl Inner {
             SilenceError::Invalid(format!("expires_at after adding retention: {error}"))
         })?;
         Ok(expires_at)
-    }
-
-    async fn write(&self, silence: Silence, now: DateTime<Utc>) -> Result<(), SilenceError> {
-        if !self.store.write_silence(silence, now).await? {
-            return Err(StoreError::Io("silence write was rejected by the store".into()).into());
-        }
-        Ok(())
     }
 }

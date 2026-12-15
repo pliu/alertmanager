@@ -131,6 +131,7 @@ Each `App` owns its registry and selector diagnostics. Reloads reuse both.
 | `alertmanager_alerts_invalid_total` | Counter | |
 | `alertmanager_silences` | Gauge | `state`: `pending`, `active`, `expired` |
 | `alertmanager_dispatcher_aggregation_groups` | Gauge | |
+| `alertmanager_webhook_url_lookup_errors_total` | Counter | `receiver` |
 | `alertmanager_notifications_total` | Counter | `integration`: `webhook`; `receiver` |
 | `alertmanager_notification_queue_seconds` | Histogram | `receiver` |
 | `alertmanager_notifications_failed_total` | Counter | `integration`, `receiver` |
@@ -140,4 +141,4 @@ Each `App` owns its registry and selector diagnostics. Reloads reuse both.
 | `alertmanager_config_last_reload_success_timestamp_seconds` | Gauge | |
 | `alertmanager_build_info` | Gauge, always 1 | `version`, `revision` |
 
-Gauges for alerts, silences and groups are computed when metrics are requested. `notifications_total` counts started deliveries, including those queued for an HTTP slot, once each regardless of retries. `notifications_failed_total` counts those that finally failed.
+Gauges for alerts, silences and groups are computed when metrics are requested. `notifications_total` counts started deliveries, including those queued for an HTTP slot, once each regardless of retries. `notifications_failed_total` counts those that finally failed. A URL lookup error increments the lookup counter on each attempt. A lookup that recovers and skips delivery does not increment either delivery counter.

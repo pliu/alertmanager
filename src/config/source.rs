@@ -1,6 +1,5 @@
 //! Discover each team independently. A failed directory scan is fatal,
-//! as is an unaddressable team name,
-//! whereas a missing file in a listed directory is a team-local error.
+//! while invalid names are reported separately from addressable teams.
 use super::{ConfigError, Problem, TeamId};
 use std::{
     collections::BTreeMap,
@@ -29,7 +28,12 @@ impl Source {
     }
 }
 
-pub fn discover(base: &Path, directory: &str) -> Result<BTreeMap<TeamId, Source>, ConfigError> {
+pub struct Discovery {
+    pub teams: BTreeMap<TeamId, Source>,
+    pub invalid_names: Vec<Problem>,
+}
+
+pub fn discover(base: &Path, directory: &str) -> Result<Discovery, ConfigError> {
     if directory.trim().is_empty() {
         return Err(Problem::new("teams_dir", "expected a nonempty directory path").into());
     }
@@ -41,6 +45,7 @@ pub fn discover(base: &Path, directory: &str) -> Result<BTreeMap<TeamId, Source>
         )
     };
     let mut teams = BTreeMap::new();
+    let mut invalid_names = Vec::new();
     for entry in fs::read_dir(&root).map_err(scan_error)? {
         let entry = entry.map_err(scan_error)?;
         let name = entry.file_name();
@@ -62,17 +67,29 @@ pub fn discover(base: &Path, directory: &str) -> Result<BTreeMap<TeamId, Source>
             )
             .into());
         }
-        let name = name
+        let id = match name
             .to_str()
-            .ok_or_else(|| Problem::new("teams_dir", "team directory name is not UTF-8"))?;
-        let id = TeamId::parse(name)
-            .map_err(|msg| Problem::new("teams_dir", format!("{name:?}: {msg}")))?;
+            .ok_or("team directory name is not UTF-8")
+            .and_then(TeamId::parse)
+        {
+            Ok(id) => id,
+            Err(msg) => {
+                invalid_names.push(Problem::new("teams_dir", format!("{name:?}: {msg}")));
+                continue;
+            }
+        };
         teams.insert(id, Source::read(entry.path().join("alertmanager.yml")));
     }
     if teams.is_empty() {
-        return Err(Problem::new("teams_dir", "no team directories found").into());
+        invalid_names.push(Problem::new("teams_dir", "no team directories found"));
+        return Err(ConfigError {
+            problems: invalid_names,
+        });
     }
-    Ok(teams)
+    Ok(Discovery {
+        teams,
+        invalid_names,
+    })
 }
 
 #[cfg(test)]
@@ -83,7 +100,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path();
         let dir = base.join("teams");
-        let scan = || discover(base, "teams");
+        let scan = || discover(base, "teams").map(|scan| scan.teams);
         assert!(
             discover(base, " ")
                 .err()
@@ -159,6 +176,10 @@ mod tests {
             assert_eq!(scan().unwrap().len(), 3);
         }
         fs::create_dir(dir.join("shared")).unwrap();
-        assert!(scan().err().unwrap().to_string().contains("shared"));
+        assert!(
+            discover(base, "teams").unwrap().invalid_names[0]
+                .to_string()
+                .contains("shared")
+        );
     }
 }

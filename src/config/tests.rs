@@ -4,7 +4,11 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde_yaml_ng::Value;
 use tempfile::tempdir;
 
-use super::parse_fragment as parse;
+fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
+    let mut config = general_fixture(yaml, base)?;
+    teams::unused(&mut config);
+    Ok(config)
+}
 use super::*;
 
 const BASIC: &str = "route: {receiver: default}\nreceivers: [{name: default}]\n";
@@ -113,7 +117,7 @@ fn defaults_and_warnings() {
     assert_eq!(minimal.route.repeat_interval, Duration::from_secs(14_400));
     assert!(!minimal.route.continue_matching);
     assert!(minimal.route.selector.is_none());
-    assert!(minimal.receivers["default"].webhooks.is_empty());
+    assert!(minimal.receivers["shared/default"].webhooks.is_empty());
     assert!(minimal.inhibit_rules.is_empty());
     assert!(minimal.time_intervals.is_empty());
     assert!(minimal.warnings.is_empty());
@@ -135,7 +139,7 @@ time_intervals:
     time_intervals: [{times: [{start_time: "00:00", end_time: "00:01"}]}]
 "#,
     );
-    let webhook = &config.receivers["default"].webhooks[0];
+    let webhook = &config.receivers["shared/default"].webhooks[0];
     assert!(webhook.send_resolved);
     assert_eq!(webhook.max_alerts, 0);
     assert_eq!(webhook.timeout, Duration::from_secs(10));
@@ -166,7 +170,7 @@ time_intervals:
 
 #[test]
 fn inherits_only_the_route_settings_that_can_be_inherited() {
-    let config = config(
+    let mut config = config(
         r#"
 route:
   receiver: default
@@ -174,9 +178,16 @@ route:
   group_wait: 7s
   group_interval: 2m
   repeat_interval: 1h
+receivers: [{name: default}, {name: other}]
+time_intervals: [{name: weekends, time_intervals: [{}]}]
+"#,
+    );
+    add_test_team(
+        &mut config,
+        r#"route:
   routes:
     - selector: 'true'
-      receiver: other
+      receiver: shared/other
       continue: true
       group_wait: 0
       mute_time_intervals: [weekends]
@@ -187,11 +198,10 @@ route:
           group_interval: 8m
           routes:
             - selector: 'true'
-receivers: [{name: default}, {name: other}]
-time_intervals: [{name: weekends, time_intervals: [{}]}]
 "#,
-    );
-    let root = &config.route;
+    )
+    .unwrap();
+    let root = &config.teams.values().next().unwrap().root;
     let child = &root.routes[0];
     let grandchild = &child.routes[0];
     let great_grandchild = &grandchild.routes[0];
@@ -215,7 +225,7 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
     );
     assert!(child.continue_matching);
     for descendant in [grandchild, great_grandchild] {
-        assert_eq!(descendant.receiver, "other");
+        assert_eq!(descendant.receiver, "shared/other");
         assert_eq!(descendant.group_by, GroupBy::Labels(BTreeSet::new()));
         assert_eq!(descendant.group_wait, Duration::ZERO);
         assert_eq!(descendant.group_interval, Duration::from_secs(480));
@@ -227,8 +237,11 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
 
     let effective = config.to_redacted_yaml();
     let yaml: Value = serde_yaml_ng::from_str(&effective).unwrap();
-    let effective_grandchild = &yaml["route"]["routes"][0]["routes"][0];
-    assert_eq!(effective_grandchild["receiver"].as_str(), Some("other"));
+    let effective_grandchild = &yaml["teams"]["test"]["routes"][0]["routes"][0];
+    assert_eq!(
+        effective_grandchild["receiver"].as_str(),
+        Some("shared/other")
+    );
     assert_eq!(effective_grandchild["group_wait"].as_str(), Some("0s"));
     assert_eq!(effective_grandchild["group_interval"].as_str(), Some("8m"));
     assert_eq!(effective_grandchild["repeat_interval"].as_str(), Some("1h"));
@@ -240,7 +253,6 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
             .is_empty()
     );
     assert!(yaml["route"].get("continue").is_none());
-    parse(&effective, Path::new(".")).unwrap();
 }
 
 #[test]
@@ -289,7 +301,6 @@ route:
   continue: false
   mute_time_intervals: []
   active_time_intervals: []
-  routes: [{}]
 receivers: [{}]
 inhibit_rules: [{}]
 time_intervals: [{}]
@@ -301,7 +312,6 @@ time_intervals: [{}]
             "route.mute_time_intervals",
             "route.active_time_intervals",
             "route.receiver",
-            "route.routes[0].selector",
             "receivers[0].name",
             "inhibit_rules[0].selector",
             "time_intervals[0].name",
@@ -312,23 +322,30 @@ time_intervals: [{}]
 
 #[test]
 fn collects_unrelated_errors_with_indexed_paths() {
-    let error = errors(
+    let error = add_test_team(
+        &mut config(BASIC),
         r#"
-global: {resolve_timeout: 0}
 route:
-  receiver: default
   routes:
-    - selector: 'true'
+    - {selector: 'true', receiver: shared/default}
     - selector: 'labels.team == "db"'
+      receiver: shared/default
       mute_time_intervals: [missing]
-    - selector: 'labels.team =='
-receivers: [{name: default}]
+    - {selector: 'labels.team ==', receiver: shared/default}
+    - {receiver: shared/default}
+    - selector: 'true'
+      receiver: shared/default
+      active_time_intervals: [missing]
+      group_wait: wrong
 "#,
-    );
+    )
+    .unwrap_err();
     check_paths(
         &error,
         &[
-            "global.resolve_timeout",
+            "route.routes[3].selector",
+            "route.routes[4].active_time_intervals[0]",
+            "route.routes[4].group_wait",
             "route.routes[1].mute_time_intervals[0]",
             "route.routes[2].selector",
         ],
@@ -346,15 +363,12 @@ fn validates_names_references_groups_and_durations() {
     check_paths(
         &errors(
             r#"
+global: {resolve_timeout: 0}
 route:
   receiver: missing
   group_by: ['...', cluster, cluster, ""]
   group_interval: 0s
   repeat_interval: 0
-  routes:
-    - selector: 'true'
-      active_time_intervals: [missing]
-      group_wait: wrong
 receivers:
   - name: default
     webhook_configs: [{url: "https://example.com", timeout: 0}]
@@ -382,8 +396,7 @@ time_intervals:
             "route.group_by[3]",
             "route.group_interval",
             "route.repeat_interval",
-            "route.routes[0].group_wait",
-            "route.routes[0].active_time_intervals[0]",
+            "global.resolve_timeout",
             "receivers[0].webhook_configs[0].timeout",
             "receivers[1].name",
             "receivers[2].name",
@@ -524,7 +537,9 @@ receivers:
     for pem in [format!("{cert}{key}"), format!("{key}{cert}")] {
         fs::write(&combined, pem).unwrap();
         let config = parse(yaml, directory.path()).unwrap();
-        let tls = &config.receivers["r"].webhooks[0].http_config.tls_config;
+        let tls = &config.receivers["shared/r"].webhooks[0]
+            .http_config
+            .tls_config;
         assert_eq!(tls.ca_certificates, [identity.cert.der().clone()]);
         assert!(tls.identity.is_some());
     }
@@ -643,7 +658,7 @@ receivers:
     assert!(config_yaml.contains("url_file: url"));
     assert!(config_yaml.contains("credentials_file: token"));
     assert!(config_yaml.contains("password_file: password"));
-    let [auth, basic] = config.receivers["r"].webhooks.as_slice() else {
+    let [auth, basic] = config.receivers["shared/r"].webhooks.as_slice() else {
         panic!("expected two webhooks");
     };
     assert!(auth.read_url().is_err());
@@ -685,7 +700,7 @@ receivers:
         http_config: {basic_auth: {username: user, password: my-secret-password}}
 "#;
     let config = config(yaml);
-    let webhook = &config.receivers["r"].webhooks[0];
+    let webhook = &config.receivers["shared/r"].webhooks[0];
     let credential = webhook.read_credentials().unwrap().unwrap();
     assert_eq!(format!("{credential} {credential:?}"), "<secret> <secret>");
     assert_eq!(serde_json::to_string(&credential).unwrap(), r#""<secret>""#);
@@ -758,7 +773,7 @@ receivers:
 }
 
 #[test]
-fn capacity_limits_validate_and_round_trip() {
+fn capacity_limits_validate_and_serialize() {
     let defaults = config(BASIC);
     assert_eq!(defaults.global.max_groups, 0);
     assert_eq!(defaults.global.max_reload_buffer_alerts, 0);
@@ -766,10 +781,10 @@ fn capacity_limits_validate_and_round_trip() {
     let limits = config(&format!(
         "global: {{max_groups: 24, max_reload_buffer_alerts: 250, max_concurrent_webhooks: 3}}\n{BASIC}"
     ));
-    let loaded = config(&limits.to_redacted_yaml());
-    assert_eq!(loaded.global.max_groups, 24);
-    assert_eq!(loaded.global.max_reload_buffer_alerts, 250);
-    assert_eq!(loaded.global.max_concurrent_webhooks, 3);
+    let output = yaml::read(&limits.to_redacted_yaml()).unwrap();
+    assert_eq!(output["global"]["max_groups"], 24);
+    assert_eq!(output["global"]["max_reload_buffer_alerts"], 250);
+    assert_eq!(output["global"]["max_concurrent_webhooks"], 3);
     for bad in ["0", "-1", "18446744073709551615"] {
         check_paths(
             &errors(&format!(

@@ -20,11 +20,11 @@ fn parse(entries: &str) -> TimeInterval {
 }
 
 fn load_config(yaml: &str) -> Config {
-    config::parse_fragment(yaml, Path::new(".")).unwrap()
+    config::general_fixture(yaml, Path::new(".")).unwrap()
 }
 
 fn check_problem(yaml: &str, expected: &str) {
-    let error = config::parse_fragment(yaml, Path::new(".")).unwrap_err();
+    let error = config::general_fixture(yaml, Path::new(".")).unwrap_err();
     assert_eq!(error.problems.len(), 1, "{yaml}\n{error}");
     assert_eq!(error.problems[0].path, expected, "{yaml}\n{error}");
 }
@@ -303,7 +303,9 @@ fn yaml_round_trip_preserves_shape_and_matching() {
     let actual: Value = serde_yaml_ng::from_str(&serialized).unwrap();
     assert_eq!(expected["time_intervals"], actual["time_intervals"]);
 
-    let reloaded = load_config(&serialized);
+    let mut round_trip = expected;
+    round_trip["time_intervals"] = actual["time_intervals"].clone();
+    let reloaded = load_config(&serde_yaml_ng::to_string(&round_trip).unwrap());
     for interval in [
         &config.time_intervals["test"],
         &reloaded.time_intervals["test"],

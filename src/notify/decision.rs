@@ -34,7 +34,7 @@ pub struct DecideInput<'a> {
 impl DecideInput<'_> {
     fn known(&self, alert: &Alert) -> bool {
         self.entry
-            .is_some_and(|entry| entry.firing.contains(&alert.labels.fingerprint()))
+            .is_some_and(|entry| entry.knows(alert.labels.fingerprint(), self.now))
     }
 
     /// Retire ended alerts that can never require transport, even when a

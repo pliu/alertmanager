@@ -12,7 +12,7 @@ use crate::config;
 use crate::dispatch::{Flush, Flusher};
 use crate::server::{self, App};
 use crate::silences::SilenceInput;
-use crate::store::MemoryStore;
+use crate::store::Store;
 use crate::time::Clock;
 use axum::Router;
 use axum::body::to_bytes;
@@ -242,7 +242,7 @@ receivers:
         App::new(
             config_file.clone(),
             config::load(&config_file).unwrap(),
-            Arc::new(MemoryStore::new()),
+            Arc::new(Store::in_memory()),
             clock.clone(),
             external_url.clone(),
             RETENTION,
@@ -421,7 +421,7 @@ async fn application_registries_do_not_share_alert_counters() {
         common::app_and_router(
             "route: {receiver: test}\nreceivers: [{name: test}]",
             "route: {routes: [{selector: 'true', receiver: shared/test}]}",
-            Arc::new(MemoryStore::new()),
+            Arc::new(Store::in_memory()),
         )
     };
     let (_, first) = build();
@@ -460,18 +460,14 @@ async fn staged_multi_team_match_consumes_one_buffer_slot() {
         App::new(
             path.clone(),
             config::load(&path).unwrap(),
-            Arc::new(MemoryStore::new()),
+            Arc::new(Store::in_memory()),
             Arc::new(TestClock::default()),
             "http://localhost".parse().unwrap(),
             RETENTION,
         )
         .unwrap(),
     );
-    let staged = app
-        .runtime
-        .resources
-        .build(config::load(&path).unwrap())
-        .unwrap();
+    let staged = app.runtime.resources.build(config::load(&path).unwrap());
     app.runtime
         .stage(app.pipeline().await.as_ref(), &staged)
         .unwrap();

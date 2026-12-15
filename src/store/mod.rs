@@ -34,6 +34,18 @@ pub struct Silence {
     pub expires_at: DateTime<Utc>,
 }
 
+impl Silence {
+    pub(crate) fn ended(&self, now: DateTime<Utc>, expires_at: DateTime<Utc>) -> Self {
+        Self {
+            starts_at: self.starts_at.min(now),
+            ends_at: now,
+            updated_at: next_updated_at(now, Some(self.updated_at)),
+            expires_at,
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NotificationKey {
     pub group_key: String,
@@ -50,6 +62,10 @@ pub struct NotificationEntry {
     pub destination: Option<[u8; 32]>,
     /// Alerts that the receiver currently believes to be firing.
     pub firing: BTreeSet<Fingerprint>,
+    /// Deadlines for unreplayed members of an incomplete group after restart.
+    /// A subsequent delivery for another member must not extend these.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
     /// Time of the last delivered notification.
     #[serde(with = "rfc3339_millis")]
     pub notified_at: DateTime<Utc>,
@@ -57,6 +73,16 @@ pub struct NotificationEntry {
     pub updated_at: DateTime<Utc>,
     #[serde(with = "rfc3339_millis")]
     pub expires_at: DateTime<Utc>,
+}
+
+impl NotificationEntry {
+    pub(crate) fn knows(&self, fp: Fingerprint, now: DateTime<Utc>) -> bool {
+        self.firing.contains(&fp)
+            && self
+                .unseen_until_ms
+                .get(&fp)
+                .is_none_or(|until| *until > now.timestamp_millis())
+    }
 }
 
 pub(crate) fn next_updated_at(now: DateTime<Utc>, stored: Option<DateTime<Utc>>) -> DateTime<Utc> {
@@ -108,6 +134,27 @@ pub trait SilenceStore: Send + Sync {
     fn silences(&self) -> Vec<Arc<Silence>>;
     /// Increases whenever any silence changes or is purged.
     fn silence_revision(&self) -> u64;
+    /// Expire by ID. Backends with deferred recovery must recover before even
+    /// deciding that a delete is a no-op. False means the ID was absent.
+    async fn expire_silence(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let Some(old) = self.silence(id) else {
+            return Ok(false);
+        };
+        if old.ends_at > now
+            && !self
+                .commit_silence(Some(old.clone()), None, old.ended(now, expires_at), now)
+                .await?
+        {
+            return Err(StoreError::Io("silence changed during expiration".into()));
+        }
+        Ok(true)
+    }
+
     /// Compare with the recovered previous version and publish the edit atomically.
     async fn commit_silence(
         &self,
@@ -162,7 +209,9 @@ pub struct Store {
     inner: Arc<StoreInner>,
 }
 
+#[deprecated(note = "use Store::in_memory()")]
 pub type MemoryStore = Store;
+#[deprecated(note = "use Store::open(path)")]
 pub type RedbStore = Store;
 
 impl Store {
@@ -210,6 +259,30 @@ impl SilenceStore for Store {
 
     fn silence_revision(&self) -> u64 {
         self.inner.state.read().unwrap().silence_revision
+    }
+
+    async fn expire_silence(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .update(move |store, database| {
+                let old = store.state.read().unwrap().silences.get(&id).cloned();
+                let Some(old) = old else { return Ok(false) };
+                if old.ends_at <= now {
+                    return Ok(true);
+                }
+                let mut record = Record::Silence(old.ended(now, expires_at));
+                if record.truncate_timestamps() <= now
+                    || !store.merge(database, std::iter::once(record))?
+                {
+                    return Err(StoreError::Io("silence expiration was rejected".into()));
+                }
+                Ok(true)
+            })
+            .await
     }
 
     async fn commit_silence(

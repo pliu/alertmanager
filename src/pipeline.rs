@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::alerts::{Alert, AlertStore, Fingerprint};
 use crate::config::{self, Config, ConfigError, Problem};
-use crate::dispatch::{Batch, Deadlines, Dispatcher, GroupView, Router, keep_latest};
+use crate::dispatch::{Batch, Dispatcher, GroupView, Router, keep_latest};
 use crate::inhibition::Inhibitor;
 use crate::metrics;
 use crate::notify::Notifier;
@@ -66,6 +66,7 @@ struct PipelineResources {
 struct Pipelines {
     active: Arc<Pipeline>,
     staged: Option<StagedPipeline>,
+    rejected_reload: Option<Arc<[String]>>,
 }
 
 struct StagedPipeline {
@@ -144,7 +145,7 @@ impl App {
             external_url,
             retention,
         });
-        let pipeline = resources.build(config)?;
+        let pipeline = resources.build(config);
         resources
             .metrics
             .config_loaded(&pipeline.config, started_at);
@@ -154,6 +155,7 @@ impl App {
             pipelines: RwLock::new(Pipelines {
                 active: pipeline,
                 staged: None,
+                rejected_reload: None,
             }),
             lifecycle: Mutex::new(()),
             mutation: Mutex::new(()),
@@ -199,6 +201,14 @@ impl App {
         read(pipelines.incoming())
     }
 
+    pub(crate) async fn config_status(&self) -> (Arc<Config>, Option<Arc<[String]>>) {
+        let pipelines = self.runtime.pipelines.read().await;
+        (
+            pipelines.incoming().config.clone(),
+            pipelines.rejected_reload.clone(),
+        )
+    }
+
     pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), IngestError> {
         self.ingest_with(|_, _| alerts).await
     }
@@ -223,15 +233,11 @@ impl App {
         let dispatcher = &pipeline.dispatcher;
         let mut batch = dispatcher.route(prepare(&pipeline.config, now));
         let limit = pipeline.config.global.max_groups;
-        if !dispatcher.fits_group_limit(&batch, limit, None) {
-            // Preserve unknown resolutions after restart and any transition in
-            // this batch. A settled replay needs no new group.
-            let (held, _) = dispatcher.snapshot();
-            let held: HashSet<_> = held.iter().map(|a| a.labels.fingerprint()).collect();
-            batch.discard_replays(now, |fp| {
-                !held.contains(&fp) && self.alerts().get(fp).is_some_and(|old| !old.is_firing(now))
+        if !dispatcher.fits_group_limit(&batch, limit) {
+            dispatcher.filter_replays(&mut batch, now, |fp| {
+                self.alerts().known_resolution(fp, now)
             });
-            if !dispatcher.fits_group_limit(&batch, limit, None) {
+            if !dispatcher.fits_group_limit(&batch, limit) {
                 return Err(IngestError::GroupLimit);
             }
         }
@@ -244,7 +250,7 @@ impl App {
             staged.reserve(&batch)?;
         }
         let batch = batch.store(|alert| self.alerts().put(alert, now));
-        pipeline.seed(batch, None, now);
+        pipeline.seed(batch, false, now);
         Ok(())
     }
 
@@ -306,26 +312,27 @@ impl Pipeline {
         self.dispatcher.receivers(alerts)
     }
 
-    fn seed(&self, batch: Batch<Arc<Alert>>, deadlines: Option<&Deadlines>, now: DateTime<Utc>) {
-        self.dispatcher.cache_routes(&batch);
+    fn seed(&self, batch: Batch<Arc<Alert>>, staging: bool, now: DateTime<Utc>) {
+        self.dispatcher.cache_routes(&batch, now);
         for alert in batch.alerts() {
             if alert.is_firing(now) {
                 self.suppression.inhibitor.observe(alert);
-            } else if deadlines.is_none() {
+            } else if !staging {
                 self.suppression
                     .inhibitor
                     .remove(std::slice::from_ref(alert));
             }
         }
-        match deadlines {
-            Some(pending) => self.dispatcher.stage(batch, pending),
-            None => self.dispatcher.publish(batch),
+        if staging {
+            self.dispatcher.stage(batch)
+        } else {
+            self.dispatcher.publish(batch)
         }
     }
 }
 
 impl PipelineResources {
-    fn build(&self, config: Config) -> Result<Arc<Pipeline>, ConfigError> {
+    fn build(&self, config: Config) -> Arc<Pipeline> {
         let config = Arc::new(config);
         let router = Arc::new(Router::configured(&config, self.metrics.reporter.clone()));
         let inhibitor = Arc::new(Inhibitor::with_reporter(
@@ -336,24 +343,26 @@ impl PipelineResources {
             silences: self.silences.clone(),
             inhibitor,
         };
-        let mut notifier = Notifier::build(
+        let notifier = Notifier::build(
             config.clone(),
             suppression.clone(),
             self.store.clone(),
             self.clock.clone(),
             self.external_url.clone(),
             self.retention,
-            Some(self.metrics.deliveries.clone()),
+            crate::notify::Runtime {
+                metrics: Some(self.metrics.deliveries.clone()),
+                pending: self.pending.clone(),
+            },
         );
-        notifier.pending = self.pending.clone();
         let notifier = Arc::new(notifier);
         let dispatcher = Dispatcher::new(router, notifier.clone(), self.clock.clone());
-        Ok(Arc::new(Pipeline {
+        Arc::new(Pipeline {
             config,
             suppression,
             dispatcher,
             notifier,
-        }))
+        })
     }
 }
 
@@ -361,7 +370,6 @@ impl PipelineRuntime {
     fn ensure_running(&self) -> Result<watch::Ref<'_, bool>, ConfigError> {
         let stopping = self.stopping.borrow();
         if *stopping {
-            self.resources.metrics.config_load_failed();
             return Err(Problem {
                 path: String::new(),
                 message: ShuttingDown.to_string(),
@@ -373,22 +381,26 @@ impl PipelineRuntime {
 
     async fn reload(&self) -> Result<config::ReloadReport, ConfigError> {
         let _lifecycle = self.lifecycle.lock().await;
+        let result = self.try_reload().await;
+        if let Err(error) = &result {
+            self.resources.metrics.config_load_failed();
+            log_config_error("configuration reload failed", error);
+            self.pipelines.write().await.rejected_reload =
+                Some(error.problems.iter().map(ToString::to_string).collect());
+        }
+        result
+    }
+
+    async fn try_reload(&self) -> Result<config::ReloadReport, ConfigError> {
         self.ensure_running()?;
         let path = self.config_file.clone();
         let resources = self.resources.clone();
         let previous = self.pipelines.read().await.active.config.clone();
-        let replacement =
-            tokio::task::spawn_blocking(move || resources.build(config::reload(&path, &previous)?))
-                .await
-                .expect("configuration loader panicked");
-        let replacement = match replacement {
-            Ok(pipeline) => pipeline,
-            Err(error) => {
-                self.resources.metrics.config_load_failed();
-                log_config_error("configuration reload failed", &error);
-                return Err(error);
-            }
-        };
+        let replacement = tokio::task::spawn_blocking(move || {
+            config::reload(&path, &previous).map(|config| resources.build(config))
+        })
+        .await
+        .expect("configuration loader panicked")?;
 
         let current = {
             let _mutation = self.mutation.lock().await;
@@ -398,6 +410,7 @@ impl PipelineRuntime {
             let mut pipelines = self.pipelines.write().await;
             let _running = self.ensure_running()?;
             current.dispatcher.begin_drain(SHUTDOWN_GRACE);
+            pipelines.rejected_reload = None;
             pipelines.staged = Some(StagedPipeline {
                 pipeline: replacement.clone(),
                 buffered: HashSet::new(),
@@ -446,21 +459,18 @@ impl PipelineRuntime {
         {
             keep_latest(&mut latest, alert);
         }
-        let batch = replacement.dispatcher.route(latest.into_values());
-        if !replacement.dispatcher.fits_group_limit(
-            &batch,
-            replacement.config.global.max_groups,
-            Some(&before),
-        ) {
-            self.resources.metrics.config_load_failed();
-            let error = ConfigError::from(Problem {
+        let now = self.resources.clock.now();
+        let batch = replacement.dispatcher.inherited(latest, &before, now);
+        if !replacement
+            .dispatcher
+            .fits_group_limit(&batch, replacement.config.global.max_groups)
+        {
+            return Err(ConfigError::from(Problem {
                 path: "global.max_groups".into(),
                 message: "limit is too small for existing alerts".into(),
-            });
-            log_config_error("configuration reload failed", &error);
-            return Err(error);
+            }));
         };
-        replacement.seed(batch, Some(&before), self.resources.clock.now());
+        replacement.seed(batch, true, now);
         Ok(())
     }
 }

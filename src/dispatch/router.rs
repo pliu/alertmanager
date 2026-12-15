@@ -42,30 +42,41 @@ impl Router {
     }
 
     pub(crate) fn configured(config: &Config, reporter: Reporter) -> Self {
-        let teams = config
-            .teams
-            .iter()
-            .map(|(id, team)| RouteNode::new(&team.root, Self::root_id(Some(id)), Some(id)))
-            .collect();
+        Self::from_roots(
+            &config.route,
+            config.teams.iter().map(|(id, team)| (id, &team.root)),
+            reporter,
+        )
+    }
+
+    pub(super) fn from_roots<'a>(
+        general: &RouteConfig,
+        teams: impl Iterator<Item = (&'a TeamId, &'a RouteConfig)>,
+        reporter: Reporter,
+    ) -> Self {
         Self {
             reporter,
-            teams,
-            root: RouteNode::new(&config.route, Self::root_id(None), None),
+            teams: teams
+                .map(|(id, root)| RouteNode::new(root, Self::root_id(Some(id)), Some(id)))
+                .collect(),
+            root: RouteNode::new(general, Self::root_id(None), None),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn new(root: &RouteConfig) -> Self {
-        Self::with_reporter(root, Reporter::default())
-    }
-
-    #[cfg(test)]
-    fn with_reporter(root: &RouteConfig, reporter: Reporter) -> Self {
-        Self {
-            reporter,
-            root: RouteNode::new(root, "{}".into(), None),
-            teams: Vec::new(),
+    // An already owed resolution is independent of current sibling stopping.
+    pub(super) fn routes_by_id(&self) -> HashMap<&str, &Arc<Route>> {
+        fn visit<'a>(node: &'a RouteNode, routes: &mut HashMap<&'a str, &'a Arc<Route>>) {
+            routes.insert(&node.route.id, &node.route);
+            for child in &node.children {
+                visit(child, routes);
+            }
         }
+        let mut routes = HashMap::new();
+        visit(&self.root, &mut routes);
+        for team in &self.teams {
+            visit(team, &mut routes);
+        }
+        routes
     }
 
     /// Matching routes in tree order. Never empty.

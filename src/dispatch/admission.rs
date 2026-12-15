@@ -5,12 +5,14 @@ use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(super) struct Target {
     pub(super) key: String,
     pub(super) labels: BTreeMap<String, String>,
     pub(super) route: Arc<Route>,
 }
 
+#[derive(Clone)]
 pub(super) struct Matches {
     pub(super) targets: Vec<Target>,
     receivers: Arc<[String]>,
@@ -46,23 +48,6 @@ pub(crate) struct Batch<T>(pub(super) Vec<(T, Arc<Matches>)>);
 impl Batch<Alert> {
     pub(crate) fn fingerprints(&self) -> impl Iterator<Item = Fingerprint> + '_ {
         self.0.iter().map(|(alert, _)| alert.labels.fingerprint())
-    }
-
-    pub(crate) fn discard_replays(
-        &mut self,
-        now: DateTime<Utc>,
-        settled: impl Fn(Fingerprint) -> bool,
-    ) {
-        let live: HashSet<_> = self
-            .0
-            .iter()
-            .filter(|(a, _)| a.is_firing(now))
-            .map(|(a, _)| a.labels.fingerprint())
-            .collect();
-        self.0.retain(|(a, _)| {
-            let fp = a.labels.fingerprint();
-            live.contains(&fp) || !settled(fp)
-        });
     }
 
     pub(crate) fn store(self, mut put: impl FnMut(Alert) -> Arc<Alert>) -> Batch<Arc<Alert>> {
@@ -102,21 +87,102 @@ impl Dispatcher {
             .retain(|fp, _| existing.contains(fp));
     }
 
-    // An ended alert only belongs to groups that still owe work for it.
-    // Live alerts must also be routed to any newly configured targets.
-    pub(super) fn eligible(
-        target: &Target,
-        alert: &Alert,
+    /// At capacity, retain just the branches that still owe a known resolution.
+    /// Unknown resolutions (including post-restart replays) and transitions
+    /// in the same batch must reach the notifier. Never mutate the route cache.
+    pub(crate) fn filter_replays(
+        &self,
+        batch: &mut Batch<Alert>,
         now: DateTime<Utc>,
-        pending: Option<&Deadlines>,
-    ) -> bool {
-        alert.is_firing(now)
-            || pending.is_none_or(|groups| {
-                groups.get(&target.key).is_some_and(|g| {
-                    g.receiver == target.route.receiver
-                        && g.members.contains(&alert.labels.fingerprint())
-                })
-            })
+        known: impl Fn(Fingerprint) -> bool,
+    ) {
+        let live: HashSet<_> = batch
+            .0
+            .iter()
+            .filter(|(a, _)| a.is_firing(now))
+            .map(|(a, _)| a.labels.fingerprint())
+            .collect();
+        batch.0.retain_mut(|(alert, matches)| {
+            let fp = alert.labels.fingerprint();
+            if live.contains(&fp) {
+                return true;
+            }
+            let known = known(fp);
+            let groups = self.state.groups();
+            let holds = |target: &Target| {
+                groups
+                    .get(&target.key)
+                    .and_then(|group| group.alerts.get(&fp))
+            };
+            // A slow group can outlive the post-GC replay window.
+            if !known
+                && !matches
+                    .targets
+                    .iter()
+                    .filter_map(holds)
+                    .any(|a| !a.is_firing(now))
+            {
+                return true;
+            }
+            Arc::make_mut(matches)
+                .targets
+                .retain(|target| holds(target).is_some());
+            !matches.targets.is_empty()
+        });
+    }
+
+    /// Route live alerts normally. For ended alerts, retain only the exact
+    /// routes with an outstanding delivery, even if a changed sibling now
+    /// prevents the selector from being visited. Removed routes stay removed.
+    pub(crate) fn inherited(
+        &self,
+        alerts: BTreeMap<Fingerprint, Arc<Alert>>,
+        pending: &Deadlines,
+        now: DateTime<Utc>,
+    ) -> Batch<Arc<Alert>> {
+        let mut ended = BTreeMap::new();
+        let mut batch = self.route(alerts.into_iter().filter_map(|(fp, alert)| {
+            if alert.is_firing(now) {
+                Some(alert)
+            } else {
+                ended.insert(fp, alert);
+                None
+            }
+        }));
+        if ended.is_empty() {
+            return batch;
+        }
+        let routes = self.router.routes_by_id();
+        let mut owed = HashMap::<_, Vec<_>>::new();
+        for (key, schedule) in pending {
+            let Some(route) = routes.get(schedule.route_id.as_str()) else {
+                continue;
+            };
+            if route.receiver != schedule.receiver {
+                continue;
+            }
+            for fp in &schedule.members {
+                let Some(alert) = ended.get(fp) else { continue };
+                let labels = route.group_labels(&alert.labels);
+                if route.group_key(&labels) == *key {
+                    owed.entry(*fp).or_default().push(Target {
+                        key: key.clone(),
+                        labels,
+                        route: Arc::clone(route),
+                    });
+                }
+            }
+        }
+        for (fp, targets) in owed {
+            batch.0.push((
+                ended[&fp].clone(),
+                Arc::new(Matches {
+                    targets,
+                    receivers: Arc::default(),
+                }),
+            ));
+        }
+        batch
     }
 
     pub(crate) fn route<T: std::borrow::Borrow<Alert>>(
@@ -147,24 +213,16 @@ impl Dispatcher {
 
     // Writers are serialized by the pipeline. Timers can only remove groups
     // between admission and publication, so the projection is an upper bound.
-    pub(crate) fn fits_group_limit<T: std::borrow::Borrow<Alert>>(
-        &self,
-        batch: &Batch<T>,
-        limit: usize,
-        pending: Option<&Deadlines>,
-    ) -> bool {
+    pub(crate) fn fits_group_limit<T>(&self, batch: &Batch<T>, limit: usize) -> bool {
         if limit == 0 {
             return true;
         }
-        let now = self.state.clock.now();
         let mut keys = HashSet::new();
-        for (alert, matches) in &batch.0 {
+        for (_, matches) in &batch.0 {
             for target in &matches.targets {
-                if Self::eligible(target, alert.borrow(), now, pending) {
-                    keys.insert(&target.key);
-                    if keys.len() > limit {
-                        return false;
-                    }
+                keys.insert(&target.key);
+                if keys.len() > limit {
+                    return false;
                 }
             }
         }
@@ -178,9 +236,13 @@ impl Dispatcher {
     }
 
     // Cache only after all capacity checks have succeeded.
-    pub(crate) fn cache_routes(&self, batch: &Batch<Arc<Alert>>) {
+    pub(crate) fn cache_routes(&self, batch: &Batch<Arc<Alert>>, now: DateTime<Utc>) {
         let mut routes = self.routes.write().unwrap();
         for (alert, matches) in &batch.0 {
+            // Ended members may carry a partial plan for this delivery only.
+            if !alert.is_firing(now) {
+                continue;
+            }
             routes
                 .entry(alert.labels.fingerprint())
                 .or_insert_with(|| matches.clone());

@@ -487,12 +487,17 @@ async fn reload_publishes_only_usable_edits_and_reports_active_versions() {
     assert!(!partial.to_string().contains("broken-secret"));
     assert_eq!(metrics().await, (0.0, timestamp));
     expect_status(server.post("/-/reload"), StatusCode::BAD_REQUEST).await;
-    assert_eq!(status().await, partial);
+    let rejected = status().await;
+    assert_eq!(rejected["teams"], partial["teams"]);
+    assert_eq!(rejected["original"], partial["original"]);
+    assert_eq!(rejected["rejectedReloadErrors"], report["errors"]);
+    assert!(!rejected.to_string().contains("broken-secret"));
     server.write_team("payments", &local("fixed"));
     server.write_team("new", &local("ready"));
     server.remove_team("extra");
     let clean = expect_status(server.post("/-/reload"), StatusCode::OK).await;
     assert!(clean.bytes().await.unwrap().is_empty());
+    assert!(status().await.get("rejectedReloadErrors").is_none());
     assert_eq!(status().await["teams"]["removed"], json!(["extra"]));
     assert_eq!(metrics().await.0, 1.0);
 }
@@ -623,4 +628,125 @@ async fn example_team_routing_lifecycle() {
     fresh["endsAt"] = json!(Utc::now().to_rfc3339());
     server.ingest(&[fresh]).await;
     check_calls(&mut server, "Fresh", "resolved", "/platform").await;
+}
+
+#[tokio::test]
+async fn restart_preserves_staggered_resolutions() {
+    let mut s = start().await;
+    let a = alert("a");
+    let b = alert("b");
+    s.ingest(&[a.clone(), b.clone()]).await;
+    expect_delivery(&mut s, PRIMARY, "firing", &["a", "b"]).await;
+    s.stop().await;
+    let end = Utc::now();
+    s.start().await;
+    s.ingest(&[resolved(a, end)]).await;
+    expect_delivery(&mut s, PRIMARY, "resolved", &["a"]).await;
+    s.expect_quiet().await;
+    s.ingest(&[resolved(b, end)]).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        expect_delivery(&mut s, PRIMARY, "resolved", &["b"]),
+    )
+    .await
+    .expect("B did not resolve within 10 group intervals");
+}
+
+#[tokio::test]
+async fn changing_continue_preserves_an_owed_sibling_resolution() {
+    let mut s = Harness::new().await;
+    s.configure(PRIMARY, NO_REPEAT, "");
+    let team = "route:\n  routes:\n    - {selector: 'true', receiver: shared/primary, continue: true}\n    - {selector: 'true', receiver: shared/primary, group_interval: 1500ms}";
+    s.write_team("test", team);
+    s.start().await;
+    let a = alert("a");
+    s.ingest(std::slice::from_ref(&a)).await;
+    for _ in 0..2 {
+        expect_delivery(&mut s, PRIMARY, "firing", &["a"]).await;
+    }
+    s.ingest(&[resolved(a, Utc::now())]).await;
+    expect_delivery(&mut s, PRIMARY, "resolved", &["a"]).await;
+    s.write_team("test", &team.replace("continue: true", "continue: false"));
+    expect_status(s.post("/-/reload"), StatusCode::OK).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        expect_delivery(&mut s, PRIMARY, "resolved", &["a"]),
+    )
+    .await
+    .expect("second branch never received owed resolution");
+}
+
+#[tokio::test]
+async fn repaired_team_uses_its_new_directory_during_partial_reload() {
+    let mut s = Harness::new().await;
+    let general = "teams_dir: teams\nroute: {receiver: default, group_wait: 0s}\nreceivers: [{name: default}]";
+    let team = "route: {routes: [{selector: 'true', receiver: local}]}\nreceivers: [{name: local, webhook_configs: [{url_file: local.url}]}]";
+    s.write_config(general);
+    s.write_team("first", team);
+    s.write_team_file("first", "local.url", &format!("{}/old", s.webhook_url()));
+    for id in ["second", "third"] {
+        s.write_team(
+            id,
+            "route: {routes: [{selector: 'false', receiver: shared/default}]}",
+        );
+    }
+    s.start().await;
+    let new = s.data_dir().parent().unwrap().join("new");
+    for id in ["first", "second", "third"] {
+        std::fs::create_dir_all(new.join(id)).unwrap();
+        std::fs::write(
+            new.join(id).join("alertmanager.yml"),
+            if id == "third" {
+                "route: {routes: [{selector: 'false', receiver: shared/default}]}"
+            } else {
+                "route: ["
+            },
+        )
+        .unwrap();
+    }
+    s.write_config(&general.replace(": teams", ": new"));
+    expect_status(s.post("/-/reload"), StatusCode::OK).await;
+    std::fs::write(new.join("first/alertmanager.yml"), team).unwrap();
+    std::fs::write(
+        new.join("first/local.url"),
+        format!("{}/new", s.webhook_url()),
+    )
+    .unwrap();
+    let report = expect_status(s.post("/-/reload"), StatusCode::OK)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(report["retained"], json!(["second"]));
+    s.ingest(&[alert("x")]).await;
+    assert_eq!(s.next_delivery().await.path, "/new");
+}
+#[tokio::test]
+async fn restart_preserves_batched_resolutions() {
+    let mut s = start().await;
+    let a = alert("a");
+    let b = alert("b");
+    s.ingest(&[a.clone(), b.clone()]).await;
+    expect_delivery(&mut s, PRIMARY, "firing", &["a", "b"]).await;
+    s.stop().await;
+    let end = Utc::now();
+    s.start().await;
+    s.ingest(&[resolved(a, end), resolved(b, end)]).await;
+    expect_delivery(&mut s, PRIMARY, "resolved", &["a", "b"]).await;
+}
+
+#[tokio::test]
+async fn equivalent_url_file_paths_share_notification_history() {
+    let mut server = Harness::new().await;
+    let general = "teams_dir: teams\nroute: {receiver: fallback, group_wait: 50ms, group_interval: 200ms}\nreceivers: [{name: fallback}]";
+    server.write_config(general);
+    server.write_team("ops","route: {routes: [{selector: 'true', receiver: local}]}\nreceivers: [{name: local, webhook_configs: [{url_file: url}]}]");
+    server.write_team_file("ops", "url", &format!("{}/ops", server.webhook_url()));
+    server.start().await;
+    server.ingest(&[alert("x")]).await;
+    assert_eq!(server.next_delivery().await.path, "/ops");
+    server.expect_quiet().await;
+    server.write_config(&general.replace(": teams", ": ./teams"));
+    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.expect_quiet().await;
 }

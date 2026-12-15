@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use reqwest::{Certificate, Client, redirect, retry};
+use reqwest::Client;
 use rustls::{
     RootCertStore,
     crypto::ring::sign::any_supported_type,
@@ -59,6 +59,10 @@ pub struct WebhookConfig {
     pub http_config: HttpConfig,
     #[serde(skip)]
     pub(crate) client: Client,
+    #[serde(skip)]
+    pub(crate) integration: String,
+    #[serde(skip)]
+    pub(crate) previous_integration: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -157,22 +161,6 @@ impl Authorization {
 impl WebhookConfig {
     // Identify a file by its configured path so it can rotate independently of
     // the other webhooks. Never put plaintext URLs or paths in history keys.
-    pub(crate) fn source_digest(&self) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-        let mut digest = Sha256::new();
-        match &self.url.value {
-            SecretValue::Inline(url) => {
-                digest.update(b"url:");
-                digest.update(url.expose());
-            }
-            SecretValue::File { resolved, .. } => {
-                digest.update(b"file:");
-                digest.update(resolved.as_os_str().as_encoded_bytes());
-            }
-        }
-        digest.finalize().into()
-    }
-
     pub(crate) fn inline_url(&self) -> Option<&str> {
         match &self.url.value {
             SecretValue::Inline(secret) => Some(secret.expose()),
@@ -220,6 +208,56 @@ enum SecretValue {
         configured: String,
         resolved: PathBuf,
     },
+}
+
+type Counts = std::collections::BTreeMap<[u8; 32], usize>;
+
+#[derive(Default)]
+pub(super) struct IntegrationIds {
+    normalized: Counts,
+    original: Counts,
+}
+
+impl IntegrationIds {
+    fn next(counts: &mut Counts, digest: [u8; 32]) -> String {
+        let ordinal = counts.entry(digest).or_default();
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let id = format!("webhook/{hex}/{ordinal}");
+        *ordinal += 1;
+        id
+    }
+
+    fn assign(&mut self, source: &SecretSource) -> (String, Option<String>) {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut previous = None;
+        match &source.value {
+            SecretValue::Inline(url) => {
+                hash.update(b"url:");
+                hash.update(url.expose());
+            }
+            SecretValue::File { resolved, .. } => {
+                hash.update(b"file:");
+                // Older team configurations hashed the exact joined path. Keep
+                // that identity readable when upgrading with unchanged files.
+                let raw = resolved.as_os_str().as_encoded_bytes();
+                let path = std::path::absolute(resolved).unwrap_or_else(|_| resolved.clone());
+                let normalized: PathBuf = path.components().collect();
+                let bytes = normalized.as_os_str().as_encoded_bytes();
+                if raw != bytes {
+                    previous = Some(Self::next(
+                        &mut self.original,
+                        hash.clone().chain_update(raw).finalize().into(),
+                    ));
+                }
+                hash.update(bytes);
+            }
+        }
+        (
+            Self::next(&mut self.normalized, hash.finalize().into()),
+            previous,
+        )
+    }
 }
 
 impl SecretSource {
@@ -286,6 +324,7 @@ pub(super) fn compile(
     node: &Node<'_>,
     base: &Path,
     validation: &mut Validation,
+    ids: &mut IntegrationIds,
 ) -> Option<WebhookConfig> {
     let url = secret_source(node, "url", "url_file", base, validation);
     if let Some(text) = node.text("url")
@@ -313,42 +352,32 @@ pub(super) fn compile(
         .map_or_else(HttpConfig::default, |node| {
             compile_http(&node, base, validation)
         });
-    let client = build_client(&http_config.tls_config, timeout)
-        .map_err(|e| {
-            validation.problem(
-                &node.path,
-                format!("cannot construct HTTP client: {}", e.without_url()),
-            )
-        })
-        .ok()?;
+    let tls = &http_config.tls_config;
+    let client = crate::webhook::build_client(
+        timeout,
+        (!tls.use_builtin_roots()).then_some(tls.ca_certificates.as_slice()),
+        tls.identity.as_ref(),
+        tls.insecure_skip_verify,
+    )
+    .map_err(|e| {
+        validation.problem(
+            &node.path,
+            format!("cannot construct HTTP client: {}", e.without_url()),
+        )
+    })
+    .ok()?;
+    let url = url?;
+    let (integration, previous_integration) = ids.assign(&url);
     Some(WebhookConfig {
         client,
-        url: url?,
+        integration,
+        previous_integration,
+        url,
         send_resolved,
         max_alerts,
         timeout,
         http_config,
     })
-}
-
-fn build_client(tls: &TlsConfig, timeout: Duration) -> Result<Client, reqwest::Error> {
-    // reqwest discovers proxies from the environment by default.
-    let mut builder = Client::builder()
-        .use_rustls_tls()
-        // A configured CA bundle is the complete trust store for this endpoint.
-        .tls_built_in_root_certs(tls.use_builtin_roots())
-        .redirect(redirect::Policy::none())
-        .retry(retry::never())
-        .timeout(timeout)
-        .user_agent(concat!("alertmanager-rs/", env!("CARGO_PKG_VERSION")))
-        .danger_accept_invalid_certs(tls.insecure_skip_verify);
-    for certificate in &tls.ca_certificates {
-        builder = builder.add_root_certificate(Certificate::from_der(certificate.as_ref())?);
-    }
-    if let Some(identity) = &tls.identity {
-        builder = builder.identity(identity.clone());
-    }
-    builder.build()
 }
 
 fn compile_http(node: &Node<'_>, base: &Path, validation: &mut Validation) -> HttpConfig {

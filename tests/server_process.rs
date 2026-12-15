@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use alertmanager::store::RedbStore;
+use alertmanager::store::Store;
 use tempfile::TempDir;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_alertmanager");
@@ -89,7 +89,7 @@ fn invalid_configuration_is_logged_and_exits_one() {
 #[test]
 fn locked_store_is_logged_and_exits_one() {
     let files = ProcessFiles::new(CONFIG);
-    let _store = RedbStore::open(&files.data).unwrap();
+    let _store = Store::open(&files.data).unwrap();
     assert_failed(
         files.command("127.0.0.1:0").output().unwrap(),
         &["cannot open state store", "state file is already open"],
@@ -222,7 +222,7 @@ mod unix {
 
         server.signal("TERM");
         assert_eq!(server.wait(Duration::from_secs(8)).await.code(), Some(0));
-        assert!(RedbStore::open(&files.data).is_ok());
+        assert!(Store::open(&files.data).is_ok());
     }
 
     #[tokio::test]

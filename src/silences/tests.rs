@@ -4,7 +4,7 @@ use uuid::Version;
 
 use super::*;
 use crate::diagnostics::test_support::capture_logs;
-use crate::store::{MemoryStore, Record, StateStore};
+use crate::store::{Record, StateStore, Store};
 use crate::time::TokioClock;
 
 const RETENTION: Duration = Duration::from_secs(3600);
@@ -17,8 +17,8 @@ fn at(seconds: i64) -> DateTime<Utc> {
     truncate_to_millis(start()) + TimeDelta::seconds(seconds)
 }
 
-fn setup() -> (Arc<MemoryStore>, Arc<TokioClock>, Silences) {
-    let store = Arc::new(MemoryStore::new());
+fn setup() -> (Arc<Store>, Arc<TokioClock>, Silences) {
+    let store = Arc::new(Store::in_memory());
     let clock = Arc::new(TokioClock::new(start()));
     let silences = Silences::new(store.clone(), clock.clone(), RETENTION);
     (store, clock, silences)
@@ -463,7 +463,7 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
 
 #[derive(Default)]
 struct PausedMergeStore {
-    memory: MemoryStore,
+    memory: Store,
     fail_end: bool,
     pause_extensions: bool,
     merging: Notify,

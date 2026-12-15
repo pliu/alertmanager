@@ -26,6 +26,7 @@ pub struct NotificationEntry {
     pub destination: Option<[u8; 32]>, // SHA-256 digest, absent in legacy records
     /// Alerts that the receiver currently believes to be firing.
     pub firing: BTreeSet<Fingerprint>,
+    pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
     /// Time of the last delivered notification.
     pub notified_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -40,6 +41,7 @@ pub trait SilenceStore: Send + Sync {
     fn silences(&self) -> Vec<Arc<Silence>>;
     /// Increases whenever any silence changes or is purged.
     fn silence_revision(&self) -> u64;
+    async fn expire_silence(&self, id: Uuid, now: DateTime<Utc>, expires_at: DateTime<Utc>) -> Result<bool, StoreError>;
     async fn commit_silence(&self, previous: Option<Arc<Silence>>, ended: Option<Silence>, new: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
     async fn write_silence(&self, silence: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
     async fn replace_silence(&self, ended: Silence, new: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
@@ -59,8 +61,6 @@ pub trait StateStore: SilenceStore + NotificationLog {
 }
 
 pub struct Store;
-pub type RedbStore = Store;
-pub type MemoryStore = Store;
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Store, StoreError>;
     pub fn in_memory() -> Store;
@@ -74,13 +74,15 @@ pub enum StoreError { Locked, UnsupportedVersion(u32), Corrupt(String), Io(Strin
 
 - `silences` reads and writes `Silence` records. `notify` reads and writes `NotificationEntry` records.
 - `server` opens the store before anything else and calls `purge` every 15 minutes.
-- A later clustering layer can implement `StateStore` by wrapping `RedbStore`. It would forward each record merged locally to its peers and call `merge` on the inner store for received ones. Callers would not change.
+- A later clustering layer can implement `StateStore` by wrapping `Store`. It would forward each record merged locally to its peers and call `merge` on the inner store for received ones. Callers would not change.
 
 ## Behavior
 
 ### Merge rule
 
 A record replaces the stored one with the same ID or key if its `updated_at` is later. If the times are equal, the record whose JSON encoding is greater in byte order wins. The result therefore does not depend on the order or number of merges. Identical records change nothing.
+
+Expiration by silence ID recovers any ambiguous write and checks the latest end time under the same writer lock. Even a successful no-op expiration checks recovered state.
 
 A record whose `expires_at` has passed is ignored, so that an old copy cannot bring back a purged record.
 

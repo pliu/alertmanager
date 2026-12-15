@@ -59,7 +59,7 @@ pub struct AlertView {
     #[serde(rename = "generatorURL")]
     pub generator_url: String,
     pub fingerprint: String,
-    pub receivers: Vec<Receiver>,
+    pub receivers: std::sync::Arc<[Receiver]>,
     pub status: AlertStatus,
 }
 

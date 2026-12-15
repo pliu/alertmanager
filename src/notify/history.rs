@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use super::{Notifier, Webhook};
+use super::Notifier;
+use crate::dispatch::Flush;
 use crate::{
     alerts::Fingerprint,
     store::{NotificationEntry, NotificationKey, next_updated_at},
@@ -32,16 +33,69 @@ impl PendingWrites {
 
 pub(super) struct Update {
     pub firing: BTreeSet<Fingerprint>,
+    pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
     pub notified_at: DateTime<Utc>,
     pub destination: Option<[u8; 32]>,
 }
 
 impl Update {
-    pub fn retire(old: &NotificationEntry, firing: BTreeSet<Fingerprint>) -> Self {
-        Self {
+    pub fn sent(
+        flush: &Flush,
+        old: Option<&NotificationEntry>,
+        firing: BTreeSet<Fingerprint>,
+        digest: [u8; 32],
+    ) -> Self {
+        let mut update = Self {
             firing,
+            unseen_until_ms: BTreeMap::new(),
+            notified_at: flush.now,
+            destination: Some(digest),
+        };
+        if let Some(old) = old.filter(|e| e.destination.is_none_or(|dest| dest == digest)) {
+            let missing = old.firing.difference(&update.firing).copied().collect();
+            update.preserve_unseen(flush, old, missing);
+        }
+        update
+    }
+
+    pub fn retire(flush: &Flush, old: &NotificationEntry, firing: BTreeSet<Fingerprint>) -> Self {
+        let mut update = Self {
+            firing,
+            unseen_until_ms: BTreeMap::new(),
             notified_at: old.notified_at,
             destination: old.destination,
+        };
+        // A muted resolution can be the first replay after a restart.
+        update.preserve_unseen(flush, old, update.firing.clone());
+        update
+    }
+
+    fn preserve_unseen(
+        &mut self,
+        flush: &Flush,
+        old: &NotificationEntry,
+        mut missing: BTreeSet<Fingerprint>,
+    ) {
+        if missing.is_empty() {
+            return;
+        }
+        // The flush contains every observed member, including muted ones
+        // and those omitted from the payload by max_alerts.
+        for alert in &flush.alerts {
+            missing.remove(&alert.labels.fingerprint());
+        }
+        for fp in missing {
+            let until = old
+                .unseen_until_ms
+                .get(&fp)
+                .copied()
+                .unwrap_or_else(|| old.expires_at.timestamp_millis());
+            if until > flush.now.timestamp_millis() {
+                self.unseen_until_ms.insert(fp, until);
+                self.firing.insert(fp);
+            } else {
+                self.firing.remove(&fp);
+            }
         }
     }
 }
@@ -50,41 +104,16 @@ impl Notifier {
     pub(super) fn history(
         &self,
         key: &NotificationKey,
-        index: usize,
-        webhook: &Webhook,
+        previous: Option<&str>,
     ) -> Option<Arc<NotificationEntry>> {
         self.pending
             .get(key)
             .or_else(|| self.store.notification(key))
             .or_else(|| {
-                // Read the previous positional format on upgrade. A digest mismatch
-                // must never cause a resolution to be sent to another destination.
-                let legacy = |slot| {
-                    self.store.notification(&NotificationKey {
-                        integration: format!("webhook[{slot}]"),
-                        ..key.clone()
-                    })
-                };
-                let old = legacy(index);
-                let Some(url) = webhook.config.inline_url() else {
-                    return old;
-                };
-                let digest = super::delivery::destination(url);
-                if old
-                    .as_ref()
-                    .is_some_and(|e| e.destination.is_none() || e.destination == Some(digest))
-                {
-                    return old;
-                }
-                let hooks = &self.webhooks[&key.receiver];
-                let ordinal = hooks[..index]
-                    .iter()
-                    .filter(|h| h.config.inline_url() == Some(url))
-                    .count();
-                (0..hooks.len())
-                    .filter_map(legacy)
-                    .filter(|e| e.destination == Some(digest))
-                    .nth(ordinal)
+                self.store.notification(&NotificationKey {
+                    integration: previous?.to_owned(),
+                    ..key.clone()
+                })
             })
     }
 
@@ -109,6 +138,7 @@ impl Notifier {
             key: key.clone(),
             destination: update.destination,
             firing: update.firing,
+            unseen_until_ms: update.unseen_until_ms,
             notified_at: update.notified_at,
             updated_at: next_updated_at(now, old.map(|entry| entry.updated_at)),
             expires_at,
@@ -140,6 +170,7 @@ impl Notifier {
                 if !self.store.notification(key).is_some_and(|stored| {
                     stored.updated_at >= crate::time::truncate_to_millis(entry.updated_at)
                         && stored.firing == entry.firing
+                        && stored.unseen_until_ms == entry.unseen_until_ms
                         && stored.destination == entry.destination
                 }) =>
             {

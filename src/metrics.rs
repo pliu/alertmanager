@@ -67,6 +67,13 @@ impl Metrics {
             registry
         )
         .unwrap();
+        let lookup_errors = register_int_counter_vec_with_registry!(
+            "alertmanager_webhook_url_lookup_errors_total",
+            "Number of failed webhook URL lookups, including transient retries.",
+            &["receiver"],
+            registry
+        )
+        .unwrap();
         let notifications = register_int_counter_vec_with_registry!(
             "alertmanager_notifications_total",
             "Number of notification deliveries started.",
@@ -153,6 +160,7 @@ impl Metrics {
             deliveries: DeliveryMetrics {
                 notifications,
                 notifications_failed,
+                lookup_errors,
                 notification_latency,
                 queue,
             },
@@ -204,6 +212,7 @@ impl Metrics {
 pub(crate) struct DeliveryMetrics {
     notifications: IntCounterVec,
     notifications_failed: IntCounterVec,
+    pub(crate) lookup_errors: IntCounterVec,
     notification_latency: Histogram,
     queue: prometheus::HistogramVec,
 }

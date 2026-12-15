@@ -60,27 +60,15 @@ pub(super) fn compile_tree(
     node: &Node<'_>,
     receivers: &BTreeSet<String>,
     intervals: &BTreeMap<String, TimeInterval>,
-    scope: Option<Scope<'_>>,
     validation: &mut Validation,
 ) -> RouteConfig {
-    let mut compiler = Compiler {
-        scope,
+    Compiler {
+        scope: Scope::Shared,
         receivers,
         intervals,
-        used_receivers: BTreeSet::new(),
         validation,
-    };
-    let route = compiler.route(node, &RouteConfig::default(), true);
-    if scope.is_some() {
-        return route;
     }
-    for name in receivers.difference(&compiler.used_receivers) {
-        compiler
-            .validation
-            .warnings
-            .push(format!("unused receiver {name:?}"));
-    }
-    route
+    .route(node, &RouteConfig::default(), true)
 }
 
 pub(super) fn compile_team(
@@ -92,10 +80,9 @@ pub(super) fn compile_team(
     validation: &mut Validation,
 ) -> RouteConfig {
     let mut compiler = Compiler {
-        scope: Some(Scope::Team(id)),
+        scope: Scope::Team(id),
         receivers,
         intervals,
-        used_receivers: BTreeSet::new(),
         validation,
     };
     let root = compiler.route(node, parent, true);
@@ -108,10 +95,9 @@ pub(super) fn compile_team(
 }
 
 struct Compiler<'a> {
-    scope: Option<Scope<'a>>,
+    scope: Scope<'a>,
     receivers: &'a BTreeSet<String>,
     intervals: &'a BTreeMap<String, TimeInterval>,
-    used_receivers: BTreeSet<String>,
     validation: &'a mut Validation,
 }
 
@@ -130,7 +116,7 @@ impl Compiler<'_> {
                 }
             }
             match self.scope {
-                Some(Scope::Team(_)) => {
+                Scope::Team(_) => {
                     if node.get("receiver").is_some() {
                         self.validation.problem(
                             node.field("receiver"),
@@ -138,9 +124,9 @@ impl Compiler<'_> {
                         );
                     }
                 }
-                other => {
+                Scope::Shared => {
                     self.validation.required(node, "receiver");
-                    if other.is_some() && node.get("routes").is_some() {
+                    if node.get("routes").is_some() {
                         self.validation
                             .problem(node.field("routes"), "put routing branches in team files");
                     }
@@ -160,14 +146,17 @@ impl Compiler<'_> {
         } else {
             None
         };
-        let receiver = if root && matches!(self.scope, Some(Scope::Team(_))) {
+        let receiver = if root && matches!(self.scope, Scope::Team(_)) {
             String::new()
-        } else if let Some(scope) = self.scope {
+        } else {
             match node.text("receiver") {
-                Some(name) => scope.resolve(name, self.receivers).unwrap_or_else(|msg| {
-                    self.validation.problem(node.field("receiver"), msg);
-                    String::new()
-                }),
+                Some(name) => self
+                    .scope
+                    .resolve(name, self.receivers)
+                    .unwrap_or_else(|msg| {
+                        self.validation.problem(node.field("receiver"), msg);
+                        String::new()
+                    }),
                 None => {
                     if !root && parent.receiver.is_empty() {
                         self.validation.required(node, "receiver");
@@ -175,16 +164,6 @@ impl Compiler<'_> {
                     parent.receiver.clone()
                 }
             }
-        } else if let Some(receiver) = node.text("receiver") {
-            if self.receivers.contains(receiver) {
-                self.used_receivers.insert(receiver.to_owned());
-            } else {
-                self.validation
-                    .problem(node.field("receiver"), "undefined receiver");
-            }
-            receiver.to_owned()
-        } else {
-            parent.receiver.clone()
         };
         let group_by = self.group_by(node, &parent.group_by);
         let group_wait = self

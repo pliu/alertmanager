@@ -84,7 +84,7 @@ The message is a `POST` with `Content-Type: application/json` and `User-Agent: a
 
 - Called by `dispatch` for every flush.
 - Asks [silences](silences.md) and [inhibition](inhibition.md) about each alert.
-- Reads and writes the notification log in [store](store.md). The key has the group key, the receiver name and a stable integration identifier. It uses a digest of the configured URL or file path plus an ordinal among duplicates. This preserves independent deliveries when the receiver list changes order. Older positional history is read on upgrade.
+- Reads and writes the notification log in [store](store.md). The key has the group key, the receiver name and a stable integration identifier. It uses a digest of the configured URL or file path plus an ordinal among duplicates. This preserves independent deliveries when the receiver list changes order. The configuration compiler prepares the client and integration ID once. File identities use normalized absolute paths without following symlinks. For an unchanged declaration, the previous path digest remains readable on upgrade. Positional slots from before team routing are ignored.
 
 ## Behavior
 
@@ -112,9 +112,9 @@ The webhooks of a receiver are handled concurrently and independently. The flush
 
 ### Decision
 
-Each successful delivery records a SHA-256 digest of the URL used by that attempt. The notifier checks the current destination, including changes to `url_file`, before using history from the same receiver and integration. The same URL is used for deciding and sending each attempt. Retries reread rotating files and recalculate the payload. A different destination starts with empty history for delivery. When only resolutions remain, remove the ended fingerprints from the old entry without notifying the new endpoint. Disabled or muted resolutions need no URL read. A legacy record without a digest still counts for resolutions and triggers an early refresh for firing alerts.
+Each successful delivery records a SHA-256 digest of the URL used by that attempt. The notifier checks the current destination, including changes to `url_file`, before using history from the same receiver and integration. For a firing group, the notifier can skip an unchanged file-backed destination using a separately bounded lookup. When a delivery is needed, it reads the file again after obtaining a send permit. The same URL is used for the final decision and request. Retries reread rotating files and recalculate the payload. A different destination starts with empty history for delivery. When only resolutions remain, remove the ended fingerprints from the old entry without notifying the new endpoint. Disabled or muted resolutions need no URL read. A legacy record without a digest still counts for resolutions and triggers an early refresh for firing alerts.
 
-`known` is the set `entry.firing`, or empty without an entry. `ended` is the set of alerts in `known` that are now resolved, muted or not. The first matching row applies:
+`known` contains members of `entry.firing` whose individual recovery deadlines have yet to pass. It is empty without an entry. `ended` is the set of alerts in `known` that are now resolved, muted or not. The first matching row applies:
 
 | Condition | Decision |
 |---|---|
@@ -124,7 +124,7 @@ Each successful delivery records a SHA-256 digest of the URL used by that attemp
 | `ended` is not empty | RecordOnly with `known` minus `ended` |
 | Otherwise | Skip |
 
-`Send` contains all firing alerts that are not muted. If `send_resolved` is true, it also contains the resolved alerts that are not muted and are in `known`. The recorded set is exactly the firing alerts sent, before `max_alerts` is applied.
+`Send` contains all firing alerts that are not muted. If `send_resolved` is true, it also contains the resolved alerts that are not muted and are in `known`. For observed alerts, the recorded set reflects firing alerts selected before `max_alerts` is applied. After restart a group may be incomplete. Keep previously reported members missing from the flush eligible for resolution at the same destination until their original history expiry. Sending or retiring another member cannot extend that deadline. A replayed member follows the normal rules.
 
 Consequences:
 

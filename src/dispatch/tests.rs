@@ -121,7 +121,11 @@ fn scripted(
         active: AtomicUsize::new(0),
     });
     let dispatcher = Dispatcher::new(
-        Arc::new(Router::new(&route)),
+        Arc::new(Router::from_roots(
+            &route,
+            std::iter::empty(),
+            Default::default(),
+        )),
         flusher.clone(),
         Arc::new(TokioClock::new(EPOCH)),
     );
@@ -312,9 +316,9 @@ async fn routes_an_alert_to_two_groups_and_deduplicates_the_latest_revision_at_s
 
     let groups = dispatcher.groups();
     assert_eq!(groups.len(), 2);
-    assert_eq!(groups[0].key, "{}/{true}#2:{}");
+    assert_eq!(groups[0].key, "shared/{}/{true}#2:{}");
     assert!(groups[0].labels.is_empty());
-    assert_eq!(groups[1].key, r#"{}/{true}:{alertname="both"}"#);
+    assert_eq!(groups[1].key, r#"shared/{}/{true}:{alertname="both"}"#);
     assert_eq!(groups[1].labels["alertname"], "both");
     for group in groups {
         assert_eq!(group.alerts.len(), 1);
@@ -376,7 +380,11 @@ fn concurrent_inserts_during_empty_group_removal_are_all_flushed() {
     };
 
     let dispatcher = Arc::new(Dispatcher::new(
-        Arc::new(Router::new(&config)),
+        Arc::new(Router::from_roots(
+            &config,
+            std::iter::empty(),
+            Default::default(),
+        )),
         Arc::new(Mutex::new(RacingFlusher {
             barrier: barrier.clone(),
             seen,
@@ -441,7 +449,7 @@ async fn repeated_reloads_cannot_postpone_first_notification() {
         assert!(flushes.try_recv().is_err());
         let (alerts, deadlines) = dispatcher.drain(Duration::ZERO).await;
         (dispatcher, _, flushes) = scripted(route(10, 20), []);
-        dispatcher.stage(dispatcher.route(alerts), &deadlines);
+        dispatcher.stage(dispatcher.route(alerts));
         dispatcher.activate(&deadlines);
     }
     let flush = flushes.recv().await.unwrap();
@@ -463,7 +471,7 @@ async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
     tick(2).await;
     let (pending, deadlines) = dispatcher.drain(seconds(1)).await;
     let (next, _, mut flushes) = scripted(route(5, 20), []);
-    next.stage(next.route(pending), &deadlines);
+    next.stage(next.route(pending));
     next.activate(&deadlines);
     let _ = flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(20));
@@ -492,7 +500,7 @@ async fn reload_retries_an_interrupted_flush_immediately() {
     flushes.recv().await.unwrap();
     let (pending, deadlines) = dispatcher.drain(seconds(5)).await;
     let (next, _, mut flushes) = scripted(route(0, 300), []);
-    next.stage(next.route(pending), &deadlines);
+    next.stage(next.route(pending));
     next.activate(&deadlines);
     flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(5));
@@ -504,9 +512,9 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
     let (old, _, mut sent) = scripted(route(0, 30), [Step::SuccessAfter(3)]);
     old.publish(old.route([alert("done", 1, -5, 0), alert("updated", 2, -5, 0)]));
     sent.recv().await.unwrap();
-    let (held, before) = old.snapshot();
+    let (held, _) = old.snapshot();
     let (next, _, mut flushes) = scripted(route(0, 30), []);
-    next.stage(next.route(held), &before);
+    next.stage(next.route(held));
     next.insert(alert("updated", 3, -5, 0));
     next.insert(alert("new", 4, -5, 0));
     let (_, after) = old.drain(seconds(5)).await;
@@ -522,7 +530,7 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
 #[tokio::test(start_paused = true)]
 async fn buffered_group_wait_starts_at_ingestion_and_elapsed_wait_fires_on_activation() {
     let (next, _, mut flushes) = scripted(route(3, 30), []);
-    next.stage(next.route(Vec::<Arc<Alert>>::new()), &Deadlines::new());
+    next.stage(next.route(Vec::<Arc<Alert>>::new()));
     tick(1).await;
     next.insert(alert("fresh", 1, 1, 90));
     tick(5).await;

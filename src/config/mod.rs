@@ -131,25 +131,32 @@ impl fmt::Display for ConfigError {
     }
 }
 
-/// Unit-test isolated route, webhook and interval declarations.
 #[cfg(test)]
-pub(crate) fn parse_fragment(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
-    compile_general(&yaml::read(yaml)?, base, None)
+pub(crate) fn general_fixture(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
+    let mut value = yaml::read(yaml)?;
+    if value.is_mapping() && value.get("teams_dir").is_none() {
+        value["teams_dir"] = "teams".into();
+    }
+    compile_general(&value, base)
 }
 
-fn compile_general(
-    value: &serde_yaml_ng::Value,
-    base: &Path,
-    scope: Option<Scope<'_>>,
-) -> Result<Config, ConfigError> {
+#[cfg(test)]
+pub(crate) fn add_test_team(config: &mut Config, yaml: &str) -> Result<(), ConfigError> {
+    let id = TeamId::parse("test").unwrap();
+    let (team, warnings) =
+        teams::compile_team(&id, Path::new("teams/test/alertmanager.yml"), yaml, config)?;
+    config.warnings.extend(warnings);
+    config.teams.insert(id, team);
+    Ok(())
+}
+
+fn compile_general(value: &serde_yaml_ng::Value, base: &Path) -> Result<Config, ConfigError> {
     let mut validation = Validation {
         problems: yaml::check(value)?,
         warnings: Vec::new(),
     };
     let root = Node::root(value);
-    if scope.is_some() {
-        validation.required(&root, "teams_dir");
-    }
+    validation.required(&root, "teams_dir");
     let resolve_timeout = root.get("global").map_or(DEFAULT_RESOLVE, |global| {
         validation.duration(&global, "resolve_timeout", DEFAULT_RESOLVE, false)
     });
@@ -178,7 +185,7 @@ fn compile_general(
         tokio::sync::Semaphore::MAX_PERMITS,
     );
     validation.required(&root, "receivers");
-    let receivers = receivers(&root, base, scope, &mut validation);
+    let receivers = receivers(&root, base, Scope::Shared, &mut validation);
     let receiver_names = receivers.keys().cloned().collect();
 
     let mut time_intervals = BTreeMap::new();
@@ -217,15 +224,9 @@ fn compile_general(
         }
     }
 
-    let route = validation.required(&root, "route").map(|node| {
-        route::compile_tree(
-            &node,
-            &receiver_names,
-            &time_intervals,
-            scope,
-            &mut validation,
-        )
-    });
+    let route = validation
+        .required(&root, "route")
+        .map(|node| route::compile_tree(&node, &receiver_names, &time_intervals, &mut validation));
     if !validation.problems.is_empty() {
         return Err(ConfigError {
             problems: validation.problems,
@@ -241,7 +242,10 @@ fn compile_general(
         route: route.expect("validated configuration has a root route"),
         receivers,
         teams: BTreeMap::new(),
-        teams_dir: String::new(),
+        teams_dir: root
+            .text("teams_dir")
+            .expect("validated teams directory")
+            .to_owned(),
         report: ReloadReport::default(),
         version: [0; 32],
         inhibit_rules,
@@ -253,24 +257,24 @@ fn compile_general(
 fn receivers(
     root: &Node<'_>,
     base: &Path,
-    scope: Option<Scope<'_>>,
+    scope: Scope<'_>,
     validation: &mut Validation,
 ) -> BTreeMap<String, Arc<Receiver>> {
     let mut receivers = BTreeMap::new();
     let mut receiver_names = BTreeSet::new();
     for node in root.list("receivers") {
         let name = validation.name(&node, None, &mut receiver_names);
+        let mut ids = webhook::IntegrationIds::default();
         let webhooks = node
             .list("webhook_configs")
             .iter()
-            .filter_map(|node| webhook::compile(node, base, validation))
+            .filter_map(|node| webhook::compile(node, base, validation, &mut ids))
             .map(Arc::new)
             .collect();
         if let Some(name) = name {
-            let name = match scope.map(|s| s.definition(&name)) {
-                None => name,
-                Some(Ok(name)) => name,
-                Some(Err(msg)) => {
+            let name = match scope.definition(&name) {
+                Ok(name) => name,
+                Err(msg) => {
                     validation.problem(node.field("name"), msg);
                     continue;
                 }

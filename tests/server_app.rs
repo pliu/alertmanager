@@ -6,7 +6,7 @@ use alertmanager::alerts::{Alert, LabelSet};
 use alertmanager::config;
 use alertmanager::server::{self, App};
 use alertmanager::store::{
-    MemoryStore, NotificationEntry, NotificationKey, NotificationLog, Record, StateStore,
+    NotificationEntry, NotificationKey, NotificationLog, Record, StateStore, Store,
 };
 use alertmanager::time::{SystemClock, TokioClock};
 use axum::http::StatusCode;
@@ -96,7 +96,7 @@ impl TestApp {
             App::new(
                 config_file.clone(),
                 config,
-                Arc::new(MemoryStore::new()),
+                Arc::new(Store::in_memory()),
                 Arc::new(SystemClock),
                 Url::parse(EXTERNAL_URL).unwrap(),
                 Duration::from_secs(3600),
@@ -522,8 +522,9 @@ async fn disconnected_reload_finishes_after_old_flush() {
 #[tokio::test(start_paused = true)]
 async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
     let now = DateTime::UNIX_EPOCH;
-    let store = Arc::new(MemoryStore::new());
+    let store = Arc::new(Store::in_memory());
     let record = NotificationEntry {
+        unseen_until_ms: Default::default(),
         destination: None,
         key: NotificationKey {
             group_key: "group".into(),
@@ -640,7 +641,7 @@ async fn no_dead_source_after_reload() {
     let app = App::new(
         file.clone(),
         config::load(&file).unwrap(),
-        Arc::new(MemoryStore::new()),
+        Arc::new(Store::in_memory()),
         Arc::new(TokioClock::new(now)),
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(3600),
@@ -737,7 +738,7 @@ receivers: [{name: main}, {name: fast}, {name: slow}]
     let app = App::new(
         file.clone(),
         config::load(&file).unwrap(),
-        Arc::new(MemoryStore::new()),
+        Arc::new(Store::in_memory()),
         Arc::new(TokioClock::new(now)),
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(3600),
@@ -751,6 +752,7 @@ receivers: [{name: main}, {name: fast}, {name: slow}]
     sleep(Duration::from_secs(2)).await;
     assert_eq!(app.pipeline().await.group_count(), 1);
     app.ingest(vec![firing_alert("B")]).await.unwrap();
+    app.ingest(vec![a, firing_alert("B")]).await.unwrap();
     app.reload().await.unwrap();
     let groups = app.pipeline().await.groups();
     assert_eq!(groups.len(), 2);
@@ -775,7 +777,7 @@ async fn replayed_resolution_does_not_displace_a_live_refresh() {
     let app = App::new(
         file.clone(),
         config::load(&file).unwrap(),
-        Arc::new(MemoryStore::new()),
+        Arc::new(Store::in_memory()),
         Arc::new(TokioClock::new(now)),
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(3600),
@@ -788,6 +790,9 @@ async fn replayed_resolution_does_not_displace_a_live_refresh() {
     assert_eq!(app.pipeline().await.group_count(), 0);
     let live = firing_alert("live");
     app.ingest(vec![live.clone()]).await.unwrap();
+    app.ingest(vec![live.clone(), old.clone()]).await.unwrap();
+    sleep(Duration::from_secs(62)).await;
+    assert!(app.alerts().get(old.labels.fingerprint()).is_none());
     app.ingest(vec![live.clone(), old]).await.unwrap();
     let mut unknown = firing_alert("unknown");
     unknown.ends_at = now;

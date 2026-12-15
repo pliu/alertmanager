@@ -26,6 +26,7 @@ fn silence(id: u128, comment: &str, updated_at: DateTime<Utc>) -> Silence {
 
 fn notification(group_key: &str, notified_at: DateTime<Utc>) -> NotificationEntry {
     NotificationEntry {
+        unseen_until_ms: Default::default(),
         destination: None,
         key: NotificationKey {
             group_key: group_key.into(),
@@ -67,8 +68,8 @@ async fn merge_converges_for_all_permutations_and_repeated_inputs() {
 
     for order in orders {
         let dir = tempfile::tempdir().unwrap();
-        let memory = MemoryStore::new();
-        let disk = RedbStore::open(dir.path()).unwrap();
+        let memory = Store::in_memory();
+        let disk = Store::open(dir.path()).unwrap();
         for store in [&memory as &dyn StateStore, &disk] {
             for (versions, updates_revision) in
                 [(&silence_versions, true), (&notification_versions, false)]
@@ -102,8 +103,8 @@ async fn merge_converges_for_all_permutations_and_repeated_inputs() {
 #[tokio::test]
 async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
     let dir = tempfile::tempdir().unwrap();
-    let memory = MemoryStore::new();
-    let disk = RedbStore::open(dir.path()).unwrap();
+    let memory = Store::in_memory();
+    let disk = Store::open(dir.path()).unwrap();
     let cutoff = NOW + TimeDelta::minutes(1);
     let mut first = silence(1, "expires at cutoff", NOW);
     first.expires_at = cutoff;
@@ -162,14 +163,14 @@ async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
     }
     let expected = disk.snapshot();
     drop(disk);
-    assert_eq!(RedbStore::open(dir.path()).unwrap().snapshot(), expected);
+    assert_eq!(Store::open(dir.path()).unwrap().snapshot(), expected);
 }
 
 #[tokio::test]
 async fn reopens_records_with_the_same_timestamp_precision_and_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested").join("data");
-    let store = RedbStore::open(&path).unwrap();
+    let store = Store::open(&path).unwrap();
     let mut record = silence(1, "new silence", NOW);
     record.updated_at += TimeDelta::microseconds(1_234);
     store
@@ -188,7 +189,7 @@ async fn reopens_records_with_the_same_timestamp_precision_and_keys() {
 
     let expected = store.snapshot();
     drop(store);
-    let reopened = RedbStore::open(&path).unwrap();
+    let reopened = Store::open(&path).unwrap();
     assert_eq!(reopened.snapshot(), expected);
     assert_eq!(reopened.notification(&entry.key).as_deref(), Some(&entry));
     assert!(!reopened.merge(Record::Silence(record), NOW).await.unwrap());
@@ -197,19 +198,16 @@ async fn reopens_records_with_the_same_timestamp_precision_and_keys() {
 #[test]
 fn refuses_a_locked_file() {
     let dir = tempfile::tempdir().unwrap();
-    let first = RedbStore::open(dir.path()).unwrap();
-    assert!(matches!(
-        RedbStore::open(dir.path()),
-        Err(StoreError::Locked)
-    ));
+    let first = Store::open(dir.path()).unwrap();
+    assert!(matches!(Store::open(dir.path()), Err(StoreError::Locked)));
     drop(first);
-    assert!(RedbStore::open(dir.path()).is_ok());
+    assert!(Store::open(dir.path()).is_ok());
 }
 
 #[test]
 fn rejects_an_unknown_version_without_reinitializing() {
     let dir = tempfile::tempdir().unwrap();
-    drop(RedbStore::open(dir.path()).unwrap());
+    drop(Store::open(dir.path()).unwrap());
     let path = dir.path().join("state.redb");
     let database = Database::open(&path).unwrap();
     let tx = database.begin_write().unwrap();
@@ -221,7 +219,7 @@ fn rejects_an_unknown_version_without_reinitializing() {
     drop(database);
 
     assert!(matches!(
-        RedbStore::open(dir.path()),
+        Store::open(dir.path()),
         Err(StoreError::UnsupportedVersion(42))
     ));
     let database = Database::open(path).unwrap();
@@ -240,7 +238,7 @@ fn rejects_an_unknown_version_without_reinitializing() {
 #[test]
 fn rejects_a_corrupt_record_without_discarding_it() {
     let dir = tempfile::tempdir().unwrap();
-    drop(RedbStore::open(dir.path()).unwrap());
+    drop(Store::open(dir.path()).unwrap());
     let path = dir.path().join("state.redb");
     let database = Database::open(&path).unwrap();
     let tx = database.begin_write().unwrap();
@@ -254,7 +252,7 @@ fn rejects_a_corrupt_record_without_discarding_it() {
     drop(database);
 
     assert!(matches!(
-        RedbStore::open(dir.path()),
+        Store::open(dir.path()),
         Err(StoreError::Corrupt(_))
     ));
     let database = Database::open(path).unwrap();
@@ -273,7 +271,7 @@ fn rejects_existing_non_database_files_without_overwriting_them() {
     for bytes in [b"".as_slice(), b"not a database"] {
         std::fs::write(&path, bytes).unwrap();
         assert!(matches!(
-            RedbStore::open(dir.path()),
+            Store::open(dir.path()),
             Err(StoreError::Corrupt(_))
         ));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -291,17 +289,17 @@ fn interrupted_initialization_leaves_the_final_path_available() {
     let (_, leftover) = staged.keep().unwrap();
     assert!(!dir.path().join("state.redb").exists());
 
-    let store = RedbStore::open(dir.path()).unwrap();
+    let store = Store::open(dir.path()).unwrap();
     assert!(store.snapshot().is_empty());
     assert!(leftover.exists());
     drop(store);
-    assert!(RedbStore::open(dir.path()).unwrap().snapshot().is_empty());
+    assert!(Store::open(dir.path()).unwrap().snapshot().is_empty());
 }
 
 #[tokio::test]
 async fn cancelling_callers_keeps_disk_and_memory_in_sync() {
     let dir = tempfile::tempdir().unwrap();
-    let store = RedbStore::open(dir.path()).unwrap();
+    let store = Store::open(dir.path()).unwrap();
     let record = silence(1, "submitted", NOW);
     let skipped = silence(2, "cancelled while queued", NOW);
     // Hold a redb writer so the blocking worker cannot complete its transaction
@@ -317,7 +315,7 @@ async fn cancelling_callers_keeps_disk_and_memory_in_sync() {
     let expected = vec![Record::Silence(record.clone())];
     assert_eq!(store.snapshot(), expected);
     drop(store);
-    let store = RedbStore::open(dir.path()).unwrap();
+    let store = Store::open(dir.path()).unwrap();
     assert_eq!(store.snapshot(), expected);
 
     let tx = pause_disk_writes(&store).await;
@@ -327,10 +325,10 @@ async fn cancelling_callers_keeps_disk_and_memory_in_sync() {
     drop(store.inner.writer.lock().await);
     assert!(store.snapshot().is_empty());
     drop(store);
-    assert!(RedbStore::open(dir.path()).unwrap().snapshot().is_empty());
+    assert!(Store::open(dir.path()).unwrap().snapshot().is_empty());
 }
 
-async fn pause_disk_writes(store: &RedbStore) -> redb::WriteTransaction {
+async fn pause_disk_writes(store: &Store) -> redb::WriteTransaction {
     let guard = store.inner.writer.lock().await;
     guard
         .as_ref()
@@ -388,9 +386,9 @@ impl StorageBackend for FailOnSync {
     }
 }
 
-fn store_with_sync_fault(data_dir: &Path) -> (RedbStore, Arc<AtomicUsize>) {
+fn store_with_sync_fault(data_dir: &Path) -> (Store, Arc<AtomicUsize>) {
     let path = data_dir.join("state.redb");
-    drop(RedbStore::open(data_dir).unwrap());
+    drop(Store::open(data_dir).unwrap());
     let file = std::fs::File::options()
         .read(true)
         .write(true)
@@ -403,7 +401,7 @@ fn store_with_sync_fault(data_dir: &Path) -> (RedbStore, Arc<AtomicUsize>) {
             fail_on_sync: fail_on_sync.clone(),
         })
         .unwrap();
-    let store = RedbStore {
+    let store = Store {
         inner: Arc::new(StoreInner {
             writer: Arc::new(Mutex::new(Some(disk::Disk::new(path, database)))),
             ..StoreInner::default()
@@ -444,7 +442,7 @@ async fn failed_commit_leaves_cached_value_and_revision_unchanged() {
         assert_eq!(store.silence_revision(), fail_at as u64);
         let expected = store.snapshot();
         drop(store);
-        assert_eq!(RedbStore::open(dir.path()).unwrap().snapshot(), expected);
+        assert_eq!(Store::open(dir.path()).unwrap().snapshot(), expected);
     }
 }
 
@@ -468,13 +466,13 @@ async fn purge_can_retry_after_a_failed_commit() {
     assert_eq!(store.silence_revision(), 2);
     assert!(store.snapshot().is_empty());
     drop(store);
-    assert!(RedbStore::open(dir.path()).unwrap().snapshot().is_empty());
+    assert!(Store::open(dir.path()).unwrap().snapshot().is_empty());
 }
 
 #[tokio::test]
 async fn replacement_commits_both_silences_or_neither_across_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let open = || RedbStore::open(dir.path()).unwrap();
+    let open = || Store::open(dir.path()).unwrap();
     let old = silence(1, "first", NOW);
     let mut ended = silence(1, "first", NOW + TimeDelta::seconds(1));
     ended.ends_at = NOW;
@@ -529,7 +527,7 @@ async fn sync_failure_cannot_split_a_silence_replacement() {
         assert!(store.silence(new.id).is_none());
         drop(store);
         // The failed sync can occur on either side of the durable commit.
-        let reopened = RedbStore::open(dir.path()).unwrap();
+        let reopened = Store::open(dir.path()).unwrap();
         if fail_at == 1 {
             assert_eq!(reopened.silence(old.id).as_deref(), Some(&old));
             assert!(reopened.silence(new.id).is_none());
@@ -580,6 +578,50 @@ async fn guarded_silence_update_after_ambiguous_expiry() {
         let result = silences.set_if_current(draft, Some(expected)).await;
         assert_eq!(result, Err(SilenceError::Conflict));
     }
+}
 
-    // This probe reuses the existing redb fault injector. Run inside src/store/tests.rs.
+#[tokio::test(start_paused = true)]
+async fn expire_recovers_an_ambiguous_extension_before_checking_the_end_time() {
+    use crate::silences::{SilenceError, SilenceInput, Silences};
+    use crate::time::TokioClock;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, fault) = store_with_sync_fault(dir.path());
+    let store = Arc::new(store);
+    let silences = Silences::new(
+        store.clone(),
+        Arc::new(TokioClock::new(NOW)),
+        Duration::from_secs(7200),
+    );
+    let mut draft = SilenceInput {
+        id: None,
+        selector: "labels.env == 'prod'".into(),
+        starts_at: Some(NOW),
+        ends_at: NOW + TimeDelta::minutes(10),
+        created_by: "operator".into(),
+        comment: "original".into(),
+    };
+    let id = silences.set(draft.clone()).await.unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    draft.id = Some(id);
+    draft.ends_at = NOW + TimeDelta::minutes(60);
+    fault.store(2, Ordering::Relaxed);
+    assert!(matches!(
+        silences.set(draft).await,
+        Err(SilenceError::Store(StoreError::Io(_)))
+    ));
+    tokio::time::advance(Duration::from_secs(900)).await;
+    silences.expire(id).await.unwrap();
+    let now = NOW + TimeDelta::seconds(901);
+    assert!(silences.get(id).unwrap().ends_at <= now);
+    store
+        .merge(Record::Notification(notification("unrelated", now)), now)
+        .await
+        .unwrap();
+    assert!(
+        silences.get(id).unwrap().ends_at <= now,
+        "silence became active after successful expire. end={} now={}",
+        silences.get(id).unwrap().ends_at,
+        now
+    );
 }

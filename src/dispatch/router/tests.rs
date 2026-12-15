@@ -9,9 +9,10 @@ fn route_ids(routes: &[Arc<Route>]) -> Vec<&str> {
     routes.iter().map(|route| route.id.as_str()).collect()
 }
 
-fn parse(yaml: &str) -> Router {
-    let config = config::parse_fragment(yaml, Path::new(".")).unwrap();
-    Router::new(&config.route)
+fn parse(general: &str, team: &str) -> Router {
+    let mut config = config::general_fixture(general, Path::new(".")).unwrap();
+    config::add_test_team(&mut config, team).unwrap();
+    Router::from_config(&config)
 }
 
 #[test]
@@ -20,36 +21,41 @@ fn finds_deepest_matches_in_order_and_respects_continue_at_each_level() {
         r#"
 route:
   receiver: default
+receivers: [{name: default}]
+"#,
+        r#"route:
   routes:
     - selector: 'labels.team == "db"'
+      receiver: shared/default
       continue: true
       routes:
         - selector: 'labels.cluster == "a"'
         - selector: 'labels.cluster != ""'
     - selector: 'labels.team.startsWith("d")'
+      receiver: shared/default
       routes:
         - selector: 'labels.cluster == "a"'
           continue: true
     - selector: 'labels.team.endsWith("b")'
-receivers: [{name: default}]
+      receiver: shared/default
 "#,
     );
 
     assert_eq!(
         route_ids(&router.find(&labels(&[("team", "db"), ("cluster", "a")]))),
         [
-            r#"{}/{labels.team == "db"}/{labels.cluster == "a"}"#,
-            r#"{}/{labels.team.startsWith("d")}/{labels.cluster == "a"}"#,
+            r#"team/test/{}/{labels.team == "db"}/{labels.cluster == "a"}"#,
+            r#"team/test/{}/{labels.team.startsWith("d")}/{labels.cluster == "a"}"#,
         ]
     );
     assert_eq!(
         route_ids(&router.find(&labels(&[("team", "db")]))),
         [
-            r#"{}/{labels.team == "db"}"#,
-            r#"{}/{labels.team.startsWith("d")}"#
+            r#"team/test/{}/{labels.team == "db"}"#,
+            r#"team/test/{}/{labels.team.startsWith("d")}"#
         ]
     );
-    assert_eq!(route_ids(&router.find(&LabelSet::empty())), ["{}"]);
+    assert_eq!(route_ids(&router.find(&LabelSet::empty())), ["shared/{}"]);
 }
 
 #[test]
@@ -58,32 +64,38 @@ fn numbers_duplicate_selectors_per_parent_and_preserves_configured_text() {
         r#"
 route:
   receiver: default
+receivers: [{name: default}]
+"#,
+        r#"route:
   routes:
     - selector: 'true'
+      receiver: shared/default
       continue: true
       routes:
         - selector: 'true'
           continue: true
         - selector: 'true'
     - selector: ' true '
+      receiver: shared/default
       continue: true
     - selector: 'true'
+      receiver: shared/default
       continue: true
       routes:
         - selector: 'true'
     - selector: 'true'
-receivers: [{name: default}]
+      receiver: shared/default
 "#,
     );
 
     assert_eq!(
         route_ids(&router.find(&LabelSet::empty())),
         [
-            "{}/{true}/{true}",
-            "{}/{true}/{true}#2",
-            "{}/{ true }",
-            "{}/{true}#2/{true}",
-            "{}/{true}#3",
+            "team/test/{}/{true}/{true}",
+            "team/test/{}/{true}/{true}#2",
+            "team/test/{}/{ true }",
+            "team/test/{}/{true}#2/{true}",
+            "team/test/{}/{true}#3",
         ]
     );
 }
@@ -94,21 +106,25 @@ fn reports_a_failing_selector_with_its_route_id_and_tries_later_siblings() {
         r#"
 route:
   receiver: default
+receivers: [{name: default}]
+"#,
+        r#"route:
   routes:
     - selector: 'int(labels.port) > 80'
+      receiver: shared/default
     - selector: 'has(labels.port)'
-receivers: [{name: default}]
+      receiver: shared/default
 "#,
     );
     let (log, _guard) = capture_logs();
 
     assert_eq!(
         route_ids(&router.find(&labels(&[("port", "bad")]))),
-        ["{}/{has(labels.port)}"]
+        ["team/test/{}/{has(labels.port)}"]
     );
     assert!(
         log.text()
-            .contains(r#"kind="route" id="{}/{int(labels.port) > 80}""#)
+            .contains(r#"kind="route" id="team/test/{}/{int(labels.port) > 80}""#)
     );
 }
 
@@ -122,10 +138,6 @@ route:
   group_wait: 7s
   group_interval: 2m
   repeat_interval: 20m
-  routes:
-    - selector: 'labels.team == "db"'
-      mute_time_intervals: [weekends]
-      active_time_intervals: [business-hours]
 receivers: [{name: default}]
 time_intervals:
   - name: weekends
@@ -133,12 +145,19 @@ time_intervals:
   - name: business-hours
     time_intervals: [{weekdays: ['monday:friday']}]
 "#,
+        r#"route:
+  routes:
+    - selector: 'labels.team == "db"'
+      receiver: shared/default
+      mute_time_intervals: [weekends]
+      active_time_intervals: [business-hours]
+"#,
     );
     let labels = labels(&[("cluster", "a"), ("team", "db"), ("alertname", "Down")]);
     let routes = router.find(&labels);
     let route = &routes[0];
-    assert_eq!(route.id, r#"{}/{labels.team == "db"}"#);
-    assert_eq!(route.receiver, "default");
+    assert_eq!(route.id, r#"team/test/{}/{labels.team == "db"}"#);
+    assert_eq!(route.receiver, "shared/default");
     assert_eq!(route.group_wait, Duration::from_secs(7));
     assert_eq!(route.group_interval, Duration::from_secs(120));
     assert_eq!(route.repeat_interval, Duration::from_secs(1200));
@@ -168,7 +187,7 @@ time_intervals:
     );
     assert_eq!(
         route.group_key(&group_labels),
-        r#"{}/{labels.team == "db"}:{alertname="Down", cluster="a"}"#
+        r#"team/test/{}/{labels.team == "db"}:{alertname="Down", cluster="a"}"#
     );
 }
 
@@ -179,10 +198,13 @@ fn groups_by_all_or_no_labels_and_quotes_values_as_json() {
 route:
   receiver: default
   group_by: ['...']
+receivers: [{name: default}]
+"#,
+        r#"route:
   routes:
     - selector: 'has(labels.ungrouped)'
+      receiver: shared/default
       group_by: []
-receivers: [{name: default}]
 "#,
     );
     let all = labels(&[("z", "last"), ("a", "quote\"\nline\\")]);
@@ -191,7 +213,7 @@ receivers: [{name: default}]
     assert_eq!(&group_labels, all.as_map());
     assert_eq!(
         routes[0].group_key(&group_labels),
-        r#"{}:{a="quote\"\nline\\", z="last"}"#
+        r#"shared/{}:{a="quote\"\nline\\", z="last"}"#
     );
 
     let ungrouped = labels(&[("ungrouped", "yes")]);
@@ -200,7 +222,7 @@ receivers: [{name: default}]
     assert!(group_labels.is_empty());
     assert_eq!(
         routes[0].group_key(&group_labels),
-        "{}/{has(labels.ungrouped)}:{}"
+        "team/test/{}/{has(labels.ungrouped)}:{}"
     );
 }
 
@@ -211,13 +233,16 @@ fn delimiters_in_labels_and_selector_comments_cannot_merge_groups() {
 route:
   receiver: default
   group_by: ['...']
+receivers: [{name: default}, {name: second}]
+"#,
+        r#"route:
   routes:
     - selector: 'true // parent'
+      receiver: shared/default
       continue: true
       routes: [{selector: 'true'}]
     - selector: 'true // parent}/{true'
-      receiver: second
-receivers: [{name: default}, {name: second}]
+      receiver: shared/second
 "#,
     );
     let first = labels(&[("a", "b"), ("c", "d")]);

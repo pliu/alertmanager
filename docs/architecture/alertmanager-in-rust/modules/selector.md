@@ -123,4 +123,4 @@ The rewritten tree is split at its top-level `&&` operators, recursively. Each p
 | Target only | Refers to `target` but not `source` |
 | Residual | Everything else, including parts that refer to neither |
 
-The parts narrow the candidates. Only evaluation of the entire expression establishes a match within the shared iteration and value budgets. A class without parts matches everything. An expression with a top-level `||` is a single residual part, which is correct but slow.
+Compilation extracts joins and the two single-alert filters. The public residual evaluator builds and caches its expression on first use. Inhibition only needs the filters and the full expression. Only evaluation of the entire expression establishes a match within the shared iteration and value budgets. A class without parts matches everything. An expression with a top-level `||` is a single residual part, which is correct but slow.

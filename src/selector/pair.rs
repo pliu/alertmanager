@@ -15,7 +15,9 @@ pub struct PairSelector {
     expression: IdedExpr,
     depth: usize,
     joins: Vec<(String, String)>,
-    parts: PartialExpressions,
+    source_filter: Option<IdedExpr>,
+    target_filter: Option<IdedExpr>,
+    residual: std::sync::OnceLock<Option<Box<IdedExpr>>>,
 }
 
 impl PairSelector {
@@ -24,17 +26,11 @@ impl PairSelector {
         let mut joins = Vec::new();
         // A rule whose root is a disjunction stays in the residual class.
         let mut parts = if binary_args(&expression, operators::LOGICAL_OR).is_some() {
-            PartialExpressions {
-                residual: Some(expression.clone()),
-                ..PartialExpressions::default()
-            }
+            PartialExpressions::default()
         } else {
-            split(&expression, &mut joins)
+            split(&expression, Some(&mut joins))
         };
-        for part in [&mut parts.source, &mut parts.target, &mut parts.residual]
-            .into_iter()
-            .flatten()
-        {
+        for part in [&mut parts.source, &mut parts.target].into_iter().flatten() {
             guard_value(part);
         }
         guard_value(&mut expression);
@@ -47,7 +43,9 @@ impl PairSelector {
             expression,
             depth,
             joins,
-            parts,
+            source_filter: parts.source,
+            target_filter: parts.target,
+            residual: Default::default(),
         })
     }
 
@@ -62,7 +60,7 @@ impl PairSelector {
 
     pub fn source_matches(&self, source: &LabelSet) -> Result<bool, EvalError> {
         self.part_matches(
-            &self.parts.source,
+            self.source_filter.as_ref(),
             &PairLabels {
                 source: Some(source.label_map()),
                 target: None,
@@ -72,7 +70,7 @@ impl PairSelector {
 
     pub fn target_matches(&self, target: &LabelSet) -> Result<bool, EvalError> {
         self.part_matches(
-            &self.parts.target,
+            self.target_filter.as_ref(),
             &PairLabels {
                 source: None,
                 target: Some(target.label_map()),
@@ -86,7 +84,21 @@ impl PairSelector {
         source: &LabelSet,
         target: &LabelSet,
     ) -> Result<bool, EvalError> {
-        self.part_matches(&self.parts.residual, &PairLabels::new(source, target))
+        // Inhibition always evaluates the full expression. Build the standalone
+        // residual only for callers explicitly asking to evaluate it.
+        let residual = self.residual.get_or_init(|| {
+            let Expr::Call(guard) = &self.expression.expr else {
+                unreachable!("guard_value wraps the root")
+            };
+            let root = &guard.args[0];
+            if binary_args(root, operators::LOGICAL_OR).is_some() {
+                return Some(Box::new(self.expression.clone()));
+            }
+            let mut part = split(root, None).residual?;
+            guard_value(&mut part);
+            Some(Box::new(part))
+        });
+        self.part_matches(residual.as_deref(), &PairLabels::new(source, target))
     }
 
     /// Evaluate the full expression with CEL's conjunction and error semantics.
@@ -100,10 +112,10 @@ impl PairSelector {
 
     fn part_matches(
         &self,
-        part: &Option<IdedExpr>,
+        part: Option<&IdedExpr>,
         labels: &PairLabels<'_>,
     ) -> Result<bool, EvalError> {
-        part.as_ref().map_or(Ok(true), |expression| {
+        part.map_or(Ok(true), |expression| {
             evaluate_bool(expression, labels, self.depth)
         })
     }
@@ -141,9 +153,11 @@ struct PartialExpressions {
     residual: Option<IdedExpr>,
 }
 
-fn split(node: &IdedExpr, joins: &mut Vec<(String, String)>) -> PartialExpressions {
+// With a join collector, extract only the two candidate filters and joins.
+// Without one, extract the complementary expression.
+fn split(node: &IdedExpr, mut joins: Option<&mut Vec<(String, String)>>) -> PartialExpressions {
     if let Some([left, right]) = binary_args(node, operators::LOGICAL_AND) {
-        let left = split(left, joins);
+        let left = split(left, joins.as_deref_mut());
         let right = split(right, joins);
         return PartialExpressions {
             source: conjunction(node.id, left.source, right.source),
@@ -154,15 +168,18 @@ fn split(node: &IdedExpr, joins: &mut Vec<(String, String)>) -> PartialExpressio
 
     let mut parts = PartialExpressions::default();
     if let Some((source, target)) = join_labels(node) {
-        joins.push((source.to_owned(), target.to_owned()));
+        if let Some(joins) = joins {
+            joins.push((source.to_owned(), target.to_owned()));
+        }
     } else {
         let part = match (
             references(node, SOURCE_LABELS),
             references(node, TARGET_LABELS),
         ) {
-            (true, false) => &mut parts.source,
-            (false, true) => &mut parts.target,
-            _ => &mut parts.residual,
+            (true, false) if joins.is_some() => &mut parts.source,
+            (false, true) if joins.is_some() => &mut parts.target,
+            (true, true) | (false, false) if joins.is_none() => &mut parts.residual,
+            _ => return parts,
         };
         *part = Some(node.clone());
     }

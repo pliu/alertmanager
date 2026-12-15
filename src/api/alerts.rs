@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use axum::Json;
@@ -10,7 +10,7 @@ use serde_json::value::RawValue;
 use crate::alerts::{Alert, LabelSet};
 use crate::config::Config;
 use crate::pipeline::App;
-use crate::suppression::{AlertState, Evaluation, muted_by_time};
+use crate::suppression::{AlertState, Causes, Evaluation, muted_by_time};
 use crate::time::rfc3339_millis;
 
 use super::error::ApiError;
@@ -125,7 +125,8 @@ pub(super) async fn list(
             continue;
         };
         if receivers.iter().any(|name| query.matches_receiver(name))
-            && let Some(view) = AlertView::select(alert, receivers, &evaluation, &query, &[])
+            && let Some(common) = Common::evaluate(alert, receivers, &evaluation, &query)
+            && let Some(view) = common.view(alert, &query, &[])
         {
             result.push(view);
         }
@@ -151,6 +152,9 @@ pub(super) async fn groups(
         (&a.labels, &a.route.receiver, &a.key).cmp(&(&b.labels, &b.route.receiver, &b.key))
     });
     let mut result = Vec::new();
+    // A single alert can appear in many team groups. Its suppression causes
+    // and receiver list are common to every route in this response.
+    let mut common = HashMap::new();
     let mut scanned = 0usize;
     for group in groups
         .into_iter()
@@ -163,10 +167,16 @@ pub(super) async fn groups(
             if scanned.is_multiple_of(64) {
                 tokio::task::yield_now().await;
             }
-            if alert.is_firing(now)
-                && let Some(receivers) = routes.get(&alert.labels.fingerprint())
-                && let Some(view) =
-                    AlertView::select(alert, receivers, &evaluation, &query, &muted_by)
+            if !alert.is_firing(now) {
+                continue;
+            }
+            let fp = alert.labels.fingerprint();
+            let alert_data = common
+                .entry(fp)
+                .or_insert_with(|| Common::evaluate(alert, routes.get(&fp)?, &evaluation, &query));
+            if let Some(view) = alert_data
+                .as_ref()
+                .and_then(|data| data.view(alert, &query, &muted_by))
             {
                 alerts.push(view);
             }
@@ -191,11 +201,10 @@ pub(super) async fn groups(
 }
 
 impl AlertStatus {
-    fn new(evaluation: &Evaluation<'_>, labels: &LabelSet, muted_by: &[String]) -> Self {
-        let causes = evaluation.explain(labels);
+    fn new(causes: &Causes, muted_by: &[String]) -> Self {
         Self {
             state: causes.state(muted_by),
-            silenced_by: causes.silenced_by,
+            silenced_by: causes.silenced_by.clone(),
             inhibited_by: causes
                 .inhibited_by
                 .into_iter()
@@ -212,25 +221,31 @@ impl AlertStatus {
     }
 }
 
-impl AlertView {
-    fn select(
+struct Common {
+    causes: Causes,
+    receivers: Arc<[Receiver]>,
+}
+
+impl Common {
+    fn evaluate(
         alert: &Alert,
         receivers: &[String],
         evaluation: &Evaluation<'_>,
         query: &AlertQuery,
-        muted_by: &[String],
     ) -> Option<Self> {
-        if !query.matches_labels(&alert.labels) {
-            return None;
-        }
-        let status = AlertStatus::new(evaluation, &alert.labels, muted_by);
-        status
-            .included(query)
-            .then(|| Self::new(alert, receivers, status))
+        query.matches_labels(&alert.labels).then(|| Self {
+            causes: evaluation.explain(&alert.labels),
+            receivers: receivers
+                .iter()
+                .cloned()
+                .map(|name| Receiver { name })
+                .collect(),
+        })
     }
 
-    fn new(alert: &Alert, receivers: &[String], status: AlertStatus) -> Self {
-        Self {
+    fn view(&self, alert: &Alert, query: &AlertQuery, muted_by: &[String]) -> Option<AlertView> {
+        let status = AlertStatus::new(&self.causes, muted_by);
+        status.included(query).then(|| AlertView {
             labels: alert.labels.as_map().clone(),
             annotations: alert.annotations.clone(),
             starts_at: rfc3339_millis::format(&alert.starts_at),
@@ -238,12 +253,8 @@ impl AlertView {
             updated_at: rfc3339_millis::format(&alert.updated_at),
             generator_url: alert.generator_url.clone(),
             fingerprint: alert.labels.fingerprint().to_string(),
-            receivers: receivers
-                .iter()
-                .cloned()
-                .map(|name| Receiver { name })
-                .collect(),
+            receivers: self.receivers.clone(),
             status,
-        }
+        })
     }
 }

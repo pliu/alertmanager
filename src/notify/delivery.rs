@@ -40,53 +40,34 @@ pub(super) fn destination(url: &str) -> [u8; 32] {
     Sha256::digest(url.as_bytes()).into()
 }
 
-pub(super) struct Webhook {
-    pub integration: String,
-    pub config: Arc<WebhookConfig>,
-    client: Client,
-}
-
-impl Webhook {
-    pub fn new(config: &Arc<WebhookConfig>, integration: String) -> Self {
-        Self {
-            integration,
-            config: config.clone(),
-            client: config.client.clone(),
-        }
-    }
-
-    pub async fn url(&self) -> Result<Secret, AttemptFailure> {
-        if let Some(url) = self.config.inline_url() {
+impl WebhookConfig {
+    pub(super) async fn url(self: &Arc<Self>) -> Result<Secret, AttemptFailure> {
+        if let Some(url) = self.inline_url() {
             return Ok(Secret::new(url));
         }
-        let config = self.config.clone();
+        let config = self.clone();
         tokio::task::spawn_blocking(move || config.read_url())
             .await
             .map_err(|_| AttemptFailure::local(false, "cannot read webhook destination"))?
             .map_err(Into::into)
     }
 
-    pub async fn send(
-        &self,
+    pub(super) async fn send(
+        self: &Arc<Self>,
         url: Secret,
         message: &WebhookMessage<'_>,
         delivery: Option<&metrics::Delivery>,
     ) -> Result<(), AttemptFailure> {
-        let config = self.config.clone();
-        let client = self.client.clone();
-        let request = tokio::task::spawn_blocking(move || prepare(&client, &config, url.expose()))
+        let config = self.clone();
+        let request = tokio::task::spawn_blocking(move || prepare(&config, url.expose()))
             .await
             .map_err(|_| AttemptFailure::local(false, "webhook request preparation failed"))??;
         attempt(&self.client, request, message, delivery).await
     }
 }
 
-fn prepare(
-    client: &Client,
-    webhook: &WebhookConfig,
-    url: &str,
-) -> Result<RequestBuilder, AttemptFailure> {
-    let request = client.post(url);
+fn prepare(webhook: &WebhookConfig, url: &str) -> Result<RequestBuilder, AttemptFailure> {
+    let request = webhook.client.post(url);
     let value = if let Some(auth) = &webhook.http_config.authorization
         && let Some(credentials) = webhook.read_credentials()?
     {

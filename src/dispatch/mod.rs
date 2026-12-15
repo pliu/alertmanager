@@ -111,6 +111,7 @@ pub(crate) struct Schedule {
     first: bool,
     interval: Duration,
     receiver: String,
+    route_id: String,
     members: HashSet<Fingerprint>,
     expedite: bool,
 }
@@ -171,7 +172,7 @@ impl Dispatcher {
 
     /// Before the replacement is exposed to writers, populate its groups
     /// without starting timers. New submissions use these same groups.
-    pub(crate) fn stage(&self, batch: Batch<Arc<Alert>>, pending: &Deadlines) {
+    pub(crate) fn stage(&self, batch: Batch<Arc<Alert>>) {
         // AlertStore assigns strictly increasing revisions. Record the latest
         // revision this replacement could have inherited from the old pipeline.
         let inherited_through = batch
@@ -181,14 +182,10 @@ impl Dispatcher {
             .unwrap_or(0);
         self.mode
             .send_replace(DispatchMode::Buffering { inherited_through });
-        self.enqueue(batch, Some(pending));
+        self.publish(batch);
     }
 
     pub(crate) fn publish(&self, batch: Batch<Arc<Alert>>) {
-        self.enqueue(batch, None);
-    }
-
-    fn enqueue(&self, batch: Batch<Arc<Alert>>, pending: Option<&Deadlines>) {
         let now = self.state.clock.now();
         let mut groups = self.state.groups();
         let running = match *self.mode.borrow() {
@@ -198,9 +195,6 @@ impl Dispatcher {
         };
         for (alert, matches) in batch.0 {
             for target in &matches.targets {
-                if !Self::eligible(target, &alert, now, pending) {
-                    continue;
-                }
                 let group = groups.entry(target.key.clone()).or_insert_with(|| {
                     let group = Group {
                         wake: Arc::new(Notify::new()),
@@ -333,6 +327,7 @@ impl Dispatcher {
                     next: group.next_flush,
                     interval: group.route.group_interval,
                     receiver: group.route.receiver.clone(),
+                    route_id: group.route.id.clone(),
                     members: group.alerts.keys().copied().collect(),
                     expedite: false,
                 },

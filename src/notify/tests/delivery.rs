@@ -20,7 +20,7 @@ use crate::{
     inhibition::Inhibitor,
     notify::Notifier,
     silences::{SilenceInput, Silences},
-    store::{MemoryStore, NotificationKey, RedbStore, StateStore},
+    store::{NotificationKey, StateStore, Store},
     time::Clock,
 };
 
@@ -55,7 +55,7 @@ impl Fixture {
         store: Arc<dyn StateStore>,
         repeat_interval: &str,
     ) -> Self {
-        let mut config = config::parse_fragment(
+        let mut config = config::general_fixture(
             &format!(
                 "route:\n  receiver: db\n  group_by: [alertname]\n  repeat_interval: {repeat_interval}\n{extra}\nreceivers:\n- name: db\n  webhook_configs:\n{webhooks}"
             ),
@@ -75,7 +75,7 @@ impl Fixture {
     }
 
     fn memory(webhooks: &str) -> Self {
-        Self::new(webhooks, "", Path::new(""), Arc::new(MemoryStore::new()))
+        Self::new(webhooks, "", Path::new(""), Arc::new(Store::in_memory()))
     }
 
     fn notifier(&self) -> Notifier {
@@ -91,7 +91,7 @@ impl Fixture {
     }
 
     fn flush(&self, alerts: Vec<Arc<Alert>>, now: DateTime<Utc>) -> Flush {
-        let route = Router::new(&self.config.route)
+        let route = Router::from_config(&self.config)
             .find(&alerts[0].labels)
             .remove(0);
         let group_labels = route.group_labels(&alerts[0].labels);
@@ -109,7 +109,7 @@ fn key(notifier: &Notifier, flush: &Flush, index: usize) -> NotificationKey {
     NotificationKey {
         group_key: flush.group_key.clone(),
         receiver: flush.route.receiver.clone(),
-        integration: notifier.webhooks[&flush.route.receiver][index]
+        integration: notifier.webhooks(&flush.route.receiver)[index]
             .integration
             .clone(),
     }
@@ -256,7 +256,7 @@ async fn sends_and_deduplicates_across_notifiers_and_store_reopen() {
     let mut server = Server::start(|_| 204.into()).await;
     let config = format!("  - url: {}", server.url());
     let dir = tempfile::tempdir().unwrap();
-    let open = || Arc::new(RedbStore::open(dir.path()).unwrap());
+    let open = || Arc::new(Store::open(dir.path()).unwrap());
     let fixture = Fixture::new(&config, "", dir.path(), open());
     let alerts = vec![alert("n1", -1, 30)];
     let flush = fixture.flush(alerts.clone(), at(0));
@@ -275,7 +275,7 @@ async fn sends_and_deduplicates_across_notifiers_and_store_reopen() {
         Some(concat!("alertmanager-rs/", env!("CARGO_PKG_VERSION")))
     );
     assert_eq!(request.body["version"], "4");
-    assert_eq!(request.body["receiver"], "db");
+    assert_eq!(request.body["receiver"], "shared/db");
     assert_eq!(request.body["externalURL"], URL);
     assert_eq!(request.body["alerts"][0]["labels"]["node"], "n1");
     let entry = fixture.store.notification(&key).unwrap();
@@ -311,7 +311,7 @@ async fn long_repeat_intervals_record_success_and_suppress_the_next_flush() {
             &config,
             "",
             dir.path(),
-            Arc::new(RedbStore::open(dir.path()).unwrap()),
+            Arc::new(Store::open(dir.path()).unwrap()),
             interval,
         );
         let notifier = fixture.notifier();
@@ -381,7 +381,7 @@ async fn retries_500_and_429_and_rereads_credential_file() {
         "  - url_file: url\n    http_config:\n      authorization: {type: Bearer, credentials_file: token}",
         "",
         dir.path(),
-        Arc::new(MemoryStore::new()),
+        Arc::new(Store::in_memory()),
     );
     run(
         &fixture.notifier(),
@@ -417,7 +417,7 @@ fn client_initialization_accepts_a_matching_certificate_and_key() {
         "  - url: https://localhost/hook\n    http_config:\n      tls_config: {cert_file: client.pem, key_file: client.key}",
         "",
         dir.path(),
-        Arc::new(MemoryStore::new()),
+        Arc::new(Store::in_memory()),
     );
     fixture.notifier();
 }
@@ -433,7 +433,7 @@ fn client_initialization_identifies_the_receiver_and_webhook() {
         other.signing_key.serialize_pem(),
     )
     .unwrap();
-    let error = config::parse_fragment("route: {receiver: db}\nreceivers:\n- name: db\n  webhook_configs:\n  - url: https://localhost/first\n  - url: https://localhost/second\n    http_config:\n      tls_config: {cert_file: client.pem, key_file: other.key}",dir.path()).unwrap_err();
+    let error = config::general_fixture("route: {receiver: db}\nreceivers:\n- name: db\n  webhook_configs:\n  - url: https://localhost/first\n  - url: https://localhost/second\n    http_config:\n      tls_config: {cert_file: client.pem, key_file: other.key}",dir.path()).unwrap_err();
     assert_eq!(
         error.problems[0].path,
         "receivers[0].webhook_configs[1].http_config.tls_config.key_file"
@@ -609,19 +609,26 @@ async fn records_a_sibling_while_connection_is_refused_and_retrying() {
 #[tokio::test]
 async fn filters_muted_alerts_and_records_muted_resolutions() {
     let mut server = Server::start(|_| 200.into()).await;
-    let fixture = Fixture::new(
+    let mut fixture = Fixture::new(
         &format!("  - url: {}", server.url()),
-        r#"  routes:
-    - selector: 'labels.node == "scheduled"'
-      mute_time_intervals: [always]
-inhibit_rules:
+        r#"inhibit_rules:
   - selector: 'source.labels.node == "source" && target.labels.node == "inhibited"'
 time_intervals:
   - name: always
     time_intervals: [{}]"#,
         Path::new(""),
-        Arc::new(MemoryStore::new()),
+        Arc::new(Store::in_memory()),
     );
+    config::add_test_team(
+        Arc::get_mut(&mut fixture.config).unwrap(),
+        r#"route:
+  routes:
+    - selector: 'labels.node == "scheduled"'
+      receiver: shared/db
+      mute_time_intervals: [always]
+"#,
+    )
+    .unwrap();
     let notifier = fixture.notifier();
     let firing = alert("silenced", -1, 5);
     let flush = fixture.flush(vec![firing], at(0));
@@ -680,7 +687,7 @@ async fn url_rotation_at_the_same_index_notifies_the_new_destination_once() {
     let mut second = Server::start(|_| 204.into()).await;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("url");
-    let store = Arc::new(MemoryStore::new());
+    let store = Arc::new(Store::in_memory());
     let fixture = Fixture::new("  - url_file: url", "", dir.path(), store.clone());
     let notifier = fixture.notifier();
     let alerts = vec![alert("n1", -1, 60)];
@@ -702,6 +709,59 @@ async fn url_rotation_at_the_same_index_notifies_the_new_destination_once() {
 }
 
 #[tokio::test]
+async fn upgrade_with_a_non_normalized_path_preserves_owed_resolutions() {
+    use sha2::{Digest, Sha256};
+    let mut server = Server::start(|_| 204.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("./url");
+    fs::write(&path, server.url()).unwrap();
+    let fixture = Fixture::new(
+        "  - url_file: ./url",
+        "",
+        dir.path(),
+        Arc::new(Store::in_memory()),
+    );
+    let notifier = fixture.notifier();
+    let alerts = vec![alert("ended", -1, 1)];
+    let flush = fixture.flush(alerts.clone(), at(2));
+    let current = key(&notifier, &flush, 0);
+    let digest = Sha256::new()
+        .chain_update(b"file:")
+        .chain_update(path.as_os_str().as_encoded_bytes())
+        .finalize();
+    let mut legacy = super::entry(fingerprints(&alerts), at(0));
+    legacy.key = NotificationKey {
+        integration: format!(
+            "webhook/{}/0",
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ),
+        ..current.clone()
+    };
+    assert_ne!(legacy.key, current);
+    legacy.destination = Some(Sha256::digest(server.url().as_bytes()).into());
+    fixture
+        .store
+        .merge(crate::store::Record::Notification(legacy), at(0))
+        .await
+        .unwrap();
+    run(&notifier, flush).await.unwrap();
+    assert_eq!(server.received().await.body["status"], "resolved");
+    assert!(
+        fixture
+            .store
+            .notification(&current)
+            .unwrap()
+            .firing
+            .is_empty()
+    );
+    run(&notifier, fixture.flush(alerts, at(3))).await.unwrap();
+    server.assert_idle();
+}
+
+#[tokio::test]
 async fn pre_digest_history_preserves_resolutions_and_refreshes_firing_once() {
     let mut server = Server::start(|_| 204.into()).await;
     let fixture = Fixture::memory(&format!(
@@ -714,7 +774,6 @@ async fn pre_digest_history_preserves_resolutions_and_refreshes_firing_once() {
     let key = key(&notifier, &flush, 0);
     let mut legacy = super::entry(fingerprints(&alerts), at(0));
     legacy.key = key.clone();
-    legacy.key.integration = "webhook[0]".into();
     legacy.destination = None;
     fixture
         .store
@@ -768,7 +827,7 @@ async fn history_of_ended_alert_is_cleared_even_when_endpoint_changes_across_res
             "  - url_file: url",
             "",
             dir.path(),
-            Arc::new(RedbStore::open(dir.path()).unwrap()),
+            Arc::new(Store::open(dir.path()).unwrap()),
         );
         let a = if time == 3 {
             alert("n", 3, 50)
@@ -806,7 +865,7 @@ async fn rotated_retry_rebuilds_payload_for_its_actual_destination() {
             "  - url_file: url",
             "",
             dir.path(),
-            Arc::new(MemoryStore::new()),
+            Arc::new(Store::in_memory()),
         );
         let notifier = fixture.notifier();
         let mut alerts = vec![alert("old", -1, 1)];
@@ -839,7 +898,7 @@ async fn record_only_resolution_does_not_need_a_readable_destination() {
             &format!("  - url_file: url\n    send_resolved: {muted}"),
             "",
             dir.path(),
-            Arc::new(MemoryStore::new()),
+            Arc::new(Store::in_memory()),
         );
         let notifier = fixture.notifier();
         let alerts = vec![alert("old", -1, 1)];
@@ -871,7 +930,7 @@ async fn record_only_resolution_does_not_need_a_readable_destination() {
 #[test]
 fn validate_inline_headers_without_reading_rotating_secrets() {
     let parse = |hook: &str| {
-        config::parse_fragment(
+        config::general_fixture(
             &format!("route: {{receiver: db}}\nreceivers:\n- name: db\n  webhook_configs:\n{hook}"),
             Path::new(""),
         )
@@ -945,7 +1004,7 @@ async fn disabled_resolutions_mixed_with_continuous_firing() {
         "  - url_file: url\n    send_resolved: false",
         "",
         dir.path(),
-        Arc::new(MemoryStore::new()),
+        Arc::new(Store::in_memory()),
     );
     let notifier = fixture.notifier();
     let group = vec![alert("ended", -1, 1), alert("ongoing", -1, 60)];
@@ -989,7 +1048,7 @@ async fn reordered_webhooks_keep_independent_history_across_restart() {
             &config,
             "",
             dir.path(),
-            Arc::new(RedbStore::open(dir.path()).unwrap()),
+            Arc::new(Store::open(dir.path()).unwrap()),
         );
         run(&fixture.notifier(), fixture.flush(alerts.clone(), at(time)))
             .await
@@ -1015,7 +1074,7 @@ async fn incomplete_rotating_credentials_are_retried_before_sending() {
         ),
         "",
         dir.path(),
-        Arc::new(MemoryStore::new()),
+        Arc::new(Store::in_memory()),
     );
     let notifier = fixture.notifier();
     for (i, invalid) in ["", "first\nsecond"].iter().enumerate() {
@@ -1059,4 +1118,77 @@ async fn steady_state_deduplication_does_not_need_a_delivery_permit() {
     .unwrap()
     .unwrap();
     server.assert_idle();
+}
+
+#[tokio::test]
+async fn url_file_deduplication_does_not_need_a_delivery_permit() {
+    let mut server = Server::start(|_| 204.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("url"), server.url()).unwrap();
+    let fixture = Fixture::new(
+        "  - url_file: url",
+        "",
+        dir.path(),
+        Arc::new(Store::in_memory()),
+    );
+    let notifier = fixture.notifier();
+    let alerts = vec![alert("n", -1, 60)];
+    run(&notifier, fixture.flush(alerts.clone(), at(0)))
+        .await
+        .unwrap();
+    server.received().await;
+    let permits = notifier.concurrency.available_permits() as u32;
+    let _held = notifier.concurrency.acquire_many(permits).await.unwrap();
+    timeout(
+        Duration::from_millis(200),
+        notifier.flush(fixture.flush(alerts, at(2))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.assert_idle();
+}
+
+#[tokio::test]
+async fn recovered_url_lookup_counts_only_lookup_errors() {
+    let mut server = Server::start(|_| 204.into()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("url");
+    fs::write(&file, server.url()).unwrap();
+    let fixture = Fixture::new(
+        "  - url_file: url",
+        "",
+        dir.path(),
+        Arc::new(Store::in_memory()),
+    );
+    let metrics = crate::metrics::Metrics::new();
+    let mut notifier = fixture.notifier();
+    notifier.metrics = Some(metrics.deliveries.clone());
+    let alerts = vec![alert("n", -1, 60)];
+    run(&notifier, fixture.flush(alerts.clone(), at(0)))
+        .await
+        .unwrap();
+    server.received().await;
+    fs::write(&file, "").unwrap();
+    let restore = async {
+        sleep(Duration::from_millis(150)).await;
+        fs::write(&file, server.url()).unwrap();
+    };
+    let (result, _) = tokio::join!(run(&notifier, fixture.flush(alerts, at(2))), restore);
+    result.unwrap();
+    server.assert_idle();
+    let text = String::from_utf8(metrics.encode([0; 2], [0; 3], 0).unwrap()).unwrap();
+    let failed = text
+        .lines()
+        .find(|s| s.starts_with("alertmanager_notifications_failed_total{"))
+        .unwrap();
+    assert!(failed.ends_with(" 0"), "{failed}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("alertmanager_notifications_total{")
+                && line.ends_with(" 1"))
+    );
+    assert!(text.lines().any(|line| {
+        line.starts_with("alertmanager_webhook_url_lookup_errors_total{") && !line.ends_with(" 0")
+    }));
 }

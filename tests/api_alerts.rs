@@ -6,7 +6,7 @@ use std::time::Duration;
 use alertmanager::alerts::LabelSet;
 use alertmanager::server::App;
 use alertmanager::silences::SilenceInput;
-use alertmanager::store::MemoryStore;
+use alertmanager::store::Store;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
@@ -33,7 +33,7 @@ fn setup(yaml: &str) -> (Arc<App>, Router) {
 }
 
 fn setup_with_team(yaml: &str, team: &str) -> (Arc<App>, Router) {
-    app_and_router(yaml, team, Arc::new(MemoryStore::new()))
+    app_and_router(yaml, team, Arc::new(Store::in_memory()))
 }
 
 async fn post(router: &Router, body: impl Into<Body>) -> Response {
@@ -372,6 +372,32 @@ async fn rejects_bad_elements_individually_and_never_stores_a_malformed_document
             alert(json!({"alertname":"Two"}), json!([{"name":"shared/db"}])),
         ]))
     );
+}
+
+#[tokio::test]
+async fn one_alert_keeps_distinct_route_muting_in_group_queries() {
+    let (app, router) = setup_with_team(
+        &format!("{BASIC}time_intervals: [{{name: always, time_intervals: [{{}}]}}]\n"),
+        r#"route:
+  routes:
+    - {selector: 'true', receiver: shared/db, continue: true, mute_time_intervals: [always]}
+    - {selector: 'true', receiver: shared/db}
+"#,
+    );
+    assert_eq!(
+        post(&router, r#"[{"labels":{"alertname":"Fanout"}}]"#)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for (param, expected) in [("muted", "active"), ("active", "suppressed")] {
+        let groups = get(&router, GROUPS, &[(param, "false")], StatusCode::OK).await;
+        assert_eq!(groups.as_array().unwrap().len(), 1);
+        let alert = &groups[0]["alerts"][0];
+        assert_eq!(alert["status"]["state"], expected);
+        assert_eq!(alert["receivers"], json!([{"name":"shared/db"}]));
+    }
+    app.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]

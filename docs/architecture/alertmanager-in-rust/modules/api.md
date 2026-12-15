@@ -86,7 +86,7 @@ Clients can track group expansion across refreshes using `groupKey`. A group is 
 | `active`, `silenced`, `inhibited` | alerts, groups | `false` leaves out alerts in that condition; default `true` |
 | `muted` | groups | `false` leaves out groups whose alerts are all suppressed; default `true` |
 
-For `/alerts`, the `receiver` filter keeps an alert if any of its receivers matches. Groups without remaining alerts are not returned.
+For `/alerts`, the `receiver` filter keeps an alert if any of its receivers matches. A group query evaluates label filters, silences and inhibition once per fingerprint. Each route then applies its own time windows before the status filters. Groups without remaining alerts are omitted.
 
 ### Silences
 

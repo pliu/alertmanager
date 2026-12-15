@@ -43,6 +43,7 @@ fn fingerprints(alerts: &[Arc<Alert>]) -> BTreeSet<Fingerprint> {
 
 fn entry(firing: BTreeSet<Fingerprint>, now: DateTime<Utc>) -> NotificationEntry {
     NotificationEntry {
+        unseen_until_ms: Default::default(),
         destination: Some([1; 32]),
         key: NotificationKey {
             group_key: r#"{}:{alertname="Down"}"#.into(),
@@ -267,13 +268,57 @@ fn unmuted_firing_alert_sends_when_forgotten_or_repeat_is_due() {
     sent(run(Some(&updated), &both, &[], &[], true, 20), &both, &both);
 }
 
+#[test]
+fn unreplayed_members_keep_their_original_deadlines_and_destination() {
+    use super::history::Update;
+    let a = alert("a", 0, 9000);
+    let b = alert("b", 0, 9000);
+    let fp = b.labels.fingerprint();
+    let mut previous = entry(fingerprints(&[a.clone(), b]), at(0));
+    let retired = Update::retire(&flush(vec![a.clone()], at(1)), &previous, [fp].into());
+    assert_eq!(retired.unseen_until_ms[&fp], at(3600).timestamp_millis());
+    for time in [10, 3500] {
+        let flush = flush(vec![a.clone()], at(time));
+        let sent = Update::sent(
+            &flush,
+            Some(&previous),
+            fingerprints(&flush.alerts),
+            [1; 32],
+        );
+        previous.firing = sent.firing;
+        previous.unseen_until_ms = sent.unseen_until_ms;
+        previous.expires_at = at(time + 3600);
+        previous = serde_json::from_slice(&serde_json::to_vec(&previous).unwrap()).unwrap();
+        assert!(previous.knows(fp, at(3599)));
+        assert!(!previous.knows(fp, at(3600)));
+        let changed = Update::sent(
+            &flush,
+            Some(&previous),
+            fingerprints(&flush.alerts),
+            [2; 32],
+        );
+        assert!(!changed.firing.contains(&fp));
+    }
+    let flush = flush(vec![a], at(3600));
+    let sent = Update::sent(
+        &flush,
+        Some(&previous),
+        fingerprints(&flush.alerts),
+        [1; 32],
+    );
+    assert!(sent.unseen_until_ms.is_empty());
+    assert!(!sent.firing.contains(&fp));
+}
+
 fn flush(alerts: Vec<Arc<Alert>>, now: DateTime<Utc>) -> Flush {
-    let config = config::parse_fragment(
+    let config = config::general_fixture(
         "route: {receiver: db, group_by: [alertname]}\nreceivers: [{name: db}]",
         Path::new(""),
     )
     .unwrap();
-    let route = Router::new(&config.route).find(&alerts[0].labels).remove(0);
+    let route = Router::from_config(&config)
+        .find(&alerts[0].labels)
+        .remove(0);
     let group_labels = route.group_labels(&alerts[0].labels);
     Flush {
         group_key: route.group_key(&group_labels),
@@ -291,7 +336,7 @@ fn full_webhook_matches_the_design_example() {
     // The example's singleton has every label and annotation in common.
     // Its illustrated fingerprint is replaced with the real FNV-1a value.
     let expected = concat!(
-        r#"{"version":"4","groupKey":"{}:{alertname=\"Down\"}","truncatedAlerts":0,"status":"firing","receiver":"db","#,
+        r#"{"version":"4","groupKey":"shared/{}:{alertname=\"Down\"}","truncatedAlerts":0,"status":"firing","receiver":"shared/db","#,
         r#""groupLabels":{"alertname":"Down"},"commonLabels":{"alertname":"Down","cluster":"a","node":"n1"},"#,
         r#""commonAnnotations":{"summary":"n1 is down"},"externalURL":"http://alertmanager.internal:9093","alerts":["#,
         r#"{"status":"firing","labels":{"alertname":"Down","cluster":"a","node":"n1"},"annotations":{"summary":"n1 is down"},"#,
@@ -375,14 +420,10 @@ fn message_orders_alerts_and_computes_common_fields_after_truncating() {
 
 #[test]
 fn time_muting_combines_matching_mute_intervals_with_inactive_schedules() {
-    let config = config::parse_fragment(
+    let mut config = config::general_fixture(
         r#"
 route:
   receiver: db
-  routes:
-    - selector: 'labels.alertname == "Down"'
-      mute_time_intervals: [morning, midday]
-      active_time_intervals: [afternoon, office]
 receivers: [{name: db}]
 time_intervals:
   - name: morning
@@ -397,7 +438,18 @@ time_intervals:
         Path::new(""),
     )
     .unwrap();
-    let router = Router::new(&config.route);
+    config::add_test_team(
+        &mut config,
+        r#"route:
+  routes:
+    - selector: 'labels.alertname == "Down"'
+      receiver: shared/db
+      mute_time_intervals: [morning, midday]
+      active_time_intervals: [afternoon, office]
+"#,
+    )
+    .unwrap();
+    let router = Router::from_config(&config);
     let route = router.find(&labels(&[("alertname", "Down")])).remove(0);
     let root = router.find(&labels(&[("alertname", "Up")])).remove(0);
 
@@ -414,8 +466,9 @@ time_intervals:
         mute_time_intervals: vec![config.time_intervals["morning"].clone()],
         ..RouteConfig::default()
     };
-    let route = Router::new(&mute_only)
-        .find(&labels(&[("alertname", "Down")]))
+    config.route = mute_only;
+    let route = Router::from_config(&config)
+        .find(&labels(&[("alertname", "Up")]))
         .remove(0);
     assert_eq!(muted_by_time(&route, at(0)), ["morning"]);
     assert!(muted_by_time(&route, at(3600)).is_empty());

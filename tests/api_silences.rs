@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use alertmanager::store::{
-    MemoryStore, NotificationEntry, NotificationKey, NotificationLog, Record, Silence,
-    SilenceStore, StateStore, StoreError,
+    NotificationEntry, NotificationKey, NotificationLog, Record, Silence, SilenceStore, StateStore,
+    Store, StoreError,
 };
 use async_trait::async_trait;
 use axum::Router;
@@ -92,7 +92,7 @@ fn returned(id: Uuid, body: &Value, starts_at: &str, updated_at: &str, state: &s
 
 #[tokio::test(start_paused = true)]
 async fn creates_updates_replaces_and_ends_a_silence() {
-    let router = setup(Arc::new(MemoryStore::new()));
+    let router = setup(Arc::new(Store::in_memory()));
     let mut body = input(END);
     body["id"] = json!("");
     let id = set(&router, &body).await;
@@ -144,7 +144,7 @@ async fn creates_updates_replaces_and_ends_a_silence() {
 
 #[tokio::test(start_paused = true)]
 async fn creates_a_pending_silence_with_an_explicit_start() {
-    let router = setup(Arc::new(MemoryStore::new()));
+    let router = setup(Arc::new(Store::in_memory()));
     let starts_at = "2026-01-01T11:00:00.000Z";
     let mut body = input(END);
     body["startsAt"] = json!(starts_at);
@@ -159,7 +159,7 @@ async fn creates_a_pending_silence_with_an_explicit_start() {
 
 #[tokio::test(start_paused = true)]
 async fn lists_two_silences_in_each_state_in_order_and_applies_state_filters() {
-    let store = Arc::new(MemoryStore::new());
+    let store = Arc::new(Store::in_memory());
     let now = now();
     let mut expected = Vec::new();
     let times = [
@@ -219,7 +219,7 @@ async fn lists_two_silences_in_each_state_in_order_and_applies_state_filters() {
 
 #[tokio::test(start_paused = true)]
 async fn creating_and_ending_a_silence_changes_matching_alert_status() {
-    let router = setup(Arc::new(MemoryStore::new()));
+    let router = setup(Arc::new(Store::in_memory()));
     empty_ok(post(&router, ALERTS, &json!([{"labels": {"cluster": "a"}}])).await).await;
     let id = set(&router, &input(END)).await;
 
@@ -240,7 +240,7 @@ async fn creating_and_ending_a_silence_changes_matching_alert_status() {
 
 #[tokio::test(start_paused = true)]
 async fn rejects_invalid_silence_requests_with_specific_messages() {
-    let router = setup(Arc::new(MemoryStore::new()));
+    let router = setup(Arc::new(Store::in_memory()));
     let invalid = [
         (json!({"matchers": []}), "matchers"),
         (json!({"selector": SELECTOR, "matchers": []}), "matchers"),
@@ -302,7 +302,7 @@ async fn rejects_invalid_silence_requests_with_specific_messages() {
 
 #[tokio::test(start_paused = true)]
 async fn rejects_invalid_paths_queries_and_missing_silences() {
-    let router = setup(Arc::new(MemoryStore::new()));
+    let router = setup(Arc::new(Store::in_memory()));
     for id in ["not-a-uuid", "%FF"] {
         let path = format!("{SILENCE}/{id}");
         let expected = json!("id: expected a UUID");
@@ -355,7 +355,7 @@ async fn rejects_invalid_paths_queries_and_missing_silences() {
 
 #[tokio::test(start_paused = true)]
 async fn rejects_malformed_json_wrong_media_types_and_oversized_bodies() {
-    let router = setup(Arc::new(MemoryStore::new()));
+    let router = setup(Arc::new(Store::in_memory()));
     for (content_type, body, status) in [
         (Some("application/json"), "{", StatusCode::BAD_REQUEST),
         (Some("application/json"), "[]", StatusCode::BAD_REQUEST),
@@ -417,7 +417,7 @@ async fn failed_silence_writes_return_generic_server_errors() {
 
 #[derive(Default)]
 struct FailingStore {
-    inner: MemoryStore,
+    inner: Store,
     fail: AtomicBool,
 }
 
@@ -474,7 +474,7 @@ impl StateStore for FailingStore {
 
 #[tokio::test(start_paused = true)]
 async fn conditional_edits_cannot_overwrite_updates_or_revive_ended_silences() {
-    let router = setup(Arc::new(MemoryStore::new()));
+    let router = setup(Arc::new(Store::in_memory()));
     let mut draft = input(END);
     let id = set(&router, &draft).await;
     draft["id"] = json!(id);

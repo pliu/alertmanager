@@ -27,7 +27,7 @@ fn at(path: &Path, mut error: ConfigError) -> ConfigError {
     error
 }
 
-fn compile_team(
+pub(super) fn compile_team(
     id: &TeamId,
     path: &Path,
     yaml: &str,
@@ -42,7 +42,7 @@ fn compile_team(
     let receivers = super::receivers(
         &node,
         path.parent().unwrap_or(Path::new("")),
-        Some(Scope::Team(id)),
+        Scope::Team(id),
         &mut check,
     );
     let Some(route) = check.required(&node, "route") else {
@@ -92,7 +92,7 @@ fn compile_root(
     )
 }
 
-fn unused(config: &mut Config) {
+pub(super) fn unused(config: &mut Config) {
     fn collect(route: &RouteConfig, used: &mut BTreeSet<String>) {
         used.insert(route.receiver.clone());
         for child in &route.routes {
@@ -153,103 +153,9 @@ fn rebind(id: &TeamId, old: &Team, base: &Config) -> Result<(Team, Vec<String>),
     ))
 }
 
-/// Strict startup and offline validation. All files must be usable.
-pub fn load(path: &Path) -> Result<Config, ConfigError> {
-    select(path, None)
-}
+mod selection;
+pub use selection::{load, reload};
 
-pub fn reload(path: &Path, previous: &Config) -> Result<Config, ConfigError> {
-    select(path, Some(previous))
-}
-
-fn select(path: &Path, previous: Option<&Config>) -> Result<Config, ConfigError> {
-    let source = super::source::Source::read(path.to_owned());
-    let base = source.base().to_owned();
-    let general = source.yaml?;
-    let value = yaml::read(&general).map_err(|e| at(path, e))?;
-    let mut config =
-        super::compile_general(&value, &base, Some(Scope::Shared)).map_err(|e| at(path, e))?;
-    let dir = yaml::Node::root(&value)
-        .text("teams_dir")
-        .expect("validated teams directory");
-    config.teams_dir = dir.to_owned();
-    let sources = super::source::discover(&base, dir).map_err(|e| at(path, e))?;
-    if let Some(old) = previous {
-        config.report.removed = old
-            .teams
-            .keys()
-            .filter(|id| !sources.contains_key(*id))
-            .cloned()
-            .collect();
-    }
-    let mut problems = Vec::new();
-    let mut fatal = false;
-    for (id, source) in sources {
-        let result = source.yaml.and_then(|yaml| {
-            compile_team(&id, &source.path, &yaml, &config).map_err(|e| at(&source.path, e))
-        });
-        let (team, warnings) = match result {
-            Ok(pair) => {
-                config.report.applied.push(id.clone());
-                pair
-            }
-            Err(error) => {
-                problems.extend(error.problems);
-                let Some(old) = previous.and_then(|c| c.teams.get(&id)) else {
-                    config.report.skipped.push(id);
-                    continue;
-                };
-                match rebind(&id, old, &config) {
-                    Ok(pair) => {
-                        config.report.retained.push(id.clone());
-                        pair
-                    }
-                    Err(error) => {
-                        fatal = true;
-                        problems.extend(error.problems);
-                        continue;
-                    }
-                }
-            }
-        };
-        config.warnings.extend(
-            warnings
-                .into_iter()
-                .map(|w| format!("{}:{w}", team.path.display())),
-        );
-        config.teams.insert(id, team);
-    }
-    if config.teams.is_empty() || fatal || (previous.is_none() && !problems.is_empty()) {
-        return Err(ConfigError { problems });
-    }
-    for team in config.teams.values() {
-        config.receivers.extend(team.receivers.clone());
-    }
-    // Include startup-loaded TLS assets so rotating a certificate alone
-    // remains an applicable edit even with another team's broken YAML.
-    let mut version = Sha256::new();
-    version.update(Sha256::digest(general));
-    for (id, team) in &config.teams {
-        version.update(Sha256::digest(id.as_str()));
-        version.update(team.version);
-    }
-    for receiver in config.receivers.values() {
-        for hook in &receiver.webhooks {
-            let tls = &hook.http_config.tls_config;
-            version.update(tls.identity_digest);
-            for ca in &tls.ca_certificates {
-                version.update(Sha256::digest(ca.as_ref()));
-            }
-        }
-    }
-    config.version = version.finalize().into();
-    if !problems.is_empty() && previous.is_some_and(|old| old.version == config.version) {
-        return Err(ConfigError { problems });
-    }
-    config.report.errors = problems.iter().map(ToString::to_string).collect();
-    unused(&mut config);
-    Ok(config)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +182,37 @@ receivers:
         }
         (tmp, path)
     }
+    #[test]
+    fn repairing_an_unchanged_team_updates_partial_status() {
+        let (tmp, path) = example();
+        let first = load(&path).unwrap();
+        let dir = tmp.path().join("teams");
+        let bad = dir.join("payments/alertmanager.yml");
+        fs::write(&bad, "invalid").unwrap();
+        fs::create_dir(dir.join("new")).unwrap();
+        fs::write(&path, GENERAL.replace("5s", "7s")).unwrap();
+        let partial = reload(&path, &first).unwrap();
+        fs::write(&bad, LOCAL).unwrap();
+        let repaired = reload(&path, &partial).unwrap();
+        assert!(repaired.report.retained.is_empty());
+        assert_eq!(repaired.report.skipped, [TeamId::parse("new").unwrap()]);
+        assert!(reload(&path, &repaired).is_err());
+    }
+
+    #[test]
+    fn stray_directory_cannot_block_updates_or_mask_team_removal() {
+        let (tmp, path) = example();
+        let first = load(&path).unwrap();
+        let dir = tmp.path().join("teams");
+        fs::create_dir(dir.join("payments.bak")).unwrap();
+        fs::write(&path, GENERAL.replace("5s", "9s")).unwrap();
+        assert!(load(&path).is_err());
+        let partial = reload(&path, &first).unwrap();
+        assert!(partial.report.errors[0].contains("payments.bak"));
+        fs::rename(dir.join("payments"), dir.join("payments.old")).unwrap();
+        assert!(reload(&path, &partial).is_err());
+    }
+
     #[test]
     fn compiles_defaults_local_files_and_shared_refs() {
         let (_tmp, path) = example();
