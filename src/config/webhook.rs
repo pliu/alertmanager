@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use reqwest::{Certificate, Client, redirect, retry};
 use rustls::{
     RootCertStore,
     crypto::ring::sign::any_supported_type,
@@ -56,6 +57,8 @@ pub struct WebhookConfig {
     #[serde(serialize_with = "serialize_duration")]
     pub timeout: Duration,
     pub http_config: HttpConfig,
+    #[serde(skip)]
+    pub(crate) client: Client,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -308,13 +311,42 @@ pub(super) fn compile(
         .map_or_else(HttpConfig::default, |node| {
             compile_http(&node, base, validation)
         });
+    let client = build_client(&http_config.tls_config, timeout)
+        .map_err(|e| {
+            validation.problem(
+                &node.path,
+                format!("cannot construct HTTP client: {}", e.without_url()),
+            )
+        })
+        .ok()?;
     Some(WebhookConfig {
+        client,
         url: url?,
         send_resolved,
         max_alerts,
         timeout,
         http_config,
     })
+}
+
+fn build_client(tls: &TlsConfig, timeout: Duration) -> Result<Client, reqwest::Error> {
+    // reqwest discovers proxies from the environment by default.
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        // A configured CA bundle is the complete trust store for this endpoint.
+        .tls_built_in_root_certs(tls.use_builtin_roots())
+        .redirect(redirect::Policy::none())
+        .retry(retry::never())
+        .timeout(timeout)
+        .user_agent(concat!("alertmanager-rs/", env!("CARGO_PKG_VERSION")))
+        .danger_accept_invalid_certs(tls.insecure_skip_verify);
+    for certificate in &tls.ca_certificates {
+        builder = builder.add_root_certificate(Certificate::from_der(certificate.as_ref())?);
+    }
+    if let Some(identity) = &tls.identity {
+        builder = builder.identity(identity.clone());
+    }
+    builder.build()
 }
 
 fn compile_http(node: &Node<'_>, base: &Path, validation: &mut Validation) -> HttpConfig {

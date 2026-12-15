@@ -15,7 +15,7 @@ use url::Url;
 
 use crate::{
     alerts::Alert,
-    config::{Config, ConfigError, Problem},
+    config::Config,
     dispatch::{Flush, Flusher, QueueWait},
     inhibition::Inhibitor,
     metrics::Delivery,
@@ -27,14 +27,6 @@ use crate::{
 
 pub use crate::dispatch::FlushError;
 pub use decision::{DecideInput, Decision, decide};
-
-#[derive(Debug, thiserror::Error)]
-#[error("receiver {receiver:?} webhook[{index}]: {reason}")]
-pub struct NotifyError {
-    pub receiver: String,
-    pub index: usize,
-    pub reason: String,
-}
 
 pub struct Notifier {
     pub(crate) pending: PendingWrites,
@@ -74,7 +66,7 @@ impl Notifier {
         clock: Arc<dyn Clock>,
         external_url: Url,
         retention: Duration,
-    ) -> Result<Self, NotifyError> {
+    ) -> Self {
         Self::build(
             config,
             Suppression {
@@ -97,10 +89,10 @@ impl Notifier {
         external_url: Url,
         retention: Duration,
         metrics: Option<crate::metrics::DeliveryMetrics>,
-    ) -> Result<Self, NotifyError> {
-        let clients = Self::build_clients(&config)?;
+    ) -> Self {
+        let clients = Self::build_clients(&config);
         let concurrency = tokio::sync::Semaphore::new(config.global.max_concurrent_webhooks);
-        Ok(Self {
+        Self {
             pending: Default::default(),
             metrics,
             webhooks: clients,
@@ -110,22 +102,17 @@ impl Notifier {
             clock,
             external_url: webhook_external_url(&external_url),
             retention,
-        })
+        }
     }
 
-    pub fn validate_clients(config: &Config) -> Result<(), NotifyError> {
-        Self::build_clients(config).map(drop)
-    }
-
-    fn build_clients(config: &Config) -> Result<BTreeMap<String, Vec<Webhook>>, NotifyError> {
+    fn build_clients(config: &Config) -> BTreeMap<String, Vec<Webhook>> {
         let mut clients = BTreeMap::new();
         for (receiver, settings) in &config.receivers {
             let mut occurrences = BTreeMap::<_, usize>::new();
             let webhooks = settings
                 .webhooks
                 .iter()
-                .enumerate()
-                .map(|(index, webhook)| {
+                .map(|webhook| {
                     let digest = webhook.source_digest();
                     let ordinal = occurrences.entry(digest).or_default();
                     let id = format!(
@@ -136,16 +123,12 @@ impl Notifier {
                             .collect::<String>()
                     );
                     *ordinal += 1;
-                    Webhook::new(webhook, id).map_err(|reason| NotifyError {
-                        receiver: receiver.clone(),
-                        index,
-                        reason,
-                    })
+                    Webhook::new(webhook, id)
                 })
-                .collect::<Result<_, _>>()?;
+                .collect();
             clients.insert(receiver.clone(), webhooks);
         }
-        Ok(clients)
+        clients
     }
 
     pub(crate) fn has_new_targets(&self, previous: &Self, receiver: &str) -> bool {
@@ -366,19 +349,6 @@ impl Flusher for Notifier {
 }
 
 pub use crate::suppression::muted_by_time;
-
-impl From<NotifyError> for ConfigError {
-    fn from(error: NotifyError) -> Self {
-        Problem {
-            path: format!(
-                "receivers[{:?}].webhook_configs[{}]",
-                error.receiver, error.index
-            ),
-            message: error.reason,
-        }
-        .into()
-    }
-}
 
 #[cfg(test)]
 mod tests;

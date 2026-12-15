@@ -19,7 +19,9 @@ enum Shape {
 
 use Shape::*;
 
+const TEAM: Shape = Map(&[("route", Route), ("receivers", List(&Receiver))]);
 const DOCUMENT: Shape = Map(&[
+    ("teams_dir", Text),
     (
         "global",
         Map(&[
@@ -185,6 +187,12 @@ fn field_path(path: &str, key: &str) -> String {
     } else {
         format!("{path}.{key}")
     }
+}
+
+pub(super) fn check_team(value: &Value) -> Result<Vec<Problem>, Problem> {
+    let mut problems = Vec::new();
+    check_value(&Node::root(value), TEAM, &mut problems)?;
+    Ok(problems)
 }
 
 pub(super) fn check(value: &Value) -> Result<Vec<Problem>, Problem> {

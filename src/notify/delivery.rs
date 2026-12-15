@@ -2,9 +2,8 @@ use std::sync::Arc;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use reqwest::{
-    Certificate, Client, RequestBuilder, StatusCode,
+    Client, RequestBuilder, StatusCode,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
-    redirect, retry,
 };
 use sha2::{Digest, Sha256};
 
@@ -14,27 +13,6 @@ use crate::{
 };
 
 use super::message::WebhookMessage;
-
-pub(super) fn client(webhook: &WebhookConfig) -> Result<Client, reqwest::Error> {
-    let tls = &webhook.http_config.tls_config;
-    // reqwest discovers proxies from the environment by default.
-    let mut builder = Client::builder()
-        .use_rustls_tls()
-        // A configured CA bundle is the complete trust store for this endpoint.
-        .tls_built_in_root_certs(tls.use_builtin_roots())
-        .redirect(redirect::Policy::none())
-        .retry(retry::never())
-        .timeout(webhook.timeout)
-        .user_agent(concat!("alertmanager-rs/", env!("CARGO_PKG_VERSION")))
-        .danger_accept_invalid_certs(tls.insecure_skip_verify);
-    for certificate in &tls.ca_certificates {
-        builder = builder.add_root_certificate(Certificate::from_der(certificate.as_ref())?);
-    }
-    if let Some(identity) = &tls.identity {
-        builder = builder.identity(identity.clone());
-    }
-    builder.build()
-}
 
 pub(super) struct AttemptFailure {
     pub retry: bool,
@@ -69,13 +47,12 @@ pub(super) struct Webhook {
 }
 
 impl Webhook {
-    pub fn new(config: &Arc<WebhookConfig>, integration: String) -> Result<Self, String> {
-        let client = client(config).map_err(|err| err.without_url().to_string())?;
-        Ok(Self {
+    pub fn new(config: &Arc<WebhookConfig>, integration: String) -> Self {
+        Self {
             integration,
             config: config.clone(),
-            client,
-        })
+            client: config.client.clone(),
+        }
     }
 
     pub async fn url(&self) -> Result<Secret, AttemptFailure> {

@@ -1,5 +1,5 @@
 //! Discover each team independently. A failed directory scan is fatal,
-//! as is an unaddressable team name. File failures can be retained by ID,
+//! as is an unaddressable team name,
 //! whereas a missing file in a listed directory is a team-local error.
 use super::{ConfigError, Problem, TeamId};
 use std::{

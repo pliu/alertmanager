@@ -5,7 +5,7 @@ use std::{
 
 use serde::{Serialize, Serializer};
 
-use super::{TimeInterval, Validation, serialize_duration, yaml::Node};
+use super::{Scope, TeamId, TimeInterval, Validation, serialize_duration, yaml::Node};
 use crate::selector::Selector;
 
 #[derive(Clone, Debug, Serialize)]
@@ -59,15 +59,20 @@ pub(super) fn compile_tree(
     node: &Node<'_>,
     receivers: &BTreeSet<String>,
     intervals: &BTreeMap<String, TimeInterval>,
+    scope: Option<Scope<'_>>,
     validation: &mut Validation,
 ) -> RouteConfig {
     let mut compiler = Compiler {
+        scope,
         receivers,
         intervals,
         used_receivers: BTreeSet::new(),
         validation,
     };
     let route = compiler.route(node, &RouteConfig::default(), true);
+    if scope.is_some() {
+        return route;
+    }
     for name in receivers.difference(&compiler.used_receivers) {
         compiler
             .validation
@@ -77,7 +82,32 @@ pub(super) fn compile_tree(
     route
 }
 
+pub(super) fn compile_team(
+    node: &Node<'_>,
+    id: &TeamId,
+    receivers: &BTreeSet<String>,
+    parent: &RouteConfig,
+    intervals: &BTreeMap<String, TimeInterval>,
+    validation: &mut Validation,
+) -> RouteConfig {
+    let mut compiler = Compiler {
+        scope: Some(Scope::Team(id)),
+        receivers,
+        intervals,
+        used_receivers: BTreeSet::new(),
+        validation,
+    };
+    let root = compiler.route(node, parent, true);
+    if root.routes.is_empty() {
+        compiler
+            .validation
+            .problem(node.field("routes"), "expected at least one team branch");
+    }
+    root
+}
+
 struct Compiler<'a> {
+    scope: Option<Scope<'a>>,
     receivers: &'a BTreeSet<String>,
     intervals: &'a BTreeMap<String, TimeInterval>,
     used_receivers: BTreeSet<String>,
@@ -98,7 +128,23 @@ impl Compiler<'_> {
                         .problem(node.field(field), "field is forbidden on the root route");
                 }
             }
-            self.validation.required(node, "receiver");
+            match self.scope {
+                Some(Scope::Team(_)) => {
+                    if node.get("receiver").is_some() {
+                        self.validation.problem(
+                            node.field("receiver"),
+                            "team roots cannot specify a receiver",
+                        );
+                    }
+                }
+                other => {
+                    self.validation.required(node, "receiver");
+                    if other.is_some() && node.get("routes").is_some() {
+                        self.validation
+                            .problem(node.field("routes"), "put routing branches in team files");
+                    }
+                }
+            }
         }
         let selector = if !root {
             self.validation
@@ -113,7 +159,22 @@ impl Compiler<'_> {
         } else {
             None
         };
-        let receiver = if let Some(receiver) = node.text("receiver") {
+        let receiver = if root && matches!(self.scope, Some(Scope::Team(_))) {
+            String::new()
+        } else if let Some(scope) = self.scope {
+            match node.text("receiver") {
+                Some(name) => scope.resolve(name, self.receivers).unwrap_or_else(|msg| {
+                    self.validation.problem(node.field("receiver"), msg);
+                    String::new()
+                }),
+                None => {
+                    if !root && parent.receiver.is_empty() {
+                        self.validation.required(node, "receiver");
+                    }
+                    parent.receiver.clone()
+                }
+            }
+        } else if let Some(receiver) = node.text("receiver") {
             if self.receivers.contains(receiver) {
                 self.used_receivers.insert(receiver.to_owned());
             } else {

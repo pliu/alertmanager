@@ -1,3 +1,5 @@
+mod teams;
+pub use teams::{Team, load_teams};
 mod identity;
 pub mod source;
 pub use identity::{Scope, TeamId};
@@ -56,6 +58,7 @@ pub struct Global {
 pub struct Config {
     pub global: Global,
     pub route: RouteConfig,
+    pub teams: BTreeMap<TeamId, Team>,
     pub receivers: BTreeMap<String, Arc<Receiver>>,
     pub inhibit_rules: Vec<InhibitRule>,
     pub time_intervals: BTreeMap<String, TimeInterval>,
@@ -135,11 +138,29 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 /// Resolves relative file references against `base`.
 pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
     let value = yaml::read(yaml)?;
+    if value.get("teams_dir").is_some() {
+        return Err(Problem::new(
+            "teams_dir",
+            "use the directory loader for team configurations",
+        )
+        .into());
+    }
+    compile_general(&value, base, None)
+}
+
+fn compile_general(
+    value: &serde_yaml_ng::Value,
+    base: &Path,
+    scope: Option<Scope<'_>>,
+) -> Result<Config, ConfigError> {
     let mut validation = Validation {
-        problems: yaml::check(&value)?,
+        problems: yaml::check(value)?,
         warnings: Vec::new(),
     };
-    let root = Node::root(&value);
+    let root = Node::root(value);
+    if scope.is_some() {
+        validation.required(&root, "teams_dir");
+    }
     let resolve_timeout = root.get("global").map_or(DEFAULT_RESOLVE, |global| {
         validation.duration(&global, "resolve_timeout", DEFAULT_RESOLVE, false)
     });
@@ -168,20 +189,8 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
         tokio::sync::Semaphore::MAX_PERMITS,
     );
     validation.required(&root, "receivers");
-    let mut receivers = BTreeMap::new();
-    let mut receiver_names = BTreeSet::new();
-    for node in root.list("receivers") {
-        let name = validation.name(&node, None, &mut receiver_names);
-        let webhooks = node
-            .list("webhook_configs")
-            .iter()
-            .filter_map(|node| webhook::compile(node, base, &mut validation))
-            .map(Arc::new)
-            .collect();
-        if let Some(name) = name {
-            receivers.insert(name.clone(), Arc::new(Receiver { name, webhooks }));
-        }
-    }
+    let receivers = receivers(&root, base, scope, &mut validation);
+    let receiver_names = receivers.keys().cloned().collect();
 
     let mut time_intervals = BTreeMap::new();
     let mut interval_names = BTreeSet::new();
@@ -219,9 +228,15 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
         }
     }
 
-    let route = validation
-        .required(&root, "route")
-        .map(|node| route::compile_tree(&node, &receiver_names, &time_intervals, &mut validation));
+    let route = validation.required(&root, "route").map(|node| {
+        route::compile_tree(
+            &node,
+            &receiver_names,
+            &time_intervals,
+            scope,
+            &mut validation,
+        )
+    });
     if !validation.problems.is_empty() {
         return Err(ConfigError {
             problems: validation.problems,
@@ -236,10 +251,43 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
         },
         route: route.expect("validated configuration has a root route"),
         receivers,
+        teams: BTreeMap::new(),
         inhibit_rules,
         time_intervals,
         warnings: validation.warnings,
     })
+}
+
+fn receivers(
+    root: &Node<'_>,
+    base: &Path,
+    scope: Option<Scope<'_>>,
+    validation: &mut Validation,
+) -> BTreeMap<String, Arc<Receiver>> {
+    let mut receivers = BTreeMap::new();
+    let mut receiver_names = BTreeSet::new();
+    for node in root.list("receivers") {
+        let name = validation.name(&node, None, &mut receiver_names);
+        let webhooks = node
+            .list("webhook_configs")
+            .iter()
+            .filter_map(|node| webhook::compile(node, base, validation))
+            .map(Arc::new)
+            .collect();
+        if let Some(name) = name {
+            let name = match scope.map(|s| s.definition(&name)) {
+                None => name,
+                Some(Ok(name)) => name,
+                Some(Err(msg)) => {
+                    validation.problem(node.field("name"), msg);
+                    continue;
+                }
+            };
+            receivers.insert(name.clone(), Arc::new(Receiver { name, webhooks }));
+        }
+    }
+
+    receivers
 }
 
 const DEFAULT_RESOLVE: Duration = Duration::from_secs(300);

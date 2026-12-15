@@ -347,7 +347,7 @@ impl PipelineResources {
             self.external_url.clone(),
             self.retention,
             Some(self.metrics.deliveries.clone()),
-        )?;
+        );
         notifier.pending = self.pending.clone();
         let notifier = Arc::new(notifier);
         let dispatcher = Dispatcher::new(router, notifier.clone(), self.clock.clone());

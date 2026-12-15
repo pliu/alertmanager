@@ -81,10 +81,7 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
             let mut failed = false;
             let mut written = Ok(());
             for file in files {
-                match load_config(&file).and_then(|config| {
-                    alertmanager::notify::Notifier::validate_clients(&config)?;
-                    Ok(config)
-                }) {
+                match load_config(&file) {
                     Ok(config) => {
                         written = written.and_then(|()| {
                             writeln!(

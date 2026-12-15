@@ -18,7 +18,7 @@ use crate::{
     diagnostics::test_support::capture_logs,
     dispatch::{Flush, Flusher, Router},
     inhibition::Inhibitor,
-    notify::{Notifier, NotifyError},
+    notify::Notifier,
     silences::{SilenceInput, Silences},
     store::{MemoryStore, NotificationKey, RedbStore, StateStore},
     time::Clock,
@@ -79,10 +79,6 @@ impl Fixture {
     }
 
     fn notifier(&self) -> Notifier {
-        self.try_notifier().unwrap()
-    }
-
-    fn try_notifier(&self) -> Result<Notifier, NotifyError> {
         Notifier::new(
             self.config.clone(),
             self.silences.clone(),
@@ -423,7 +419,7 @@ fn client_initialization_accepts_a_matching_certificate_and_key() {
         dir.path(),
         Arc::new(MemoryStore::new()),
     );
-    fixture.try_notifier().unwrap();
+    fixture.notifier();
 }
 
 #[test]
