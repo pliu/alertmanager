@@ -292,6 +292,41 @@ async fn applies_every_time_default_with_missing_null_and_go_zero_times() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn implicit_refreshes_preserve_an_explicit_deadline_until_they_extend_it() {
+    let (app, router) = setup(BASIC);
+    let labels = LabelSet::new([("alertname".into(), "Refresh".into())].into()).unwrap();
+    let stored = || app.alerts().get(labels.fingerprint()).unwrap();
+    let submit = async |end: Option<&str>| {
+        let mut input = json!({"labels": labels});
+        if let Some(end) = end {
+            input["endsAt"] = json!(end);
+        }
+        empty_ok(post(&router, json!([input]).to_string()).await).await;
+    };
+
+    // The configured timeout is seven minutes. The third refresh ties the deadline.
+    submit(Some("2026-01-01T10:10:00Z")).await;
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        submit(None).await;
+        assert_eq!(stored().ends_at, now() + TimeDelta::minutes(10));
+        assert!(!stored().ends_at_defaulted);
+    }
+    tokio::time::advance(Duration::from_secs(60)).await;
+    submit(None).await;
+    assert_eq!(stored().ends_at, now() + TimeDelta::minutes(11));
+    assert!(stored().ends_at_defaulted);
+
+    // A sender can replace an implicit deadline and explicitly resolve at any time.
+    submit(Some("2026-01-01T10:09:00Z")).await;
+    assert_eq!(stored().ends_at, now() + TimeDelta::minutes(9));
+    assert!(!stored().ends_at_defaulted);
+    submit(Some("2026-01-01T10:04:00Z")).await;
+    assert!(!stored().is_firing(app.now()));
+    assert_eq!(get(&router, ALERTS, &[], StatusCode::OK).await, json!([]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn truncates_received_times_before_validation_and_storage() {
     let (app, router) = setup(BASIC);
     empty_ok(

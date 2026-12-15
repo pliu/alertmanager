@@ -292,12 +292,7 @@ impl Notifier {
                 if permit.is_none() {
                     permit = Some(self.permit(queue, receiver).await);
                 }
-                let message = message::WebhookMessage::new(
-                    flush,
-                    &alerts,
-                    &self.external_url,
-                    webhook.max_alerts,
-                );
+                let message = message::WebhookMessage::new(flush, &alerts, &self.external_url);
                 webhook.send(url, &message, delivery.as_ref()).await?;
                 drop(permit);
                 Ok(Some(Update::sent(flush, input.entry, firing, digest)))

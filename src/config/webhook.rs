@@ -53,7 +53,6 @@ pub struct WebhookConfig {
     #[serde(flatten)]
     url: SecretSource,
     pub send_resolved: bool,
-    pub max_alerts: usize,
     #[serde(serialize_with = "serialize_duration")]
     pub timeout: Duration,
     pub http_config: HttpConfig,
@@ -333,19 +332,6 @@ pub(super) fn compile(
         validation.problem(node.field("url"), error.to_string());
     }
     let send_resolved = node.boolean("send_resolved", true);
-    let max_alerts = node
-        .get("max_alerts")
-        .and_then(|field| field.unsigned())
-        .map_or(0, |limit| match usize::try_from(limit) {
-            Ok(limit) => limit,
-            Err(_) => {
-                validation.problem(
-                    node.field("max_alerts"),
-                    "value exceeds supported alert limit",
-                );
-                0
-            }
-        });
     let timeout = validation.duration(node, "timeout", Duration::from_secs(10), false);
     let http_config = node
         .get("http_config")
@@ -374,7 +360,6 @@ pub(super) fn compile(
         previous_integration,
         url,
         send_resolved,
-        max_alerts,
         timeout,
         http_config,
     })

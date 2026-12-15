@@ -77,7 +77,7 @@ The message is a `POST` with `Content-Type: application/json` and `User-Agent: a
 - The top-level `status` is `firing` if any alert in the message is firing, otherwise `resolved`.
 - `endsAt` of a firing alert is always the zero time shown above.
 - Common labels and annotations are those with the same value in all alerts.
-- `max_alerts` selects the oldest alerts by start time and fingerprint. A limit of zero includes all alerts. The payload preserves this order. Status and common fields are computed from the selected subset. `truncatedAlerts` counts those omitted.
+- Each webhook includes all alerts selected for that receiver in start-time order, with fingerprint as the tiebreaker. Status and common fields reflect the entire payload. The version 4 field `truncatedAlerts` is always zero.
 - `externalURL` has no trailing path slash.
 
 ## Interactions
@@ -124,7 +124,7 @@ Each successful delivery records a SHA-256 digest of the URL used by that attemp
 | `ended` is not empty | RecordOnly with `known` minus `ended` |
 | Otherwise | Skip |
 
-`Send` contains all firing alerts that are not muted. If `send_resolved` is true, it also contains the resolved alerts that are not muted and are in `known`. For observed alerts, the recorded set reflects firing alerts selected before `max_alerts` is applied. After restart a group may be incomplete. Keep previously reported members missing from the flush eligible for resolution at the same destination until their original history expiry. Sending or retiring another member cannot extend that deadline. A replayed member follows the normal rules.
+`Send` contains all firing alerts that are not muted. If `send_resolved` is true, it also contains the resolved alerts that are not muted and are in `known`. For observed alerts, the recorded set reflects the firing alerts in the payload. After restart a group may be incomplete. Keep previously reported members missing from the flush eligible for resolution at the same destination until their original history expiry. Sending or retiring another member cannot extend that deadline. A replayed member follows the normal rules.
 
 Consequences:
 

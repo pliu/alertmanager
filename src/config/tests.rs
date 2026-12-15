@@ -141,7 +141,6 @@ time_intervals:
     );
     let webhook = &config.receivers["shared/default"].webhooks[0];
     assert!(webhook.send_resolved);
-    assert_eq!(webhook.max_alerts, 0);
     assert_eq!(webhook.timeout, Duration::from_secs(10));
     assert!(!webhook.http_config.tls_config.insecure_skip_verify);
     assert_eq!(
@@ -276,10 +275,7 @@ fn structural_errors_report_one_problem_with_its_path() {
         ),
         ("route: {routes: [null]}\nreceivers: []", "route.routes[0]"),
         ("route: {}\nreceivers: {name: default}", "receivers"),
-        (
-            "route: {}\nreceivers: [{webhook_configs: [{max_alerts: -1}]}]",
-            "receivers[0].webhook_configs[0].max_alerts",
-        ),
+        ("global: {max_groups: -1}", "global.max_groups"),
     ] {
         check_paths(&errors(yaml), &[path]);
     }
@@ -288,6 +284,17 @@ fn structural_errors_report_one_problem_with_its_path() {
     assert!(duplicate.to_string().contains("duplicate YAML key"));
     let nested = errors("receivers: [{name: r, extra: {duplicate: 1, duplicate: 2}}]");
     check_paths(&nested, &["receivers[0].extra"]);
+}
+
+#[test]
+fn rejects_removed_webhook_limit() {
+    for limit in [0, 1] {
+        let error = errors(&format!(
+            "route: {{receiver: r}}\nreceivers: [{{name: r, webhook_configs: [{{url: https://example.org, max_alerts: {limit}}}]}}]"
+        ));
+        check_paths(&error, &["receivers[0].webhook_configs[0].max_alerts"]);
+        assert!(error.to_string().contains("unknown key"));
+    }
 }
 
 #[test]

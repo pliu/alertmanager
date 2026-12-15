@@ -12,6 +12,7 @@ pub struct Alert {
     pub generator_url: String,
     pub starts_at: DateTime<Utc>,
     pub ends_at: DateTime<Utc>,
+    /// Whether the stored deadline came from resolve_timeout.
     pub ends_at_defaulted: bool,
     pub updated_at: DateTime<Utc>,
     pub revision: u64,
@@ -48,8 +49,14 @@ impl AlertStore {
         let mut state = self.state.lock().expect("alert store lock poisoned");
         if let Some(existing) = state.alerts.get(&fingerprint).filter(|a| a.is_firing(now)) {
             alert.starts_at = alert.starts_at.min(existing.starts_at);
-            if alert.is_firing(now) && !existing.ends_at_defaulted {
-                alert.ends_at = alert.ends_at.max(existing.ends_at);
+            // Keep the explicit deadline on ties so a subsequent refresh
+            // without an end time cannot shorten it.
+            if alert.is_firing(now)
+                && !existing.ends_at_defaulted
+                && existing.ends_at >= alert.ends_at
+            {
+                alert.ends_at = existing.ends_at;
+                alert.ends_at_defaulted = false;
             }
         }
         state.revision = state
@@ -216,16 +223,27 @@ mod tests {
 
     #[test]
     fn merges_alerts_using_the_fixed_now_and_incoming_metadata() {
-        // (existing end, existing default, new start, new end, merged start, merged end)
+        // Each end is paired with whether it came from resolve_timeout.
         let cases = [
-            (0, false, -10, 20, -10, 20),
-            (-1, false, -10, 0, -10, 0),
-            (30, false, -10, 20, -20, 30),
-            (20, false, -30, 30, -30, 30),
-            (30, true, -10, 20, -20, 20),
-            (30, false, -10, 0, -20, 0),
+            // Existing end, new start and end, merged start and end.
+            ((0, false), -10, (20, true), -10, (20, true)),
+            ((-1, false), -10, (0, false), -10, (0, false)),
+            ((30, false), -10, (20, true), -20, (30, false)),
+            ((30, false), -10, (20, false), -20, (30, false)),
+            ((20, false), -30, (30, true), -30, (30, true)),
+            ((20, false), -30, (30, false), -30, (30, false)),
+            ((30, true), -10, (20, false), -20, (20, false)),
+            ((30, true), -10, (20, true), -20, (20, true)),
+            ((30, false), -10, (0, false), -20, (0, false)),
         ];
-        for (old_end, old_defaulted, new_start, new_end, merged_start, merged_end) in cases {
+        for (
+            (old_end, old_defaulted),
+            new_start,
+            (new_end, defaulted),
+            merged_start,
+            (merged_end, merged_defaulted),
+        ) in cases
+        {
             let store = AlertStore::new();
             let mut existing = alert("DiskFull", -20, old_end, old_defaulted);
             existing.annotations = labels(&[("old", "value")]);
@@ -234,13 +252,13 @@ mod tests {
             let existing = store.put(existing, existing_time);
             assert_eq!(existing.updated_at, existing_time);
 
-            let mut incoming = alert("DiskFull", new_start, new_end, !old_defaulted);
+            let mut incoming = alert("DiskFull", new_start, new_end, defaulted);
             incoming.annotations = labels(&[("new", "value")]);
             incoming.generator_url = "new".into();
             let merged = store.put(incoming.clone(), now());
             assert_eq!(merged.starts_at, now() + TimeDelta::seconds(merged_start));
             assert_eq!(merged.ends_at, now() + TimeDelta::seconds(merged_end));
-            assert_eq!(merged.ends_at_defaulted, incoming.ends_at_defaulted);
+            assert_eq!(merged.ends_at_defaulted, merged_defaulted);
             assert_eq!(merged.annotations, incoming.annotations);
             assert_eq!(merged.generator_url, incoming.generator_url);
             assert_eq!(merged.updated_at, now());

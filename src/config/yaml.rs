@@ -53,7 +53,6 @@ const WEBHOOK: Shape = Map(&[
     ("url", Text),
     ("url_file", Text),
     ("send_resolved", Bool),
-    ("max_alerts", Unsigned),
     ("timeout", Duration),
     ("http_config", HTTP),
 ]);

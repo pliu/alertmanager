@@ -49,13 +49,7 @@ struct WebhookAlert<'a> {
 
 impl<'a> WebhookMessage<'a> {
     /// Builds the version 4 payload from the alerts selected for this webhook.
-    /// A limit of zero includes every selected alert.
-    pub fn new(
-        flush: &'a Flush,
-        alerts: &'a [Arc<Alert>],
-        external_url: &'a str,
-        max_alerts: usize,
-    ) -> Self {
+    pub fn new(flush: &'a Flush, alerts: &'a [Arc<Alert>], external_url: &'a str) -> Self {
         let mut ordered: Vec<_> = alerts
             .iter()
             .map(|alert| {
@@ -68,12 +62,6 @@ impl<'a> WebhookMessage<'a> {
             })
             .collect();
         ordered.sort_by_key(|(_, alert)| (alert.starts_at, alert.labels.fingerprint()));
-        let truncated_alerts = if max_alerts == 0 {
-            0
-        } else {
-            ordered.len().saturating_sub(max_alerts)
-        };
-        ordered.truncate(ordered.len() - truncated_alerts);
 
         let status = if ordered.iter().any(|(status, _)| *status == Status::Firing) {
             Status::Firing
@@ -94,7 +82,8 @@ impl<'a> WebhookMessage<'a> {
         Self {
             version: "4",
             group_key: &flush.group_key,
-            truncated_alerts,
+            // Keep the version 4 wire field even though all selected alerts are sent.
+            truncated_alerts: 0,
             status,
             receiver: &flush.route.receiver,
             group_labels: &flush.group_labels,

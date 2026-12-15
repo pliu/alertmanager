@@ -27,7 +27,7 @@ pub struct Alert {
     pub generator_url: String,
     pub starts_at: DateTime<Utc>,
     pub ends_at: DateTime<Utc>,
-    /// True if the sender gave no end time.
+    /// True if the stored deadline came from resolve_timeout.
     pub ends_at_defaulted: bool,
     pub updated_at: DateTime<Utc>,
     /// Set by the store, higher for every accepted change in the process.
@@ -72,10 +72,10 @@ The store is a map from fingerprint to `Arc<Alert>` behind one lock, which is ne
 | Existing alert | New alert | Result |
 |---|---|---|
 | Resolved | Any | The new alert as sent |
-| Firing | Firing | New alert, with the earlier `starts_at`. `ends_at` is the later of both, unless the existing one was defaulted; then the new one. |
+| Firing | Firing | Use the earlier `starts_at`. A defaulted deadline accepts the incoming deadline. An explicit deadline stays in effect until a later deadline replaces it. |
 | Firing | Resolved | New alert with the earlier `starts_at` |
 
-Annotations and the generator URL always come from the new alert.
+The chosen deadline keeps its source. An explicit deadline wins a tie. Repeated refreshes without `endsAt` can extend an explicit deadline but cannot shorten it. A resolution takes effect immediately. Annotations and the generator URL always come from the new alert.
 
 An alert becomes resolved simply when its `ends_at` passes. There is no event for it. Whoever looks at an alert decides with one fixed `now`.
 

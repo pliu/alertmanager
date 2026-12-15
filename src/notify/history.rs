@@ -79,8 +79,7 @@ impl Update {
         if missing.is_empty() {
             return;
         }
-        // The flush contains every observed member, including muted ones
-        // and those omitted from the payload by max_alerts.
+        // The flush contains every observed member, including muted ones.
         for alert in &flush.alerts {
             missing.remove(&alert.labels.fingerprint());
         }

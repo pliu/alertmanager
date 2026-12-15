@@ -87,7 +87,6 @@ receivers:                     # required
     webhook_configs:
       - url: https://hooks.internal/db  # exactly one of url and url_file
         send_resolved: true
-        max_alerts: 0                   # 0 means no limit
         timeout: 10s                    # for one attempt
         http_config:
           authorization:                # or basic_auth, not both

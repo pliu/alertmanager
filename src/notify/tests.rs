@@ -332,7 +332,7 @@ fn flush(alerts: Vec<Arc<Alert>>, now: DateTime<Utc>) -> Flush {
 #[test]
 fn full_webhook_matches_the_design_example() {
     let flush = flush(vec![alert("n1", 0, 100)], at(0));
-    let message = WebhookMessage::new(&flush, &flush.alerts, URL, 0);
+    let message = WebhookMessage::new(&flush, &flush.alerts, URL);
     // The example's singleton has every label and annotation in common.
     // Its illustrated fingerprint is replaced with the real FNV-1a value.
     let expected = concat!(
@@ -347,7 +347,7 @@ fn full_webhook_matches_the_design_example() {
 }
 
 #[test]
-fn message_orders_alerts_and_computes_common_fields_after_truncating() {
+fn message_includes_all_selected_alerts_and_computes_status_across_the_group() {
     let annotated = |node, start, end| {
         let mut alert = alert(node, start, end);
         Arc::make_mut(&mut alert)
@@ -371,48 +371,32 @@ fn message_orders_alerts_and_computes_common_fields_after_truncating() {
         at(20),
     );
 
-    for (limit, count, truncated) in [(0, 4, 0), (1, 1, 3), (8, 4, 0)] {
-        let message =
-            serde_json::to_value(WebhookMessage::new(&flush, &flush.alerts, URL, limit)).unwrap();
+    let message = serde_json::to_value(WebhookMessage::new(&flush, &flush.alerts, URL)).unwrap();
+    assert_eq!(message["status"], "firing");
+    assert_eq!(message["truncatedAlerts"], 0);
+    assert_eq!(
+        message["commonLabels"],
+        serde_json::json!({"alertname": "Down", "cluster": "a"})
+    );
+    assert_eq!(
+        message["commonAnnotations"],
+        serde_json::json!({"runbook": "check nodes"})
+    );
+    let alerts = message["alerts"].as_array().unwrap();
+    let expected = [&resolved, tied[0], tied[1], &later];
+    assert_eq!(alerts.len(), expected.len());
+    assert_eq!(alerts[0]["status"], "resolved");
+    assert_eq!(alerts[1]["status"], "firing");
+    for (actual, expected) in alerts.iter().zip(expected) {
         assert_eq!(
-            message["status"],
-            if limit == 1 { "resolved" } else { "firing" }
+            actual["fingerprint"],
+            expected.labels.fingerprint().to_string()
         );
-        if limit == 1 {
-            assert_eq!(message["commonLabels"], message["alerts"][0]["labels"]);
-            assert_eq!(
-                message["commonAnnotations"],
-                message["alerts"][0]["annotations"]
-            );
-        } else {
-            assert_eq!(
-                message["commonLabels"],
-                serde_json::json!({"alertname": "Down", "cluster": "a"})
-            );
-            assert_eq!(
-                message["commonAnnotations"],
-                serde_json::json!({"runbook": "check nodes"})
-            );
-        }
-        assert_eq!(message["truncatedAlerts"], truncated);
-        let alerts = message["alerts"].as_array().unwrap();
-        assert_eq!(alerts.len(), count);
-        let expected = if limit == 1 {
-            vec![&resolved]
-        } else {
-            vec![&resolved, tied[0], tied[1], &later]
-        };
-        for (actual, expected) in alerts.iter().zip(expected) {
-            assert_eq!(
-                actual["fingerprint"],
-                expected.labels.fingerprint().to_string()
-            );
-        }
     }
 
     // An alert ending exactly at flush time is resolved, even with only resolved alerts selected.
     let selected = [resolved];
-    let message = serde_json::to_value(WebhookMessage::new(&flush, &selected, URL, 0)).unwrap();
+    let message = serde_json::to_value(WebhookMessage::new(&flush, &selected, URL)).unwrap();
     assert_eq!(message["status"], "resolved");
     assert_eq!(message["alerts"][0]["status"], "resolved");
     assert_eq!(message["alerts"][0]["endsAt"], "2026-01-01T10:00:20.000Z");
