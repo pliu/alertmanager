@@ -4,6 +4,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde_yaml_ng::Value;
 use tempfile::tempdir;
 
+use super::parse_fragment as parse;
 use super::*;
 
 const BASIC: &str = "route: {receiver: default}\nreceivers: [{name: default}]\n";
@@ -70,7 +71,7 @@ fn loads_both_approved_examples() {
         )),
     )
     .unwrap();
-    let config = load(&path).unwrap();
+    let config = parse(&fs::read_to_string(&path).unwrap(), directory.path()).unwrap();
     // Check the full effective document against the input schema without
     // treating the redacted secret placeholders as real credentials.
     let effective = yaml::read(&config.to_redacted_yaml()).unwrap();
@@ -236,7 +237,12 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
 #[test]
 fn structural_errors_report_one_problem_with_its_path() {
     let directory = tempdir().unwrap();
-    check_paths(&load(&directory.path().join("missing")).unwrap_err(), &[""]);
+    assert!(
+        load(&directory.path().join("missing"))
+            .unwrap_err()
+            .to_string()
+            .contains("missing")
+    );
     for (yaml, path) in [
         ("", ""),
         ("[]", ""),

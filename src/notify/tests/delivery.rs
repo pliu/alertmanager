@@ -55,7 +55,7 @@ impl Fixture {
         store: Arc<dyn StateStore>,
         repeat_interval: &str,
     ) -> Self {
-        let mut config = config::parse(
+        let mut config = config::parse_fragment(
             &format!(
                 "route:\n  receiver: db\n  group_by: [alertname]\n  repeat_interval: {repeat_interval}\n{extra}\nreceivers:\n- name: db\n  webhook_configs:\n{webhooks}"
             ),
@@ -433,7 +433,7 @@ fn client_initialization_identifies_the_receiver_and_webhook() {
         other.signing_key.serialize_pem(),
     )
     .unwrap();
-    let error = config::parse("route: {receiver: db}\nreceivers:\n- name: db\n  webhook_configs:\n  - url: https://localhost/first\n  - url: https://localhost/second\n    http_config:\n      tls_config: {cert_file: client.pem, key_file: other.key}",dir.path()).unwrap_err();
+    let error = config::parse_fragment("route: {receiver: db}\nreceivers:\n- name: db\n  webhook_configs:\n  - url: https://localhost/first\n  - url: https://localhost/second\n    http_config:\n      tls_config: {cert_file: client.pem, key_file: other.key}",dir.path()).unwrap_err();
     assert_eq!(
         error.problems[0].path,
         "receivers[0].webhook_configs[1].http_config.tls_config.key_file"
@@ -871,7 +871,7 @@ async fn record_only_resolution_does_not_need_a_readable_destination() {
 #[test]
 fn validate_inline_headers_without_reading_rotating_secrets() {
     let parse = |hook: &str| {
-        config::parse(
+        config::parse_fragment(
             &format!("route: {{receiver: db}}\nreceivers:\n- name: db\n  webhook_configs:\n{hook}"),
             Path::new(""),
         )

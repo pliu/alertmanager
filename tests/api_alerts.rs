@@ -26,7 +26,14 @@ receivers: [{name: db}]
 "#;
 
 fn setup(yaml: &str) -> (Arc<App>, Router) {
-    app_and_router(yaml, Arc::new(MemoryStore::new()))
+    setup_with_team(
+        yaml,
+        "route: {routes: [{selector: 'false', receiver: shared/db}]}",
+    )
+}
+
+fn setup_with_team(yaml: &str, team: &str) -> (Arc<App>, Router) {
+    app_and_router(yaml, team, Arc::new(MemoryStore::new()))
 }
 
 async fn post(router: &Router, body: impl Into<Body>) -> Response {
@@ -73,13 +80,20 @@ fn group(labels: Value, receiver: &str, alerts: Vec<Value>) -> Value {
         "bucket" if value == "timed" => r#"{}/{labels.alertname == "Timed"}"#,
         _ => "{}",
     };
-    json!({
-        "groupKey": format!("{route}:{{{name}={value}}}"),
+    let mut group = json!({
         "labels": labels,
         "receiver": {"name": receiver},
         "routeLabels": {},
         "alerts": sorted(alerts),
-    })
+    });
+    let prefix = if route == "{}" {
+        "shared"
+    } else {
+        group["team"] = json!("data");
+        "team/data"
+    };
+    group["groupKey"] = json!(format!("{prefix}/{route}:{{{name}={value}}}"));
+    group
 }
 
 fn sorted(mut alerts: Vec<Value>) -> Vec<Value> {
@@ -89,18 +103,21 @@ fn sorted(mut alerts: Vec<Value>) -> Vec<Value> {
 
 #[tokio::test(start_paused = true)]
 async fn accepts_prometheus_batch_and_returns_complete_alerts_groups_and_receivers() {
-    let (_, router) = setup(
+    let (_, router) = setup_with_team(
         r#"
 global: {resolve_timeout: 7m}
 route:
   receiver: unused
   group_by: [alertname]
   group_wait: 1h
-  routes:
-  - {selector: 'true', receiver: web, continue: true}
-  - {selector: 'true', receiver: db, continue: true}
-  - {selector: 'true', receiver: web}
 receivers: [{name: web}, {name: db}, {name: unused}]
+"#,
+        r#"
+route:
+  routes:
+  - {selector: 'true', receiver: shared/web, continue: true}
+  - {selector: 'true', receiver: shared/db, continue: true}
+  - {selector: 'true', receiver: shared/web}
 "#,
     );
     empty_ok(
@@ -125,7 +142,7 @@ receivers: [{name: web}, {name: db}, {name: unused}]
         .await,
     )
     .await;
-    let receivers = json!([{"name":"web"},{"name":"db"}]);
+    let receivers = json!([{"name":"shared/web"},{"name":"shared/db"}]);
     let mut first = alert(json!({"alertname":"Down","node":"n1"}), receivers.clone());
     first["startsAt"] = json!("2026-01-01T09:58:00.123Z");
     first["endsAt"] = json!("2026-01-01T10:04:00.000Z");
@@ -138,8 +155,8 @@ receivers: [{name: web}, {name: db}, {name: unused}]
     let expected = json!(sorted(vec![first.clone(), second.clone(), warning.clone()]));
     assert_eq!(get(&router, ALERTS, &[], StatusCode::OK).await, expected);
     for (pattern, matches) in [
-        ("web|db", true),
-        ("(?x) web # comment", true),
+        ("shared/web|shared/db", true),
+        ("(?x) shared/web # comment", true),
         ("d", false),
         ("we|b", false),
     ] {
@@ -149,7 +166,12 @@ receivers: [{name: web}, {name: db}, {name: unused}]
         );
     }
     let expected_groups = |labels, alerts: Vec<Value>| {
-        [("db", "#2"), ("web", "#3"), ("web", "")].map(|(receiver, suffix)| {
+        [
+            ("shared/db", "#2"),
+            ("shared/web", "#3"),
+            ("shared/web", ""),
+        ]
+        .map(|(receiver, suffix)| {
             let mut result = group(json!({"alertname": labels}), receiver, alerts.clone());
             result["groupKey"] = json!(result["groupKey"].as_str().unwrap().replace("#2", suffix));
             result
@@ -168,7 +190,7 @@ receivers: [{name: web}, {name: db}, {name: unused}]
     let params = [
         ("filter", r#"labels.alertname == "Down""#),
         ("filter", r#"labels.node == "n1""#),
-        ("receiver", "db"),
+        ("receiver", "shared/db"),
     ];
     assert_eq!(
         get(&router, ALERTS, &params, StatusCode::OK).await,
@@ -176,7 +198,7 @@ receivers: [{name: web}, {name: db}, {name: unused}]
     );
     assert_eq!(
         get(&router, GROUPS, &params, StatusCode::OK).await,
-        json!([group(json!({"alertname":"Down"}), "db", vec![first])])
+        json!([group(json!({"alertname":"Down"}), "shared/db", vec![first])])
     );
     let runtime_failure = [("filter", "int(labels.node) > 0")];
     for path in [ALERTS, GROUPS] {
@@ -187,7 +209,7 @@ receivers: [{name: web}, {name: db}, {name: unused}]
     }
     assert_eq!(
         get(&router, "/api/v2/receivers", &[], StatusCode::OK).await,
-        json!([{"name":"db"},{"name":"unused"},{"name":"web"}])
+        json!([{"name":"shared/db"},{"name":"shared/unused"},{"name":"shared/web"}])
     );
 }
 
@@ -346,24 +368,21 @@ async fn rejects_bad_elements_individually_and_never_stores_a_malformed_document
     assert_eq!(
         get(&router, ALERTS, &[], StatusCode::OK).await,
         json!(sorted(vec![
-            alert(json!({"alertname":"One"}), json!([{"name":"db"}])),
-            alert(json!({"alertname":"Two"}), json!([{"name":"db"}])),
+            alert(json!({"alertname":"One"}), json!([{"name":"shared/db"}])),
+            alert(json!({"alertname":"Two"}), json!([{"name":"shared/db"}])),
         ]))
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn reports_and_filters_silenced_inhibited_active_and_time_muted_alerts() {
-    let (app, router) = setup(
+    let (app, router) = setup_with_team(
         r#"
 global: {resolve_timeout: 7m}
 route:
   receiver: db
   group_by: [bucket]
   group_wait: 1h
-  routes:
-  - selector: 'labels.alertname == "Timed"'
-    mute_time_intervals: [maintenance]
 receivers: [{name: db}]
 inhibit_rules:
 - name: dependency
@@ -371,6 +390,13 @@ inhibit_rules:
 time_intervals:
 - name: maintenance
   time_intervals: [{times: [{start_time: "09:00", end_time: "11:00"}]}]
+"#,
+        r#"
+route:
+  routes:
+  - selector: 'labels.alertname == "Timed"'
+    receiver: shared/db
+    mute_time_intervals: [maintenance]
 "#,
     );
     let silence_id = app
@@ -400,7 +426,7 @@ time_intervals:
     empty_ok(post(&router, json!(input).to_string()).await).await;
 
     let [source, mut inhibited, mut silenced, timed, plain] =
-        alerts.map(|(name, bucket)| alert(labels(name, bucket), json!([{"name":"db"}])));
+        alerts.map(|(name, bucket)| alert(labels(name, bucket), json!([{"name":"shared/db"}])));
     inhibited["status"]["state"] = json!("suppressed");
     inhibited["status"]["inhibitedBy"] = json!([source["fingerprint"]]);
     silenced["status"]["state"] = json!("suppressed");
@@ -419,13 +445,17 @@ time_intervals:
     let mut muted = timed.clone();
     muted["status"]["state"] = json!("suppressed");
     muted["status"]["mutedBy"] = json!(["maintenance"]);
-    let isolated = group(json!({"bucket":"isolated"}), "db", vec![silenced.clone()]);
+    let isolated = group(
+        json!({"bucket":"isolated"}),
+        "shared/db",
+        vec![silenced.clone()],
+    );
     let mixed = group(
         json!({"bucket":"mixed"}),
-        "db",
+        "shared/db",
         vec![source.clone(), inhibited.clone(), plain.clone()],
     );
-    let timed_group = group(json!({"bucket":"timed"}), "db", vec![muted]);
+    let timed_group = group(json!({"bucket":"timed"}), "shared/db", vec![muted]);
     assert_eq!(
         get(&router, GROUPS, &[], StatusCode::OK).await,
         json!([isolated, mixed, timed_group])
@@ -436,7 +466,11 @@ time_intervals:
             vec![inhibited.clone(), silenced.clone()],
             vec![
                 isolated.clone(),
-                group(json!({"bucket":"mixed"}), "db", vec![inhibited.clone()]),
+                group(
+                    json!({"bucket":"mixed"}),
+                    "shared/db",
+                    vec![inhibited.clone()],
+                ),
                 timed_group.clone(),
             ],
         ),
@@ -455,7 +489,7 @@ time_intervals:
             vec![source.clone(), silenced.clone(), timed, plain.clone()],
             vec![
                 isolated,
-                group(json!({"bucket":"mixed"}), "db", vec![source, plain]),
+                group(json!({"bucket":"mixed"}), "shared/db", vec![source, plain]),
                 timed_group,
             ],
         ),
@@ -512,7 +546,7 @@ receivers:
         json!({
             "cluster": {"status":"disabled"},
             "versionInfo": {"version":env!("CARGO_PKG_VERSION"), "revision":env!("ALERTMANAGER_REVISION")},
-            "config": {"original":app.pipeline().await.config.to_redacted_yaml()},
+            "config": {"original":app.pipeline().await.config.to_redacted_yaml(), "teams":{"applied":["data"],"retained":[],"skipped":[],"removed":[],"errors":[]}},
             "uptime": NOW,
         })
     );

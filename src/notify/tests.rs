@@ -268,7 +268,7 @@ fn unmuted_firing_alert_sends_when_forgotten_or_repeat_is_due() {
 }
 
 fn flush(alerts: Vec<Arc<Alert>>, now: DateTime<Utc>) -> Flush {
-    let config = config::parse(
+    let config = config::parse_fragment(
         "route: {receiver: db, group_by: [alertname]}\nreceivers: [{name: db}]",
         Path::new(""),
     )
@@ -375,7 +375,7 @@ fn message_orders_alerts_and_computes_common_fields_after_truncating() {
 
 #[test]
 fn time_muting_combines_matching_mute_intervals_with_inactive_schedules() {
-    let config = config::parse(
+    let config = config::parse_fragment(
         r#"
 route:
   receiver: db

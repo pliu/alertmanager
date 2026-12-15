@@ -59,10 +59,11 @@ fn allowed_reload(headers: &HeaderMap) -> bool {
 
 async fn reload(State(app): State<Arc<App>>, headers: HeaderMap) -> impl IntoResponse {
     if !allowed_reload(&headers) {
-        return (StatusCode::FORBIDDEN, "cross-origin reload rejected".into());
+        return (StatusCode::FORBIDDEN, "cross-origin reload rejected").into_response();
     }
     match app.reload().await {
-        Ok(()) => (StatusCode::OK, String::new()),
+        Ok(report) if report.is_partial() => axum::Json(report).into_response(),
+        Ok(_) => StatusCode::OK.into_response(),
         Err(error) => {
             let body = error
                 .problems
@@ -70,7 +71,7 @@ async fn reload(State(app): State<Arc<App>>, headers: HeaderMap) -> impl IntoRes
                 .map(|problem| single_line(&problem.to_string()))
                 .collect::<Vec<_>>()
                 .join("\n");
-            (StatusCode::BAD_REQUEST, body)
+            (StatusCode::BAD_REQUEST, body).into_response()
         }
     }
 }

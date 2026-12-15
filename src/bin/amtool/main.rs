@@ -238,7 +238,7 @@ async fn alerts(api: &Api, output: Output, command: Alert, out: &mut impl Write)
 }
 
 fn load_config(path: &Path) -> std::result::Result<LoadedConfig, config::ConfigError> {
-    let config = config::load_teams(path)?;
+    let config = config::load(path)?;
     for warning in &config.warnings {
         diagnostic(format_args!("{}: warning: {warning}", path.display()));
     }

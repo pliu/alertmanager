@@ -32,7 +32,7 @@ async fn expect_delivery(
     let delivery = server.next_delivery().await;
     let body = &delivery.body;
     assert_eq!(delivery.path, format!("/{receiver}"));
-    assert_eq!(body["receiver"], receiver);
+    assert_eq!(body["receiver"], format!("shared/{receiver}"));
     assert_eq!(body["version"], "4");
     assert_eq!(body["status"], status);
     assert_eq!(body["groupLabels"], json!({"alertname": "InstanceDown"}));
@@ -293,14 +293,24 @@ async fn nested_routes_and_webhooks_deduplicate_after_restart() {
     use std::collections::BTreeSet;
     let mut server = Harness::new().await;
     let base = server.webhook_url();
-    let yaml = include_str!("fixtures/single.yml").replace("https://example.invalid", base);
-    let primary = r#"{}/{labels.team == "db"}/{labels.severity == "critical"}:{alertname="Down"}"#;
-    let audit = r#"{}/{labels.team == "db"}#2:{alertname="Down"}"#;
+    let yaml = include_str!("fixtures/alertmanager.yml").replace("https://example.invalid", base);
+    server.write_team(
+        "data",
+        &include_str!("fixtures/teams/data/alertmanager.yml")
+            .replace("https://example.invalid", base),
+    );
+    let primary =
+        r#"team/data/{}/{labels.team == "db"}/{labels.severity == "critical"}:{alertname="Down"}"#;
+    let audit = r#"team/data/{}/{labels.team == "db"}#2:{alertname="Down"}"#;
     let expected = [
-        ("/one", "primary", primary),
-        ("/two", "primary", primary),
-        ("/audit", "audit", audit),
-        ("/fallback", "fallback", r#"{}:{alertname="Down"}"#),
+        ("/one", "data/primary", primary),
+        ("/two", "data/primary", primary),
+        ("/audit", "data/audit", audit),
+        (
+            "/fallback",
+            "shared/fallback",
+            r#"shared/{}:{alertname="Down"}"#,
+        ),
     ];
     server.write_config(&yaml);
     let alerts = [
@@ -359,7 +369,7 @@ async fn nested_routes_and_webhooks_deduplicate_after_restart() {
         .await;
     let fresh = server.next_delivery().await;
     assert_eq!(fresh.path, "/fallback");
-    assert_eq!(fresh.body["receiver"], "fallback");
+    assert_eq!(fresh.body["receiver"], "shared/fallback");
     assert_eq!(fresh.body["groupKey"], expected[3].2);
     server.expect_quiet().await;
 }
@@ -414,4 +424,106 @@ receivers:
     let yaml = status["config"]["original"].as_str().unwrap();
     assert!(yaml.contains("payments/local") && yaml.contains("shared/log"));
     assert!(!yaml.contains("hidden-token"));
+}
+
+#[tokio::test]
+async fn reload_publishes_only_usable_edits_and_reports_active_versions() {
+    let mut server = Harness::new().await;
+    server.write_config(
+        "teams_dir: teams\nroute: {receiver: fallback}\nreceivers: [{name: fallback}]",
+    );
+    let local = |name: &str| {
+        format!(
+            "route: {{routes: [{{selector: 'true', receiver: {name}}}]}}\nreceivers: [{{name: {name}}}]"
+        )
+    };
+    server.write_team("ops", &local("old"));
+    server.write_team("payments", &local("old"));
+    server.start().await;
+    let metrics = async || {
+        let text = expect_status(server.get("/metrics"), StatusCode::OK)
+            .await
+            .text()
+            .await
+            .unwrap();
+        let value = |key: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        (
+            value("alertmanager_config_last_reload_successful "),
+            value("alertmanager_config_last_reload_success_timestamp_seconds "),
+        )
+    };
+    let status = async || {
+        expect_status(server.get("/api/v2/status"), StatusCode::OK)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap()["config"]
+            .clone()
+    };
+    let (_, timestamp) = metrics().await;
+    server.write_team("payments", "route: [broken-secret");
+    server.write_team("new", "{}");
+    server.write_team("ops", &local("new"));
+    server.write_team("extra", &local("active"));
+    let report = expect_status(server.post("/-/reload"), StatusCode::OK)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(report["applied"], json!(["extra", "ops"]));
+    assert_eq!(report["retained"], json!(["payments"]));
+    assert_eq!(report["skipped"], json!(["new"]));
+    assert!(!report["errors"].as_array().unwrap().is_empty());
+    let partial = status().await;
+    assert_eq!(partial["teams"], report);
+    let yaml = partial["original"].as_str().unwrap();
+    assert!(yaml.contains("ops/new") && yaml.contains("payments/old"));
+    assert!(!partial.to_string().contains("broken-secret"));
+    assert_eq!(metrics().await, (0.0, timestamp));
+    expect_status(server.post("/-/reload"), StatusCode::BAD_REQUEST).await;
+    assert_eq!(status().await, partial);
+    server.write_team("payments", &local("fixed"));
+    server.write_team("new", &local("ready"));
+    server.remove_team("extra");
+    let clean = expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    assert!(clean.bytes().await.unwrap().is_empty());
+    assert_eq!(status().await["teams"]["removed"], json!(["extra"]));
+    assert_eq!(metrics().await.0, 1.0);
+}
+
+#[tokio::test]
+async fn adding_and_removing_a_team_keeps_sibling_history() {
+    let mut server = start().await;
+    server.ingest(&[alert("first")]).await;
+    expect_delivery(&mut server, PRIMARY, "firing", &["first"]).await;
+    server.write_team(
+        "new",
+        "route: {routes: [{selector: 'true', receiver: shared/primary}]}",
+    );
+    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    let added = expect_delivery(&mut server, PRIMARY, "firing", &["first"]).await;
+    assert!(
+        added.body["groupKey"]
+            .as_str()
+            .unwrap()
+            .starts_with("team/new/")
+    );
+    server.expect_quiet().await;
+    server.remove_team("new");
+    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.ingest(&[alert("second")]).await;
+    let next = expect_delivery(&mut server, PRIMARY, "firing", &["first", "second"]).await;
+    assert!(
+        next.body["groupKey"]
+            .as_str()
+            .unwrap()
+            .starts_with("team/test/")
+    );
+    server.expect_quiet().await;
 }

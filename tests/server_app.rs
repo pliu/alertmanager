@@ -61,6 +61,7 @@ impl TestApp {
 
     async fn start_with_delivery_gate(gate: Option<Arc<Notify>>) -> Self {
         Self::configured(gate, |file, url| {
+            write_team(file, DATA);
             std::fs::write(file, yaml(url)).unwrap();
             config::load(file).unwrap()
         })
@@ -119,9 +120,17 @@ impl TestApp {
     }
 }
 
+fn write_team(file: &std::path::Path, team: &str) {
+    let dir = file.parent().unwrap().join("teams/data");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("alertmanager.yml"), team).unwrap();
+}
+
+const DATA: &str = "route: {routes: [{selector: 'true', receiver: shared/db}]}";
+
 fn yaml(webhook: &str) -> String {
     format!(
-        "route:\n  receiver: db\n  group_by: [alertname]\n  group_wait: 10ms\n  group_interval: 1h\n\
+        "teams_dir: teams\nroute:\n  receiver: db\n  group_by: [alertname]\n  group_wait: 10ms\n  group_interval: 1h\n\
          receivers:\n- name: db\n  webhook_configs:\n  - url: {webhook}\n"
     )
 }
@@ -163,7 +172,7 @@ async fn reload_keeps_pending_resolved_notification() {
     server.app.ingest(vec![alert.clone()]).await.unwrap();
     let body = server.deliver().await;
     assert_eq!(body["status"], "firing");
-    assert_eq!(body["receiver"], "db");
+    assert_eq!(body["receiver"], "shared/db");
     assert_eq!(body["externalURL"], EXTERNAL_URL);
     assert_eq!(body["alerts"][0]["labels"]["alertname"], "DatabaseDown");
     wait_for_notification_record(server.app.store()).await;
@@ -311,7 +320,9 @@ async fn reload_reports_client_creation_failure_at_named_webhook() {
     let body = response.text().await.unwrap();
     assert_eq!(body.lines().count(), 1);
     assert!(
-        body.starts_with("receivers[0].webhook_configs[1].http_config.tls_config.key_file: "),
+        body.contains(
+            "alertmanager.yml:receivers[0].webhook_configs[1].http_config.tls_config.key_file: "
+        ),
         "{body}"
     );
     assert!(Arc::ptr_eq(&original, &server.app.pipeline().await));
@@ -530,13 +541,17 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
             .await
             .unwrap()
     );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("alertmanager.yml");
+    write_team(&file, DATA);
+    std::fs::write(
+        &file,
+        "teams_dir: teams\nroute: {receiver: db}\nreceivers: [{name: db}]",
+    )
+    .unwrap();
     let app = App::new(
-        PathBuf::from("alertmanager.yml"),
-        config::parse(
-            "route: {receiver: db}\nreceivers: [{name: db}]",
-            std::path::Path::new("."),
-        )
-        .unwrap(),
+        file.clone(),
+        config::load(&file).unwrap(),
         store.clone(),
         Arc::new(TokioClock::new(now)),
         Url::parse(EXTERNAL_URL).unwrap(),
@@ -619,7 +634,8 @@ async fn lowering_group_capacity_preserves_the_live_pipeline_on_rejection() {
 async fn no_dead_source_after_reload() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("am.yml");
-    std::fs::write(&file,"route: {receiver: db, group_wait: 3m}\nreceivers: [{name: db}]\ninhibit_rules:\n  - selector: 'source.labels.alertname == \"Source\" && target.labels.alertname == \"Target\"'\n").unwrap();
+    write_team(&file, DATA);
+    std::fs::write(&file,"teams_dir: teams\nroute: {receiver: db, group_wait: 3m}\nreceivers: [{name: db}]\ninhibit_rules:\n  - selector: 'source.labels.alertname == \"Source\" && target.labels.alertname == \"Target\"'\n").unwrap();
     let now = DateTime::UNIX_EPOCH;
     let app = App::new(
         file.clone(),
@@ -698,19 +714,25 @@ async fn reload_preserves_only_the_pending_branch_at_capacity() {
     std::fs::write(
         &file,
         r#"
+teams_dir: teams
 global: {max_groups: 2}
 route:
   receiver: main
   group_by: [alertname]
   group_wait: 0s
   group_interval: 1s
-  routes:
-    - {receiver: fast, selector: 'true', continue: true}
-    - {receiver: slow, selector: 'labels.alertname == "A"', group_interval: 1h}
 receivers: [{name: main}, {name: fast}, {name: slow}]
 "#,
     )
     .unwrap();
+    write_team(
+        &file,
+        r#"route:
+  routes:
+    - {receiver: shared/fast, selector: 'true', continue: true}
+    - {receiver: shared/slow, selector: 'labels.alertname == "A"', group_interval: 1h}
+"#,
+    );
     let now = Utc::now();
     let app = App::new(
         file.clone(),
@@ -735,7 +757,7 @@ receivers: [{name: main}, {name: fast}, {name: slow}]
     assert!(
         groups
             .iter()
-            .all(|g| g.labels["alertname"] != "A" || g.route.receiver == "slow")
+            .all(|g| g.labels["alertname"] != "A" || g.route.receiver == "shared/slow")
     );
     app.shutdown().await;
 }
@@ -744,7 +766,11 @@ receivers: [{name: main}, {name: fast}, {name: slow}]
 async fn replayed_resolution_does_not_displace_a_live_refresh() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("am.yml");
-    std::fs::write(&file,"global: {max_groups: 1}\nroute: {receiver: main, group_by: [alertname], group_wait: 0s, group_interval: 1s}\nreceivers: [{name: main}]").unwrap();
+    write_team(
+        &file,
+        "route: {routes: [{selector: 'true', receiver: shared/main}]}",
+    );
+    std::fs::write(&file,"teams_dir: teams\nglobal: {max_groups: 1}\nroute: {receiver: main, group_by: [alertname], group_wait: 0s, group_interval: 1s}\nreceivers: [{name: main}]").unwrap();
     let now = Utc::now();
     let app = App::new(
         file.clone(),
@@ -804,7 +830,7 @@ route:
             )
             .unwrap();
         }
-        config::load_teams(main).unwrap()
+        config::load(main).unwrap()
     })
     .await;
     let app = recorder.app.clone();

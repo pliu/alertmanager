@@ -27,7 +27,7 @@ use common::{decode, empty_ok, now, request};
 
 const RETENTION: Duration = Duration::from_secs(3600);
 const DEADLINE: Duration = Duration::from_secs(5);
-const WEBHOOK: &str = r#"{integration="webhook",receiver="test"}"#;
+const WEBHOOK: &str = r#"{integration="webhook",receiver="shared/test"}"#;
 const LATENCY_COUNT: &str = r#"notification_latency_seconds_count{integration="webhook"}"#;
 
 #[derive(Default)]
@@ -202,15 +202,12 @@ async fn metrics_report_current_state_and_lifecycle_events() {
 
     let yaml = format!(
         r#"
+teams_dir: teams
 global: {{max_groups: 10}}
 route:
   receiver: test
   group_by: [alertname]
   group_wait: 1h
-  routes:
-    - selector: 'has(labels.port) && int(labels.port) > 80'
-    - selector: 'labels.alertname == "scheduled"'
-      mute_time_intervals: [always]
 inhibit_rules:
   - selector: 'source.labels.alertname == "source" && target.labels.alertname == "inhibited"'
 time_intervals:
@@ -224,6 +221,20 @@ receivers:
     );
     let dir = tempfile::tempdir().unwrap();
     let config_file = dir.path().join("alertmanager.yml");
+    let team = dir.path().join("teams/data");
+    fs::create_dir_all(&team).unwrap();
+    fs::write(
+        team.join("alertmanager.yml"),
+        r#"route:
+  routes:
+    - receiver: shared/test
+      selector: 'has(labels.port) && int(labels.port) > 80'
+    - receiver: shared/test
+      selector: 'labels.alertname == "scheduled"'
+      mute_time_intervals: [always]
+"#,
+    )
+    .unwrap();
     fs::write(&config_file, &yaml).unwrap();
     let clock = Arc::new(TestClock::default());
     let external_url = "http://localhost:9093".parse::<url::Url>().unwrap();
@@ -409,6 +420,7 @@ async fn application_registries_do_not_share_alert_counters() {
     let build = || {
         common::app_and_router(
             "route: {receiver: test}\nreceivers: [{name: test}]",
+            "route: {routes: [{selector: 'true', receiver: shared/test}]}",
             Arc::new(MemoryStore::new()),
         )
     };
@@ -447,7 +459,7 @@ async fn staged_multi_team_match_consumes_one_buffer_slot() {
     let app = Arc::new(
         App::new(
             path.clone(),
-            config::load_teams(&path).unwrap(),
+            config::load(&path).unwrap(),
             Arc::new(MemoryStore::new()),
             Arc::new(TestClock::default()),
             "http://localhost".parse().unwrap(),
@@ -458,7 +470,7 @@ async fn staged_multi_team_match_consumes_one_buffer_slot() {
     let staged = app
         .runtime
         .resources
-        .build(config::load_teams(&path).unwrap())
+        .build(config::load(&path).unwrap())
         .unwrap();
     app.runtime
         .stage(app.pipeline().await.as_ref(), &staged)

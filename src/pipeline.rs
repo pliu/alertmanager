@@ -248,7 +248,7 @@ impl App {
         Ok(())
     }
 
-    pub async fn reload(&self) -> Result<(), ConfigError> {
+    pub async fn reload(&self) -> Result<config::ReloadReport, ConfigError> {
         let runtime = self.runtime.clone();
         // A disconnected caller can drop its join handle without stopping the swap.
         tokio::spawn(async move { runtime.reload().await })
@@ -371,13 +371,14 @@ impl PipelineRuntime {
         Ok(stopping)
     }
 
-    async fn reload(&self) -> Result<(), ConfigError> {
+    async fn reload(&self) -> Result<config::ReloadReport, ConfigError> {
         let _lifecycle = self.lifecycle.lock().await;
         self.ensure_running()?;
         let path = self.config_file.clone();
         let resources = self.resources.clone();
+        let previous = self.pipelines.read().await.active.config.clone();
         let replacement =
-            tokio::task::spawn_blocking(move || resources.build(config::load(&path)?))
+            tokio::task::spawn_blocking(move || resources.build(config::reload(&path, &previous)?))
                 .await
                 .expect("configuration loader panicked");
         let replacement = match replacement {
@@ -425,8 +426,13 @@ impl PipelineRuntime {
         self.resources
             .metrics
             .config_loaded(&replacement.config, self.resources.clock.now());
-        tracing::info!("configuration reloaded");
-        Ok(())
+        let report = &replacement.config.report;
+        if report.is_partial() {
+            tracing::warn!(?report, "configuration partially reloaded");
+        } else {
+            tracing::info!(?report, "configuration reloaded");
+        }
+        Ok(report.clone())
     }
 
     fn stage(&self, current: &Pipeline, replacement: &Pipeline) -> Result<(), ConfigError> {

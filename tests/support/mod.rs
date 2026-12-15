@@ -73,7 +73,8 @@ impl Harness {
 
     pub fn configure(&self, receiver: &str, repeat_interval: Duration, extra: &str) {
         self.write_config(&format!(
-            r#"route:
+            r#"teams_dir: teams
+route:
   receiver: {receiver}
   group_by: [alertname]
   group_wait: {}ms
@@ -91,6 +92,10 @@ receivers:
             repeat_interval.as_millis(),
             self.webhook_url()
         ));
+        self.write_team(
+            "test",
+            &format!("route: {{routes: [{{selector: 'true', receiver: shared/{receiver}}}]}}"),
+        );
     }
 
     pub fn data_dir(&self) -> std::path::PathBuf {
@@ -105,6 +110,10 @@ receivers:
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("alertmanager.yml"), yaml).unwrap();
     }
+    pub fn remove_team(&self, id: &str) {
+        fs::remove_dir_all(self.files.path().join("teams").join(id)).unwrap();
+    }
+
     pub fn write_config(&self, yaml: &str) {
         fs::write(self.files.path().join("alertmanager.yml"), yaml).unwrap();
     }

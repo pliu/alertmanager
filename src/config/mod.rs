@@ -1,5 +1,5 @@
 mod teams;
-pub use teams::{ReloadReport, Team, load_teams, reload_teams};
+pub use teams::{ReloadReport, Team, load, reload};
 mod identity;
 pub mod source;
 pub use identity::{Scope, TeamId};
@@ -16,7 +16,7 @@ pub use webhook::{
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
+    fmt,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -131,27 +131,10 @@ impl fmt::Display for ConfigError {
     }
 }
 
-pub fn load(path: &Path) -> Result<Config, ConfigError> {
-    let yaml = fs::read_to_string(path).map_err(|error| {
-        Problem::new("", format!("cannot read configuration: {}", error.kind()))
-    })?;
-    if yaml::read(&yaml)?.get("teams_dir").is_some() {
-        return load_teams(path);
-    }
-    parse(&yaml, path.parent().unwrap_or_else(|| Path::new("")))
-}
-
-/// Resolves relative file references against `base`.
-pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
-    let value = yaml::read(yaml)?;
-    if value.get("teams_dir").is_some() {
-        return Err(Problem::new(
-            "teams_dir",
-            "use the directory loader for team configurations",
-        )
-        .into());
-    }
-    compile_general(&value, base, None)
+/// Unit-test isolated route, webhook and interval declarations.
+#[cfg(test)]
+pub(crate) fn parse_fragment(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
+    compile_general(&yaml::read(yaml)?, base, None)
 }
 
 fn compile_general(

@@ -10,7 +10,7 @@ fn route_ids(routes: &[Arc<Route>]) -> Vec<&str> {
 }
 
 fn parse(yaml: &str) -> Router {
-    let config = config::parse(yaml, Path::new(".")).unwrap();
+    let config = config::parse_fragment(yaml, Path::new(".")).unwrap();
     Router::new(&config.route)
 }
 
@@ -235,17 +235,26 @@ use std::time::Duration;
 
 #[test]
 fn nested_and_repeated_routes_have_distinct_group_keys() {
-    let router = parse(include_str!("../../../tests/fixtures/single.yml"));
+    let router = Router::from_config(
+        &config::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/alertmanager.yml"),
+        )
+        .unwrap(),
+    );
     for (team, receiver, id) in [
-        ("other", "fallback", "{}"),
-        ("db", "primary", r#"{}/{labels.team == "db"}"#),
+        ("other", "shared/fallback", "shared/{}"),
+        (
+            "db",
+            "data/primary",
+            r#"team/data/{}/{labels.team == "db"}"#,
+        ),
     ] {
         let ls = labels(&[("alertname", "Down"), ("team", team)]);
         let routes = router.find(&ls);
         let expected: &[&str] = if team == "db" {
-            &["primary", "audit"]
+            &["data/primary", "data/audit"]
         } else {
-            &["fallback"]
+            &["shared/fallback"]
         };
         assert_eq!(
             routes
@@ -274,8 +283,8 @@ fn nested_and_repeated_routes_have_distinct_group_keys() {
     assert_eq!(
         keys,
         [
-            r#"{}/{labels.team == "db"}/{labels.severity == "critical"}:{alertname="Down"}"#,
-            r#"{}/{labels.team == "db"}#2:{alertname="Down"}"#
+            r#"team/data/{}/{labels.team == "db"}/{labels.severity == "critical"}:{alertname="Down"}"#,
+            r#"team/data/{}/{labels.team == "db"}#2:{alertname="Down"}"#
         ]
     );
 }
@@ -313,7 +322,7 @@ fn every_team_gets_an_independent_tree_and_one_global_fallback() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
     }
-    let load = || Router::from_config(&config::load_teams(&main).unwrap());
+    let load = || Router::from_config(&config::load(&main).unwrap());
     let router = load();
     for (service, severity, expected) in [
         (

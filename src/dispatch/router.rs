@@ -42,9 +42,6 @@ impl Router {
     }
 
     pub(crate) fn configured(config: &Config, reporter: Reporter) -> Self {
-        if config.teams.is_empty() {
-            return Self::with_reporter(&config.route, reporter);
-        }
         let teams = config
             .teams
             .iter()
@@ -57,11 +54,13 @@ impl Router {
         }
     }
 
-    pub fn new(root: &RouteConfig) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(root: &RouteConfig) -> Self {
         Self::with_reporter(root, Reporter::default())
     }
 
-    pub(crate) fn with_reporter(root: &RouteConfig, reporter: Reporter) -> Self {
+    #[cfg(test)]
+    fn with_reporter(root: &RouteConfig, reporter: Reporter) -> Self {
         Self {
             reporter,
             root: RouteNode::new(root, "{}".into(), None),

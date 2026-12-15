@@ -184,6 +184,11 @@ impl Metrics {
                     .with_label_values(&[WEBHOOK, name]);
             }
         }
+        // A partial activation has new receivers, but preserves the last clean timestamp.
+        if config.report.is_partial() {
+            self.reload_successful.set(0);
+            return;
+        }
         self.reload_timestamp
             .set(now.timestamp_millis() as f64 / 1000.0);
         self.reload_successful.set(1);

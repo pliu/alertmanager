@@ -20,11 +20,11 @@ fn parse(entries: &str) -> TimeInterval {
 }
 
 fn load_config(yaml: &str) -> Config {
-    config::parse(yaml, Path::new(".")).unwrap()
+    config::parse_fragment(yaml, Path::new(".")).unwrap()
 }
 
 fn check_problem(yaml: &str, expected: &str) {
-    let error = config::parse(yaml, Path::new(".")).unwrap_err();
+    let error = config::parse_fragment(yaml, Path::new(".")).unwrap_err();
     assert_eq!(error.problems.len(), 1, "{yaml}\n{error}");
     assert_eq!(error.problems[0].path, expected, "{yaml}\n{error}");
 }

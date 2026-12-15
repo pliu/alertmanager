@@ -1,0 +1,9 @@
+teams_dir: teams
+route:
+  receiver: fallback
+  group_wait: 50ms
+  group_interval: 200ms
+  group_by: [alertname]
+receivers:
+  - name: fallback
+    webhook_configs: [{url: https://example.invalid/fallback}]

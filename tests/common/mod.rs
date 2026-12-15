@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,11 +19,17 @@ pub fn now() -> DateTime<Utc> {
     NOW.parse().unwrap()
 }
 
-pub fn app_and_router(yaml: &str, store: Arc<dyn StateStore>) -> (Arc<App>, Router) {
+pub fn app_and_router(yaml: &str, team: &str, store: Arc<dyn StateStore>) -> (Arc<App>, Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alertmanager.yml");
+    let team_dir = dir.path().join("teams/data");
+    fs::create_dir_all(&team_dir).unwrap();
+    fs::write(team_dir.join("alertmanager.yml"), team).unwrap();
+    fs::write(&path, format!("teams_dir: teams\n{yaml}")).unwrap();
     let app = Arc::new(
         App::new(
-            "alertmanager.yml".into(),
-            alertmanager::config::parse(yaml, Path::new(".")).unwrap(),
+            path.clone(),
+            alertmanager::config::load(&path).unwrap(),
             store,
             Arc::new(TokioClock::new(now())),
             "http://localhost:9093".parse().unwrap(),
@@ -31,7 +37,8 @@ pub fn app_and_router(yaml: &str, store: Arc<dyn StateStore>) -> (Arc<App>, Rout
         )
         .unwrap(),
     );
-    let router = server::routes(app.clone());
+    // Keep the files available for reloads through this router.
+    let router = server::routes(app.clone()).layer(axum::Extension(Arc::new(dir)));
     (app, router)
 }
 

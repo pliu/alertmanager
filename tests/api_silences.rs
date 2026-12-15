@@ -28,6 +28,7 @@ const SELECTOR: &str = r#"labels.cluster == "a""#;
 fn setup(store: Arc<dyn StateStore>) -> Router {
     let (_, router) = app_and_router(
         "route: {receiver: db, group_wait: 1h}\nreceivers: [{name: db}]",
+        "route: {routes: [{selector: 'true', receiver: shared/db}]}",
         store,
     );
     router

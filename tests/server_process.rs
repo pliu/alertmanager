@@ -12,7 +12,7 @@ use alertmanager::store::RedbStore;
 use tempfile::TempDir;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_alertmanager");
-const CONFIG: &str = "route: {receiver: db}\nreceivers: [{name: db}]\n";
+const CONFIG: &str = "teams_dir: teams\nroute: {receiver: db}\nreceivers: [{name: db}]\n";
 const INVALID_CONFIG: &str = "route: {receiver: missing, group_interval: 0s}\nreceivers: []\n";
 
 struct ProcessFiles {
@@ -26,6 +26,13 @@ impl ProcessFiles {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("alertmanager.yml");
         fs::write(&config, yaml).unwrap();
+        let team = dir.path().join("teams/data");
+        fs::create_dir_all(&team).unwrap();
+        fs::write(
+            team.join("alertmanager.yml"),
+            "route: {routes: [{selector: 'true', receiver: shared/db}]}",
+        )
+        .unwrap();
         let data = dir.path().join("data");
         Self {
             _dir: dir,
@@ -55,6 +62,14 @@ fn assert_failed(output: Output, messages: &[&str]) {
     for message in messages {
         assert!(stderr.contains(message), "{stderr}");
     }
+}
+
+#[test]
+fn standalone_configuration_requires_teams_dir() {
+    let files = ProcessFiles::new("route: {receiver: db}\nreceivers: [{name: db}]");
+    let output = files.command("127.0.0.1:0").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("teams_dir"));
 }
 
 #[test]
@@ -179,6 +194,24 @@ mod unix {
             StatusCode::OK
         );
 
+        let bad = files._dir.path().join("teams/broken");
+        fs::create_dir(&bad).unwrap();
+        fs::write(&files.config, format!("{CONFIG}# general update\n")).unwrap();
+        server.signal("HUP");
+        wait_for_log(&log, "configuration partially reloaded").await;
+        let status: serde_json::Value = client
+            .get(format!("http://{address}/api/v2/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            status["config"]["teams"]["skipped"],
+            serde_json::json!(["broken"])
+        );
+        fs::remove_dir(bad).unwrap();
         fs::write(&files.config, CONFIG).unwrap();
         server.signal("HUP");
         wait_for_log(&log, "configuration reloaded").await;

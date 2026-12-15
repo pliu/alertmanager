@@ -154,11 +154,11 @@ fn rebind(id: &TeamId, old: &Team, base: &Config) -> Result<(Team, Vec<String>),
 }
 
 /// Strict startup and offline validation. All files must be usable.
-pub fn load_teams(path: &Path) -> Result<Config, ConfigError> {
+pub fn load(path: &Path) -> Result<Config, ConfigError> {
     select(path, None)
 }
 
-pub fn reload_teams(path: &Path, previous: &Config) -> Result<Config, ConfigError> {
+pub fn reload(path: &Path, previous: &Config) -> Result<Config, ConfigError> {
     select(path, Some(previous))
 }
 
@@ -279,7 +279,7 @@ receivers:
     #[test]
     fn compiles_defaults_local_files_and_shared_refs() {
         let (_tmp, path) = example();
-        let config = load_teams(&path).unwrap();
+        let config = load(&path).unwrap();
         assert!(config.warnings.is_empty());
         assert_eq!(config.route.receiver, "shared/other");
         for (id, team) in &config.teams {
@@ -310,7 +310,7 @@ receivers:
             "global: {}\nroute: {receiver: page}",
         )
         .unwrap();
-        let err = load_teams(&path).unwrap_err().to_string();
+        let err = load(&path).unwrap_err().to_string();
         for field in [
             "payments/alertmanager.yml:route.routes[0].receiver",
             "platform/alertmanager.yml:global",
@@ -320,12 +320,7 @@ receivers:
             assert!(err.contains(field), "{err}");
         }
         fs::write(&path, GENERAL.replace("teams_dir: teams", "")).unwrap();
-        assert!(
-            load_teams(&path)
-                .unwrap_err()
-                .to_string()
-                .contains("teams_dir")
-        );
+        assert!(load(&path).unwrap_err().to_string().contains("teams_dir"));
     }
 
     #[test]
@@ -354,7 +349,7 @@ receivers:
           tls_config: {ca_file: ca.pem}
 "#;
         fs::write(&team, yaml).unwrap();
-        let cfg = load_teams(&path).unwrap();
+        let cfg = load(&path).unwrap();
         let hook = &cfg.receivers["platform/page"].webhooks[0];
         assert_eq!(
             hook.read_credentials().unwrap().unwrap().expose(),
@@ -368,7 +363,7 @@ receivers:
                 .replace("'true'", "'bad('"),
         )
         .unwrap();
-        let err = load_teams(&path).unwrap_err().to_string();
+        let err = load(&path).unwrap_err().to_string();
         assert!(!err.contains("PRIVATE"));
         for key in [
             "route.routes[0].selector",
@@ -405,19 +400,19 @@ receivers:
             ),
         )
         .unwrap();
-        let first = load_teams(&path).unwrap();
+        let first = load(&path).unwrap();
         fs::write(
             tmp.path().join("teams/payments/alertmanager.yml"),
             "invalid",
         )
         .unwrap();
-        assert!(reload_teams(&path, &first).is_err());
+        assert!(reload(&path, &first).is_err());
         rotate();
-        assert!(reload_teams(&path, &first).unwrap().report.is_partial());
+        assert!(reload(&path, &first).unwrap().report.is_partial());
         fs::rename(tmp.path().join("teams"), tmp.path().join("backup")).unwrap();
         fs::create_dir(tmp.path().join("teams")).unwrap();
         assert!(
-            reload_teams(&path, &first)
+            reload(&path, &first)
                 .unwrap_err()
                 .to_string()
                 .contains("no team directories")
@@ -427,15 +422,15 @@ receivers:
     #[test]
     fn partial_reload_reuses_last_good_locals_rebinding_defaults_and_recovers() {
         let (tmp, path) = example();
-        let first = load_teams(&path).unwrap();
+        let first = load(&path).unwrap();
         let bad = tmp.path().join("teams/payments/alertmanager.yml");
         let other = tmp.path().join("teams/platform/alertmanager.yml");
         let new = tmp.path().join("teams/new");
         fs::create_dir(&new).unwrap();
         fs::write(&bad, "not a team").unwrap();
-        assert!(reload_teams(&path, &first).is_err());
+        assert!(reload(&path, &first).is_err());
         fs::write(&other, LOCAL.replace("page", "pager")).unwrap();
-        let second = reload_teams(&path, &first).unwrap();
+        let second = reload(&path, &first).unwrap();
         assert!(second.report.is_partial());
         assert_eq!(second.report.applied, [TeamId::parse("platform").unwrap()]);
         assert_eq!(second.report.errors.len(), 2);
@@ -450,7 +445,7 @@ receivers:
         ));
         fs::remove_file(&bad).unwrap();
         fs::write(&path, GENERAL.replace("5s", "12s")).unwrap();
-        let third = reload_teams(&path, &second).unwrap();
+        let third = reload(&path, &second).unwrap();
         assert_eq!(third.report.retained, second.report.retained);
         assert!(
             third
@@ -468,7 +463,7 @@ receivers:
         fs::write(&path, GENERAL.replace(", {name: audit}", "")).unwrap();
         fs::write(&other, LOCAL.replace("shared/audit", "shared/other")).unwrap();
         assert!(
-            reload_teams(&path, &third)
+            reload(&path, &third)
                 .unwrap_err()
                 .to_string()
                 .contains("undefined receiver")
@@ -476,10 +471,10 @@ receivers:
         fs::write(&path, GENERAL).unwrap();
         fs::write(&bad, LOCAL).unwrap();
         fs::remove_dir(new).unwrap();
-        let recovered = reload_teams(&path, &third).unwrap();
+        let recovered = reload(&path, &third).unwrap();
         assert!(!recovered.report.is_partial());
         fs::rename(bad.parent().unwrap(), tmp.path().join("gone")).unwrap();
-        let removed = reload_teams(&path, &recovered).unwrap();
+        let removed = reload(&path, &recovered).unwrap();
         assert_eq!(removed.report.removed, [TeamId::parse("payments").unwrap()]);
         assert_eq!(removed.warnings, [r#"unused receiver "shared/audit""#]);
     }
