@@ -1,5 +1,5 @@
 mod teams;
-pub use teams::{Team, load_teams};
+pub use teams::{ReloadReport, Team, load_teams, reload_teams};
 mod identity;
 pub mod source;
 pub use identity::{Scope, TeamId};
@@ -59,6 +59,9 @@ pub struct Config {
     pub global: Global,
     pub route: RouteConfig,
     pub teams: BTreeMap<TeamId, Team>,
+    pub teams_dir: String,
+    pub report: ReloadReport,
+    version: [u8; 32],
     pub receivers: BTreeMap<String, Arc<Receiver>>,
     pub inhibit_rules: Vec<InhibitRule>,
     pub time_intervals: BTreeMap<String, TimeInterval>,
@@ -252,6 +255,9 @@ fn compile_general(
         route: route.expect("validated configuration has a root route"),
         receivers,
         teams: BTreeMap::new(),
+        teams_dir: String::new(),
+        report: ReloadReport::default(),
+        version: [0; 32],
         inhibit_rules,
         time_intervals,
         warnings: validation.warnings,

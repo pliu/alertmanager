@@ -98,6 +98,8 @@ pub struct TlsConfig {
     pub ca_certificates: Vec<CertificateDer<'static>>,
     #[serde(skip)]
     pub(crate) identity: Option<reqwest::Identity>,
+    #[serde(skip)]
+    pub(super) identity_digest: [u8; 32],
 }
 
 impl TlsConfig {
@@ -424,6 +426,7 @@ fn compile_tls(node: &Node<'_>, base: &Path, validation: &mut Validation) -> Tls
         |pem| Some((private_key(pem)?, pem.to_vec())),
         validation,
     );
+    let mut identity_digest = [0; 32];
     let identity = cert
         .zip(key)
         .and_then(|((chain, mut cert_pem), (key, key_pem))| {
@@ -443,6 +446,8 @@ fn compile_tls(node: &Node<'_>, base: &Path, validation: &mut Validation) -> Tls
                 cert_pem.push(b'\n');
                 cert_pem.extend(key_pem);
             }
+            use sha2::{Digest, Sha256};
+            identity_digest = Sha256::digest(&cert_pem).into();
             reqwest::Identity::from_pem(&cert_pem)
                 .map_err(|_| {
                     validation.problem(node.field("cert_file"), "invalid client identity");
@@ -455,6 +460,7 @@ fn compile_tls(node: &Node<'_>, base: &Path, validation: &mut Validation) -> Tls
         key_file: key_file.map(str::to_owned),
         ca_certificates,
         identity,
+        identity_digest,
         insecure_skip_verify: node.boolean("insecure_skip_verify", false),
     }
 }

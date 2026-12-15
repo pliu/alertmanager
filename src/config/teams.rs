@@ -1,7 +1,6 @@
-use super::{
-    Config, ConfigError, Problem, Receiver, RouteConfig, Scope, TeamId, Validation, route, yaml,
-};
+use super::{Config, ConfigError, Receiver, RouteConfig, Scope, TeamId, Validation, route, yaml};
 use serde_yaml_ng::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -12,7 +11,8 @@ use std::{
 pub struct Team {
     pub root: RouteConfig,
     pub path: PathBuf,
-    pub declaration: Value,
+    declaration: Value,
+    version: [u8; 32],
     receivers: BTreeMap<String, Arc<Receiver>>,
 }
 
@@ -61,6 +61,7 @@ fn compile_team(
         Team {
             root,
             path: path.to_owned(),
+            version: Sha256::digest(yaml).into(),
             declaration,
             receivers,
         },
@@ -108,44 +109,147 @@ fn unused(config: &mut Config) {
     }
 }
 
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct ReloadReport {
+    pub applied: Vec<TeamId>,
+    pub retained: Vec<TeamId>,
+    pub skipped: Vec<TeamId>,
+    pub removed: Vec<TeamId>,
+    pub errors: Vec<String>,
+}
+
+impl ReloadReport {
+    pub fn is_partial(&self) -> bool {
+        !self.errors.is_empty()
+    }
+}
+
+/// The old team owns its compiled receivers, including TLS material. Rebind
+/// only the route declaration against the candidate's shared dependencies.
+fn rebind(id: &TeamId, old: &Team, base: &Config) -> Result<(Team, Vec<String>), ConfigError> {
+    let mut check = Validation {
+        problems: vec![],
+        warnings: vec![],
+    };
+    let node = yaml::Node::route(&old.declaration);
+    let root = compile_root(id, &node, &old.receivers, base, &mut check);
+    if !check.problems.is_empty() {
+        return Err(at(
+            &old.path,
+            ConfigError {
+                problems: check.problems,
+            },
+        ));
+    }
+    Ok((
+        Team {
+            root,
+            path: old.path.clone(),
+            declaration: old.declaration.clone(),
+            receivers: old.receivers.clone(),
+            version: old.version,
+        },
+        check.warnings,
+    ))
+}
+
 /// Strict startup and offline validation. All files must be usable.
 pub fn load_teams(path: &Path) -> Result<Config, ConfigError> {
+    select(path, None)
+}
+
+pub fn reload_teams(path: &Path, previous: &Config) -> Result<Config, ConfigError> {
+    select(path, Some(previous))
+}
+
+fn select(path: &Path, previous: Option<&Config>) -> Result<Config, ConfigError> {
     let source = super::source::Source::read(path.to_owned());
     let base = source.base().to_owned();
-    let value = yaml::read(&source.yaml?).map_err(|e| at(path, e))?;
+    let general = source.yaml?;
+    let value = yaml::read(&general).map_err(|e| at(path, e))?;
     let mut config =
         super::compile_general(&value, &base, Some(Scope::Shared)).map_err(|e| at(path, e))?;
     let dir = yaml::Node::root(&value)
         .text("teams_dir")
-        .ok_or_else(|| at(path, Problem::new("teams_dir", "required field").into()))?;
+        .expect("validated teams directory");
+    config.teams_dir = dir.to_owned();
     let sources = super::source::discover(&base, dir).map_err(|e| at(path, e))?;
+    if let Some(old) = previous {
+        config.report.removed = old
+            .teams
+            .keys()
+            .filter(|id| !sources.contains_key(*id))
+            .cloned()
+            .collect();
+    }
     let mut problems = Vec::new();
+    let mut fatal = false;
     for (id, source) in sources {
         let result = source.yaml.and_then(|yaml| {
             compile_team(&id, &source.path, &yaml, &config).map_err(|e| at(&source.path, e))
         });
-        match result {
-            Err(e) => problems.extend(e.problems),
-            Ok((team, warnings)) => {
-                config.warnings.extend(
-                    warnings
-                        .into_iter()
-                        .map(|w| format!("{}:{w}", source.path.display())),
-                );
-                config.teams.insert(id, team);
+        let (team, warnings) = match result {
+            Ok(pair) => {
+                config.report.applied.push(id.clone());
+                pair
             }
-        }
+            Err(error) => {
+                problems.extend(error.problems);
+                let Some(old) = previous.and_then(|c| c.teams.get(&id)) else {
+                    config.report.skipped.push(id);
+                    continue;
+                };
+                match rebind(&id, old, &config) {
+                    Ok(pair) => {
+                        config.report.retained.push(id.clone());
+                        pair
+                    }
+                    Err(error) => {
+                        fatal = true;
+                        problems.extend(error.problems);
+                        continue;
+                    }
+                }
+            }
+        };
+        config.warnings.extend(
+            warnings
+                .into_iter()
+                .map(|w| format!("{}:{w}", team.path.display())),
+        );
+        config.teams.insert(id, team);
     }
-    if !problems.is_empty() {
+    if config.teams.is_empty() || fatal || (previous.is_none() && !problems.is_empty()) {
         return Err(ConfigError { problems });
     }
     for team in config.teams.values() {
         config.receivers.extend(team.receivers.clone());
     }
+    // Include startup-loaded TLS assets so rotating a certificate alone
+    // remains an applicable edit even with another team's broken YAML.
+    let mut version = Sha256::new();
+    version.update(Sha256::digest(general));
+    for (id, team) in &config.teams {
+        version.update(Sha256::digest(id.as_str()));
+        version.update(team.version);
+    }
+    for receiver in config.receivers.values() {
+        for hook in &receiver.webhooks {
+            let tls = &hook.http_config.tls_config;
+            version.update(tls.identity_digest);
+            for ca in &tls.ca_certificates {
+                version.update(Sha256::digest(ca.as_ref()));
+            }
+        }
+    }
+    config.version = version.finalize().into();
+    if !problems.is_empty() && previous.is_some_and(|old| old.version == config.version) {
+        return Err(ConfigError { problems });
+    }
+    config.report.errors = problems.iter().map(ToString::to_string).collect();
     unused(&mut config);
     Ok(config)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +380,107 @@ receivers:
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn partial_reload_detects_rotated_ca_and_rejects_empty_discovery() {
+        let (tmp, path) = example();
+        let dir = tmp.path().join("teams/platform");
+        let rotate = || {
+            fs::write(
+                dir.join("ca.pem"),
+                rcgen::generate_simple_self_signed(["localhost".into()])
+                    .unwrap()
+                    .cert
+                    .pem(),
+            )
+            .unwrap()
+        };
+        rotate();
+        fs::write(
+            dir.join("alertmanager.yml"),
+            LOCAL.replace(
+                "url_file: hook.url",
+                "url_file: hook.url, http_config: {tls_config: {ca_file: ca.pem}}",
+            ),
+        )
+        .unwrap();
+        let first = load_teams(&path).unwrap();
+        fs::write(
+            tmp.path().join("teams/payments/alertmanager.yml"),
+            "invalid",
+        )
+        .unwrap();
+        assert!(reload_teams(&path, &first).is_err());
+        rotate();
+        assert!(reload_teams(&path, &first).unwrap().report.is_partial());
+        fs::rename(tmp.path().join("teams"), tmp.path().join("backup")).unwrap();
+        fs::create_dir(tmp.path().join("teams")).unwrap();
+        assert!(
+            reload_teams(&path, &first)
+                .unwrap_err()
+                .to_string()
+                .contains("no team directories")
+        );
+    }
+
+    #[test]
+    fn partial_reload_reuses_last_good_locals_rebinding_defaults_and_recovers() {
+        let (tmp, path) = example();
+        let first = load_teams(&path).unwrap();
+        let bad = tmp.path().join("teams/payments/alertmanager.yml");
+        let other = tmp.path().join("teams/platform/alertmanager.yml");
+        let new = tmp.path().join("teams/new");
+        fs::create_dir(&new).unwrap();
+        fs::write(&bad, "not a team").unwrap();
+        assert!(reload_teams(&path, &first).is_err());
+        fs::write(&other, LOCAL.replace("page", "pager")).unwrap();
+        let second = reload_teams(&path, &first).unwrap();
+        assert!(second.report.is_partial());
+        assert_eq!(second.report.applied, [TeamId::parse("platform").unwrap()]);
+        assert_eq!(second.report.errors.len(), 2);
+        assert!(second.warnings.is_empty());
+        assert_eq!(second.report.retained, [TeamId::parse("payments").unwrap()]);
+        assert_eq!(second.report.skipped, [TeamId::parse("new").unwrap()]);
+        assert!(second.receivers.contains_key("platform/pager"));
+        assert!(first.receivers.contains_key("platform/page"));
+        assert!(Arc::ptr_eq(
+            &second.receivers["payments/page"],
+            &first.receivers["payments/page"]
+        ));
+        fs::remove_file(&bad).unwrap();
+        fs::write(&path, GENERAL.replace("5s", "12s")).unwrap();
+        let third = reload_teams(&path, &second).unwrap();
+        assert_eq!(third.report.retained, second.report.retained);
+        assert!(
+            third
+                .report
+                .errors
+                .iter()
+                .any(|e| e.contains("payments/alertmanager.yml") && e.contains("cannot read"))
+        );
+        assert_eq!(
+            third.teams[&TeamId::parse("payments").unwrap()]
+                .root
+                .group_wait,
+            std::time::Duration::from_secs(12)
+        );
+        fs::write(&path, GENERAL.replace(", {name: audit}", "")).unwrap();
+        fs::write(&other, LOCAL.replace("shared/audit", "shared/other")).unwrap();
+        assert!(
+            reload_teams(&path, &third)
+                .unwrap_err()
+                .to_string()
+                .contains("undefined receiver")
+        );
+        fs::write(&path, GENERAL).unwrap();
+        fs::write(&bad, LOCAL).unwrap();
+        fs::remove_dir(new).unwrap();
+        let recovered = reload_teams(&path, &third).unwrap();
+        assert!(!recovered.report.is_partial());
+        fs::rename(bad.parent().unwrap(), tmp.path().join("gone")).unwrap();
+        let removed = reload_teams(&path, &recovered).unwrap();
+        assert_eq!(removed.report.removed, [TeamId::parse("payments").unwrap()]);
+        assert_eq!(removed.warnings, [r#"unused receiver "shared/audit""#]);
     }
 }

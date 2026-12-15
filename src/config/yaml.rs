@@ -288,6 +288,13 @@ impl<'a> Node<'a> {
         }
     }
 
+    pub fn route(value: &'a Value) -> Self {
+        Self {
+            value,
+            path: "route".into(),
+        }
+    }
+
     pub fn decode<T: serde::de::DeserializeOwned>(
         &self,
         validation: &mut super::Validation,
