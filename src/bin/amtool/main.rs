@@ -115,7 +115,7 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
             })?;
             let labels = LabelSet::new(labels.into_iter().collect())
                 .map_err(|error| Error::Failed(error.to_string()))?;
-            let routes = Router::new(&config.route).find(&labels);
+            let routes = Router::from_config(&config).find(&labels);
             table(
                 out,
                 ["Receiver", "Route ID"],

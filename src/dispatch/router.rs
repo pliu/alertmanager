@@ -2,17 +2,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::alerts::LabelSet;
-use crate::config::{GroupBy, RouteConfig, RouteOptions, TimeInterval};
+use crate::config::{Config, GroupBy, RouteConfig, RouteOptions, TeamId, TimeInterval};
 use crate::diagnostics::{Reporter, SelectorKind};
 use crate::selector::Selector;
 
 pub struct Router {
     root: RouteNode,
+    teams: Vec<RouteNode>,
     reporter: Reporter,
 }
 
 #[derive(Debug)]
 pub struct Route {
+    pub team: Option<TeamId>,
     pub id: String,
     pub options: RouteOptions,
     pub mute_time_intervals: Vec<TimeInterval>,
@@ -35,6 +37,26 @@ impl Router {
         }
     }
 
+    pub fn from_config(config: &Config) -> Self {
+        Self::configured(config, Reporter::default())
+    }
+
+    pub(crate) fn configured(config: &Config, reporter: Reporter) -> Self {
+        if config.teams.is_empty() {
+            return Self::with_reporter(&config.route, reporter);
+        }
+        let teams = config
+            .teams
+            .iter()
+            .map(|(id, team)| RouteNode::new(&team.root, Self::root_id(Some(id)), Some(id)))
+            .collect();
+        Self {
+            reporter,
+            teams,
+            root: RouteNode::new(&config.route, Self::root_id(None), None),
+        }
+    }
+
     pub fn new(root: &RouteConfig) -> Self {
         Self::with_reporter(root, Reporter::default())
     }
@@ -42,21 +64,28 @@ impl Router {
     pub(crate) fn with_reporter(root: &RouteConfig, reporter: Reporter) -> Self {
         Self {
             reporter,
-            root: RouteNode::new(root, "{}".into()),
+            root: RouteNode::new(root, "{}".into(), None),
+            teams: Vec::new(),
         }
     }
 
     /// Matching routes in tree order. Never empty.
     pub fn find(&self, labels: &LabelSet) -> Vec<Arc<Route>> {
         let mut matches = Vec::new();
-        self.root
-            .collect_matches(labels, &mut matches, &self.reporter);
+        // Team roots hold defaults only. Their branches carry all selectors.
+        for team in &self.teams {
+            team.collect_children(labels, &mut matches, &self.reporter);
+        }
+        if matches.is_empty() {
+            self.root
+                .collect_matches(labels, &mut matches, &self.reporter);
+        }
         matches
     }
 }
 
 impl RouteNode {
-    fn new(config: &RouteConfig, id: String) -> Self {
+    fn new(config: &RouteConfig, id: String, team: Option<&TeamId>) -> Self {
         let mut sibling_counts = HashMap::new();
         let children = config
             .routes
@@ -71,12 +100,13 @@ impl RouteNode {
                 if *count > 1 {
                     child_id.push_str(&format!("#{count}"));
                 }
-                Self::new(child, child_id)
+                Self::new(child, child_id, team)
             })
             .collect();
 
         Self {
             route: Arc::new(Route {
+                team: team.cloned(),
                 id,
                 options: config.options.clone(),
                 mute_time_intervals: config.mute_time_intervals.clone(),
@@ -95,6 +125,18 @@ impl RouteNode {
         reporter: &Reporter,
     ) {
         let before = matches.len();
+        self.collect_children(labels, matches, reporter);
+        if matches.len() == before {
+            matches.push(self.route.clone());
+        }
+    }
+
+    fn collect_children(
+        &self,
+        labels: &LabelSet,
+        matches: &mut Vec<Arc<Route>>,
+        reporter: &Reporter,
+    ) {
         for child in &self.children {
             if child.matches(labels, reporter) {
                 child.collect_matches(labels, matches, reporter);
@@ -102,9 +144,6 @@ impl RouteNode {
                     break;
                 }
             }
-        }
-        if matches.len() == before {
-            matches.push(Arc::clone(&self.route));
         }
     }
 

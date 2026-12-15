@@ -327,10 +327,7 @@ impl Pipeline {
 impl PipelineResources {
     fn build(&self, config: Config) -> Result<Arc<Pipeline>, ConfigError> {
         let config = Arc::new(config);
-        let router = Arc::new(Router::with_reporter(
-            &config.route,
-            self.metrics.reporter.clone(),
-        ));
+        let router = Arc::new(Router::configured(&config, self.metrics.reporter.clone()));
         let inhibitor = Arc::new(Inhibitor::with_reporter(
             config.inhibit_rules.clone(),
             self.metrics.reporter.clone(),

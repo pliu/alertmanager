@@ -290,3 +290,90 @@ fn team_root_key_depends_only_on_its_own_name() {
     }
     assert_eq!(Router::root_id(None), "shared/{}");
 }
+
+#[test]
+fn every_team_gets_an_independent_tree_and_one_global_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("alertmanager.yml");
+    let docs = include_str!("../../../docs/architecture/alertmanager-in-rust/team-routing.md")
+        .split("```yaml\n")
+        .skip(1)
+        .map(|s| s.split_once("```").unwrap().0)
+        .collect::<Vec<_>>();
+    assert_eq!(docs.len(), 3);
+    for (file, body) in [
+        "alertmanager.yml",
+        "teams/payments/alertmanager.yml",
+        "teams/platform/alertmanager.yml",
+    ]
+    .into_iter()
+    .zip(docs)
+    {
+        let path = tmp.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    let load = || Router::from_config(&config::load_teams(&main).unwrap());
+    let router = load();
+    for (service, severity, expected) in [
+        (
+            "checkout",
+            "critical",
+            vec![
+                "payments/on-call",
+                "shared/incident-log",
+                "shared/incident-log",
+            ],
+        ),
+        ("checkout", "warning", vec!["payments/on-call"]),
+        ("search", "critical", vec!["shared/incident-log"]),
+        ("search", "warning", vec!["shared/unmatched"]),
+    ] {
+        let routes = router.find(&labels(&[("service", service), ("severity", severity)]));
+        assert_eq!(
+            routes
+                .iter()
+                .map(|r| r.receiver.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let keys: std::collections::BTreeSet<_> = route_ids(&routes).into_iter().collect();
+        assert_eq!(keys.len(), routes.len());
+    }
+    let alert = labels(&[("severity", "critical")]);
+    let key = router.find(&alert)[0].id.clone();
+    // The first matching branch stops only its own siblings.
+    let yaml = std::fs::read_to_string(tmp.path().join("teams/platform/alertmanager.yml")).unwrap();
+    std::fs::write(tmp.path().join("teams/payments/alertmanager.yml"), yaml).unwrap();
+    let routes = load().find(&alert);
+    assert_eq!(routes.len(), 2);
+    assert_ne!(routes[0].id, routes[1].id);
+    assert_eq!(routes[1].id, key);
+    let payments = tmp.path().join("teams/payments");
+    let renamed = tmp.path().join("teams/z-last");
+    std::fs::rename(&payments, &renamed).unwrap();
+    assert_eq!(load().find(&alert)[0].id, key);
+    std::fs::rename(&renamed, &payments).unwrap();
+    std::fs::write(
+        tmp.path().join("teams/payments/alertmanager.yml"),
+        "route: {routes: [{selector: 'int(labels.port) > 80', receiver: shared/incident-log}]}",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("teams/platform/alertmanager.yml"),
+        "route: {routes: [{selector: 'true', receiver: shared/incident-log, mute_time_intervals: [all]}]}").unwrap();
+    let base = std::fs::read_to_string(&main).unwrap();
+    std::fs::write(
+        &main,
+        base + "\ntime_intervals: [{name: all, time_intervals: [{}]}]\n",
+    )
+    .unwrap();
+    let (log, _guard) = capture_logs();
+    let routes = load().find(&labels(&[("port", "bad")]));
+    assert!(
+        log.text()
+            .contains("team/payments/{}/{int(labels.port) > 80}")
+    );
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].receiver, "shared/incident-log");
+    assert_eq!(routes[0].mute_time_intervals.len(), 1);
+}
