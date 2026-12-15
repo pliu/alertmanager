@@ -232,3 +232,50 @@ receivers: [{name: default}, {name: second}]
 }
 
 use std::time::Duration;
+
+#[test]
+fn nested_and_repeated_routes_have_distinct_group_keys() {
+    let router = parse(include_str!("../../../tests/fixtures/single.yml"));
+    for (team, receiver, id) in [
+        ("other", "fallback", "{}"),
+        ("db", "primary", r#"{}/{labels.team == "db"}"#),
+    ] {
+        let ls = labels(&[("alertname", "Down"), ("team", team)]);
+        let routes = router.find(&ls);
+        let expected: &[&str] = if team == "db" {
+            &["primary", "audit"]
+        } else {
+            &["fallback"]
+        };
+        assert_eq!(
+            routes
+                .iter()
+                .map(|r| r.receiver.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let route = &routes[0];
+        assert_eq!(route.receiver, receiver);
+        assert_eq!(
+            route.group_key(&route.group_labels(&ls)),
+            format!("{id}:{{alertname=\"Down\"}}")
+        );
+    }
+    let labels = labels(&[
+        ("alertname", "Down"),
+        ("team", "db"),
+        ("severity", "critical"),
+    ]);
+    let keys: Vec<_> = router
+        .find(&labels)
+        .iter()
+        .map(|r| r.group_key(&r.group_labels(&labels)))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            r#"{}/{labels.team == "db"}/{labels.severity == "critical"}:{alertname="Down"}"#,
+            r#"{}/{labels.team == "db"}#2:{alertname="Down"}"#
+        ]
+    );
+}

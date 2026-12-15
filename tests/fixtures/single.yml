@@ -1,0 +1,22 @@
+route:
+  receiver: fallback
+  group_wait: 50ms
+  group_interval: 200ms
+  group_by: [alertname]
+  routes:
+    - selector: labels.team == "db"
+      receiver: primary
+      continue: true
+      routes:
+        - selector: labels.severity == "critical"
+    - selector: labels.team == "db"
+      receiver: audit
+receivers:
+  - name: fallback
+    webhook_configs: [{url: https://example.invalid/fallback}]
+  - name: primary
+    webhook_configs:
+      - url: https://example.invalid/one
+      - url: https://example.invalid/two
+  - name: audit
+    webhook_configs: [{url: https://example.invalid/audit}]

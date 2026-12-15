@@ -6,7 +6,7 @@ Teams own their routing trees and webhook definitions. Operators own the general
 
 ## File layout
 
-Keep `--config-file` as the entry point. Adding `teams_dir` opts into team routing. Without it the existing single-file format, route IDs, API names, command output and persisted deduplication keys stay unchanged.
+Keep `--config-file` as the entry point. Require `teams_dir` and at least one usable team in every deployment. Use one routing model throughout. Supporting old Alertmanager configuration formats or preserving old keys is not required.
 
 ```text
 alertmanager.yml
@@ -43,7 +43,7 @@ receivers:
       - url: https://hooks.example.org/incidents
 ```
 
-In team mode, the general `route` supplies grouping and timing defaults and **one required fallback receiver**. Reject child routes there. General receiver definitions use bare names. The general fallback automatically refers to that namespace. A team never inherits the fallback receiver.
+The general `route` supplies grouping and timing defaults and **one required fallback receiver**. Reject child routes there. General receiver definitions use bare names. The general fallback automatically refers to that namespace. A team never inherits the fallback receiver.
 
 ### Payments file
 
@@ -106,7 +106,7 @@ For critical checkout alerts the shared endpoint gets two independent messages. 
 |---|---|
 | Discovery | Resolve `teams_dir` relative to the general file. Inspect each immediate non-hidden team directory for exactly `alertmanager.yml`. No recursive includes or central list. Resolve credential, URL and TLS paths relative to the file declaring the receiver. |
 | Team ID | Use the directory name. Require `[a-z][a-z0-9_-]*` and reserve `shared`. Keep a stable ID across edits. Directory enumeration order never enters a key. |
-| Receiver definition | A bare name is unique in its own file. In team mode reject empty names and names containing `/`. Two teams can both define `on-call`. |
+| Receiver definition | A bare name is unique in its own file. Reject empty names and names containing `/`. Two teams can both define `on-call`. |
 | Receiver reference | A team resolves `on-call` only within itself and `shared/incident-log` only in the general registry. Reject unknown names and references to other teams. Do not implicitly fall back to a shared name. |
 | Receiver output | Expose `payments/on-call` and `shared/incident-log` consistently in API filters, webhooks, CLI, logs and receiver metrics. Build clients once per canonical receiver. |
 | Route and group IDs | Prefix the existing escaped route path with `team/<id>/`, for example `team/payments/{}/{…}`. Reserve `shared/{}` for general fallback. Keep existing sibling disambiguation and group label encoding. |
@@ -144,18 +144,18 @@ Keep the current empty HTTP 200 for a clean reload. For a partial reload return 
 | Module | Responsibility |
 |---|---|
 | `config` | Separate discovery and source paths from YAML validation. Decode general and team documents with distinct allowed keys. Compile explicit receiver references through a scoped resolver. Reuse one validator for timing, grouping, CEL, interval references and webhooks. Keep a single effective receiver registry keyed by canonical name. |
-| `dispatch/router` | Represent either a legacy root or a general fallback and a sorted map of team roots. A team root is a list of branches with defaults, so it cannot accidentally dispatch. Extract the existing child traversal into a helper shared by both root forms. Use the match count at entry to each subtree when deciding local fallback. |
+| `dispatch/router` | Represent a general fallback and a sorted map of team roots. A team root is a list of branches with defaults, so it cannot accidentally dispatch. Extract the existing child traversal into a helper shared by team roots and nested branches. Use the match count at entry to each subtree when deciding local fallback. |
 | `pipeline` | Own team version selection, staging, activation and reload reporting. Keep a single alert store, inhibitor, dispatcher and notifier. Team file loading and parsing stay outside dispatch. |
 | `dispatch/admission`, `notify`, `store` | Retain every target even if receiver names coincide. Deduplicate receiver names only in the alert list. Reuse the existing semaphore, webhook clients, group timers and durable notification keys. Keep source locations for client construction errors. |
-| `api`, `amtool`, UI | Show one alert with unique qualified receivers. Return separate groups with an additive `team` field, omitted for legacy and general fallback. Display team ownership on each group. Keep webhook v4 fields intact. Show the redacted effective configuration and retained/skipped status, never the rejected YAML. |
+| `api`, `amtool`, UI | Show one alert with unique qualified receivers. Return separate groups with an additive `team` field, omitted for general fallback. Display team ownership on each group. Keep webhook v4 fields intact. Show the redacted effective configuration and retained/skipped status, never the rejected YAML. |
 
-Both `amtool check-config alertmanager.yml` and `amtool config routes test --config-file alertmanager.yml service=checkout severity=critical` use the same strict loader as startup. Route testing should print team, receiver and route ID for all three matches in the example. A fallback row identifies the general file. The current single-file CLI output stays unchanged.
+Both `amtool check-config alertmanager.yml` and `amtool config routes test --config-file alertmanager.yml service=checkout severity=critical` use the same strict loader as startup. Route testing should print team, receiver and route ID for all three matches in the example. A fallback row identifies the general file.
 
-For Rust callers, keep `Config.route` as the legacy root or the general fallback. Add a team map and a configuration-aware router constructor. Keep `Router::new(&RouteConfig)` for single-tree tests and callers. Switch both production callers, `PipelineResources::build` and `amtool`, to the new constructor together. Otherwise a caller using just `config.route` would silently send everything to fallback.
+Use the same configuration-aware router constructor in `PipelineResources::build` and `amtool`. No standalone configuration path is supported.
 
 ## Rollout and limitations
 
 - Validate the full configuration tree in CI on every team change. Deploy a complete version of the directory before triggering reload. Keep the last working files available for rollback. Retained declarations are process-local and cannot repair a bad deployment after restart.
-- Moving from a single tree to team mode changes route and receiver identities. Active incidents may notify once again. Compare route-test output for representative alerts before switching. Roll back by restoring the previous files and reloading. Avoid reusing a team ID for an unrelated team while old records are retained.
+- Moving from a single tree to team mode changes route and receiver identities. Active incidents may notify once again. Compare route-test output for representative alerts before switching. Rolling back to a single-file deployment requires restoring the previous binary and files. Avoid reusing a team ID for an unrelated team while old records are retained.
 - Group count and selector work can grow with team count. For example, 10,000 distinct alert label sets matching ten teams can create 100,000 groups when every team groups by all labels. Measure cold routing, refreshes and reload memory before setting shared limits. A single team's growth can exhaust process-wide capacity.
 - This work does not add per-team quotas, access control, durable alert ingestion, clustering or independent reload endpoints.

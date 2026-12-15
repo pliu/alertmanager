@@ -285,3 +285,81 @@ async fn accepts_a_prometheus_v2_alert_payload() {
     assert_eq!(alert["endsAt"], "0001-01-01T00:00:00Z");
     assert_eq!(alert["generatorURL"], generator_url);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_routes_and_webhooks_deduplicate_after_restart() {
+    use alertmanager::store::{Record, StateStore, Store};
+    use std::collections::BTreeSet;
+    let mut server = Harness::new().await;
+    let base = server.webhook_url();
+    let yaml = include_str!("fixtures/single.yml").replace("https://example.invalid", base);
+    let primary = r#"{}/{labels.team == "db"}/{labels.severity == "critical"}:{alertname="Down"}"#;
+    let audit = r#"{}/{labels.team == "db"}#2:{alertname="Down"}"#;
+    let expected = [
+        ("/one", "primary", primary),
+        ("/two", "primary", primary),
+        ("/audit", "audit", audit),
+        ("/fallback", "fallback", r#"{}:{alertname="Down"}"#),
+    ];
+    server.write_config(&yaml);
+    let alerts = [
+        json!({"labels":{"alertname":"Down","team":"db","severity":"critical"}}),
+        json!({"labels":{"alertname":"Down","team":"other"}}),
+    ];
+    server.start().await;
+    server.ingest(&alerts).await;
+    let mut pending =
+        BTreeSet::from(expected.map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())));
+    for _ in expected {
+        let d = server.next_delivery().await;
+        assert_eq!(d.body["alerts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            d.body["alerts"][0]["labels"]["team"],
+            if d.path == "/fallback" { "other" } else { "db" }
+        );
+        assert!(
+            pending.remove(&(
+                d.path.clone(),
+                d.body["receiver"].as_str().unwrap().into(),
+                d.body["groupKey"].as_str().unwrap().into()
+            )),
+            "{d:?}"
+        );
+    }
+    server.expect_quiet().await;
+    server.stop().await;
+    {
+        let disk = Store::open(&server.data_dir()).unwrap();
+        let actual: BTreeSet<_> = disk
+            .snapshot()
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Notification(n) => {
+                    Some((n.key.group_key, n.key.receiver, n.key.integration))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actual.len(), expected.len());
+        let mut recorded: Vec<_> = actual
+            .iter()
+            .map(|(key, name, _)| (key.as_str(), name.as_str()))
+            .collect();
+        let mut wanted = expected.map(|(_, name, key)| (key, name));
+        recorded.sort();
+        wanted.sort();
+        assert_eq!(recorded, wanted);
+    }
+    server.start().await;
+    server.ingest(&alerts).await;
+    server.expect_quiet().await;
+    server
+        .ingest(&[json!({"labels":{"alertname":"Down","team":"other","instance":"second"}})])
+        .await;
+    let fresh = server.next_delivery().await;
+    assert_eq!(fresh.path, "/fallback");
+    assert_eq!(fresh.body["receiver"], "fallback");
+    assert_eq!(fresh.body["groupKey"], expected[3].2);
+    server.expect_quiet().await;
+}

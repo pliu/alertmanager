@@ -89,8 +89,15 @@ receivers:
             GROUP_WAIT.as_millis(),
             GROUP_INTERVAL.as_millis(),
             repeat_interval.as_millis(),
-            self.webhook_url
+            self.webhook_url()
         ));
+    }
+
+    pub fn data_dir(&self) -> std::path::PathBuf {
+        self.files.path().join("data")
+    }
+    pub fn webhook_url(&self) -> &str {
+        &self.webhook_url
     }
 
     pub fn write_config(&self, yaml: &str) {
@@ -111,7 +118,7 @@ receivers:
                 .arg("--config-file")
                 .arg(self.files.path().join("alertmanager.yml"))
                 .arg("--data-dir")
-                .arg(self.files.path().join("data"))
+                .arg(self.data_dir())
                 // Bind directly to an OS-assigned port without a reservation race.
                 .arg("--listen-address=127.0.0.1:0")
                 .arg("--log-format=json")

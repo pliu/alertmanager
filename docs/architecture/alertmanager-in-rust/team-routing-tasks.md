@@ -2,10 +2,10 @@
 
 Proposed work for [team routing](team-routing.md). The examples and behavior in that proposal are the acceptance criteria. Each task should land with its own tests. Keep team mode unavailable to the server until the runtime, validation and operator views agree.
 
-## 1. Establish the compatibility baseline
+## 1. Establish routing behavior and identities
 
-- [ ] **T1. Capture existing single-file behavior.** Add fixtures for nested routes, repeated selectors, `continue`, a root fallback and a receiver with two webhooks. Pin route IDs, group keys, webhook receiver names, notification keys, rendered configuration and CLI output. Restart against pre-change notification records and confirm no extra firing. Reuse the existing test harnesses in `src/dispatch/router/tests.rs`, `tests/amtool.rs` and `tests/end_to_end.rs`.
-- [ ] **T2. Define team and receiver identities.** Add validated team IDs, explicit local and shared receiver resolution, and one canonical display format. Test equal local names, unknown references, reserved names, illegal separators and legacy names. Define the team-specific route ID prefix in `dispatch/router.rs`. Adding or renaming an unrelated team must leave existing keys unchanged. Depends on T1.
+- [x] **T1. Cover route fan-out and restart.** Test nested routes, repeated selectors, `continue`, fallback, and a receiver with two webhooks. Verify independent grouping and durable per-integration deduplication across a restart. Old configuration formats and key encodings are not compatibility requirements.
+- [ ] **T2. Define team and receiver identities.** Add validated team IDs, explicit local and shared receiver resolution, and one canonical display format. Test equal local names, unknown references, reserved names, illegal separators and missing scopes. Define the team-specific route ID prefix in `dispatch/router.rs`. Adding or renaming an unrelated team must leave existing keys unchanged. Depends on T1.
 
 ## 2. Build configuration and routing in parallel
 
@@ -17,13 +17,13 @@ Proposed work for [team routing](team-routing.md). The examples and behavior in 
 ## 3. Integrate dispatch and operator views
 
 - [ ] **T7. Connect routing to admission and notification.** Feed the combined targets into the existing route cache, group limit, dispatcher, notifier and history. Verify one stored alert, one inhibition observation, independent group timers, per-team resolutions, and two deliveries when two teams select one shared receiver. Test atomic rejection at capacity and the reload buffer count for a multi-team match. Depends on T4 and T5.
-- [ ] **T8. Expose the result to operators.** Update `amtool check-config`, `amtool config routes test`, the status and receiver APIs, alert and group queries, and the UI. Show team ownership even for shared receivers. Test receiver regexes, general fallback, redacted effective YAML, retained and skipped teams, and separate expansion of groups with equal labels. Keep legacy output stable. Depends on T5 and T6.
+- [ ] **T8. Expose the result to operators.** Update `amtool check-config`, `amtool config routes test`, the status and receiver APIs, alert and group queries, and the UI. Show team ownership even for shared receivers. Test receiver regexes, general fallback, redacted effective YAML, retained and skipped teams, and separate expansion of groups with equal labels. Check consistent names across all surfaces. Depends on T5 and T6.
 - [ ] **T9. Activate team mode on startup and reload.** Use one candidate and the existing staged handoff in `src/pipeline.rs`. Exercise clean, partial and rejected reloads through HTTP and signals. Check response bodies, metrics and active versions. Test additions and removals, pending resolutions, unchanged-team deduplication, and submissions while an old webhook is blocked. Verify a shutdown during drain cannot start replacement timers. Depends on T6, T7 and T8.
 
 ## 4. Verify and roll out
 
 - [ ] **T10. Measure fan-out and reload cost.** In `scripts/alertmanager_check.py` or a companion harness, compare one, ten and one hundred teams with the same labels. Separate cold submissions from refreshes and sparse matches from all-team matches. Record POST latency, group count, RSS before and during reload, queue wait and actual webhook counts. Bound the all-match fixture so that group count is intentional. Depends on T9.
-- [ ] **T11. Ship examples, CI and migration instructions.** Add the proposal's working example alongside the existing single-file example. In CI run validation, route probes and a real two-team webhook test. Document ownership, secret paths, coordinated deployment, migration repeats and rollback. Run the Rust and UI suites, the embedded UI check and the existing Go single-file comparison. Depends on T9 and T10.
+- [ ] **T11. Ship examples, CI and migration instructions.** Migrate all Rust examples, tests and scripts to require `teams_dir`. Keep the upstream Go harness on Go's own format. In CI run validation, route probes and a real two-team webhook test. Document ownership, secret paths, coordinated deployment, migration repeats and rollback. Run the Rust and UI suites, the embedded UI check and the Go webhook comparison. Depends on T9 and T10.
 
 ## Release check
 
