@@ -9,12 +9,13 @@ Finds the routes of an alert, collects alerts into groups and decides when a gro
 ```rust
 pub struct Router;
 impl Router {
-    pub fn new(root: &RouteConfig) -> Router;
+    pub fn from_config(config: &Config) -> Router;
     /// Matching routes in tree order. Never empty.
     pub fn find(&self, labels: &LabelSet) -> Vec<Arc<Route>>;
 }
 
 pub struct Route {
+    pub team: Option<TeamId>,
     pub id: String,
     pub options: RouteOptions,
     pub mute_time_intervals: Vec<TimeInterval>,
@@ -62,11 +63,11 @@ pub struct Flush {
 
 ### Routing
 
-Matching starts at the root, which accepts everything. At each route, the children are tried in order:
+Evaluate every team in ID order. If no tree matches, use the general fallback once. Each tree tries its children in order.
 
 - If a child matches, its subtree decides, and its results are collected.
 - If that child does not have `continue: true`, the remaining siblings are skipped.
-- If no child matches, the route itself is the result.
+- If no child matches, a matched parent branch is the result. An unmatched team contributes nothing.
 
 A selector that fails at runtime does not match.
 
@@ -74,9 +75,9 @@ A selector that fails at runtime does not match.
 
 The key of a group identifies it in the notification log, so it must be the same after a restart.
 
-- The ID of the root is `{}`. A child's ID is its parent's ID, `/`, and its selector text in braces, for example `{}/{labels.team == "db"}`.
+- Team roots use `team/<id>/{}`. General fallback uses `shared/{}`. A child's ID is its parent's ID, `/`, and its selector text in braces, for example `team/data/{}/{labels.team == "db"}`.
 - If siblings have the same selector text, the second and later ones get `#2`, `#3` and so on at the end.
-- A group key is the route ID, `:` and the group labels in name order, for example `{}/{labels.team == "db"}:{alertname="Down", cluster="a"}`. Label values use JSON string quoting. Label names outside `[A-Za-z0-9_]+` use the same quoting. Selector text escapes `%` as `%25` and `}` as `%7D` before adding the path delimiters.
+- A group key is the route ID, `:` and the group labels in name order, for example `team/data/{}/{labels.team == "db"}:{alertname="Down", cluster="a"}`. Label values use JSON string quoting. Label names outside `[A-Za-z0-9_]+` use the same quoting. Selector text escapes `%` as `%25` and `}` as `%7D` before adding the path delimiters.
 
 Changing a selector's text changes the key, so its current alerts are notified once more. The group labels are the labels named in `group_by` that the alert has, or all its labels for `...`.
 

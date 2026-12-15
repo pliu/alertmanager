@@ -106,9 +106,12 @@ receivers:
     }
 
     pub fn write_team(&self, id: &str, yaml: &str) {
+        self.write_team_file(id, "alertmanager.yml", yaml);
+    }
+    pub fn write_team_file(&self, id: &str, name: &str, yaml: &str) {
         let dir = self.files.path().join("teams").join(id);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("alertmanager.yml"), yaml).unwrap();
+        fs::write(dir.join(name), yaml).unwrap();
     }
     pub fn remove_team(&self, id: &str) {
         fs::remove_dir_all(self.files.path().join("teams").join(id)).unwrap();

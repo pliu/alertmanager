@@ -8,7 +8,7 @@ const path = require("node:path");
 const readline = require("node:readline");
 const { chromium } = require("playwright");
 
-async function check(page, base) {
+async function check(page, base, root) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(5000);
@@ -17,7 +17,8 @@ async function check(page, base) {
   });
   assert.equal(response.status(), 200);
   await page.goto(base);
-  const group = page.locator(".group-toggle");
+  const groups = page.locator(".group-toggle");
+  const group = groups.first();
   await group.waitFor();
   assert.match(await group.innerText(), /ApiDown/);
   assert.equal(await group.locator(".severity").textContent(), "critical");
@@ -31,7 +32,13 @@ async function check(page, base) {
       await page.screenshot({ path: path.join(process.env.SCREENSHOTS, width + ".png") });
     }
   }
+  await groups.nth(1).waitFor();
+  assert.equal(await groups.count(), 2);
+  const owners = page.locator(".group-receiver");
+  assert.match(await owners.first().innerText(), /Team payments .*shared\/local/);
+  assert.match(await owners.nth(1).innerText(), /Team platform .*shared\/local/);
   await group.click();
+  assert.equal(await groups.nth(1).getAttribute("aria-expanded"), "false");
   await page.locator(".filters-toggle").click();
   await page.fill("#filter", "labels.team ==");
   await page.click("button.apply");
@@ -50,7 +57,9 @@ async function check(page, base) {
   await page.locator(".empty").waitFor();
   await page.locator(".filters-toggle").click();
   await page.getByLabel("Show silenced").check();
-  await page.getByText(/1 suppressed/).waitFor();
+  const suppressed = owners.filter({ hasText: "1 suppressed" });
+  await suppressed.nth(1).waitFor();
+  assert.equal(await suppressed.count(), 2);
   const list = async () => (await page.request.get(base + "/api/v2/silences")).json();
   const [{ id }] = await list();
   await page.goto(base + "/#/silences/" + id + "/edit");
@@ -60,6 +69,26 @@ async function check(page, base) {
   await page.getByText(/This silence has changed or ended/).first().waitFor();
   assert.equal(await page.inputValue("#silence-comment"), "Unsaved draft");
   assert.deepEqual((await list()).map(item => item.status.state), ["expired"]);
+  await page.goto(base + "/#/status");
+  await page.getByText(/Loaded teams .*payments, platform/).waitFor();
+  await page.request.post(base + "/api/v2/alerts", {
+    data: [{ labels: { alertname: "Unmatched", severity: "warning" } }],
+  });
+  await page.goto(base + "/#/alerts");
+  await page.locator(".group-receiver").filter({ hasText: "General fallback" }).waitFor();
+  await fs.writeFile(path.join(root, "teams/payments/alertmanager.yml"), "route: [");
+  await fs.mkdir(path.join(root, "teams/broken"));
+  await fs.appendFile(path.join(root, "teams/platform/alertmanager.yml"), "receivers: [{name: alerts}]\n");
+  const reload = await page.request.post(base + "/-/reload");
+  assert.equal(reload.status(), 200);
+  const report = await reload.json();
+  assert.deepEqual(report.applied, ["platform"]);
+  assert.deepEqual(report.retained, ["payments"]);
+  assert.deepEqual(report.skipped, ["broken"]);
+  assert.ok(report.errors.length > 0);
+  await page.goto(base + "/#/status");
+  await page.getByText(/Using previous version .*payments/).waitFor();
+  await page.getByText(/Skipped teams .*broken/).waitFor();
   assert.deepEqual(errors, []);
 }
 
@@ -68,7 +97,13 @@ async function main() {
   await fs.access(binary, fs.constants.X_OK);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "alertmanager-browser-"));
   const config = path.join(root, "config.yml");
-  await fs.writeFile(config, "route: {receiver: local, group_by: [alertname]}\nreceivers: [{name: local}]\n");
+  await fs.writeFile(config, "teams_dir: teams\nroute: {receiver: local, group_by: [alertname]}\nreceivers: [{name: local}]\n");
+  for (const team of ["payments", "platform"]) {
+    const dir = path.join(root, "teams", team);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, "alertmanager.yml"),
+      "route: {routes: [{selector: 'labels.severity == \"critical\"', receiver: shared/local}]}\n");
+  }
   const server = spawn(binary, [
     "--config-file", config, "--data-dir", root, "--listen-address=127.0.0.1:0", "--log-format=json",
   ]);
@@ -82,7 +117,7 @@ async function main() {
       if (fields.message === "HTTP server listening") {
         const page = await browser.newPage();
         try {
-          await check(page, "http://" + fields.address);
+          await check(page, "http://" + fields.address, root);
         } catch (error) {
           console.error(await page.locator("main").innerText());
           throw error;

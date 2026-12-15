@@ -49,7 +49,7 @@ impl App {
     pub async fn pipeline(&self) -> Arc<Pipeline>;
     /// Alerts as received. The API has validated them and applied the default times.
     pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), IngestError>;
-    pub async fn reload(&self) -> Result<(), ConfigError>;
+    pub async fn reload(&self) -> Result<ReloadReport, ConfigError>;
     pub async fn shutdown(&self);
 }
 ```
@@ -72,6 +72,8 @@ impl App {
 The lifecycle lock serializes reload and shutdown. A mutation lock orders ingestion, collection of expired alerts and pipeline handoff. Persistent purge uses the store writer independently. The publication lock protects snapshots during batch publication and both reload transitions. Reload releases the mutation and publication locks while old HTTP requests drain. The pipeline computes a routing plan for each distinct fingerprint and checks group capacity before writing any alerts. It keeps the latest revision per fingerprint, observes all sources for inhibition, then publishes the batch to the dispatcher. The API reuses these routes until garbage collection or reload. At capacity, ingestion can discard an already settled resolution before retrying admission. Unknown resolutions still require capacity.
 
 ### Reload
+
+A clean reload returns an empty HTTP 200. A partial reload returns HTTP 200 with the activated [team report](../team-routing.md#reload-and-recovery). Only a fully clean load sets the success gauge and advances the success timestamp. A rejected reload returns HTTP 400 and keeps the old pipeline.
 
 A reload is started by `SIGHUP` or `POST /-/reload`. Reloads run one at a time. Command-line requests need no body or Origin. Browser requests must have a matching Origin authority when supplied, and fetch metadata must indicate same-origin or direct navigation. Restrict access at a trusted proxy.
 

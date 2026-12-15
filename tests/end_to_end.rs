@@ -527,3 +527,100 @@ async fn adding_and_removing_a_team_keeps_sibling_history() {
     );
     server.expect_quiet().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn example_team_routing_lifecycle() {
+    use std::collections::BTreeSet;
+
+    async fn check_calls(server: &mut Harness, name: &str, state: &str, platform: &str) {
+        let mut paths = BTreeSet::from(
+            [
+                ("payments", "/payments"),
+                ("payments", "/incidents"),
+                ("platform", platform),
+            ]
+            .map(|(owner, path)| (owner.to_string(), path.to_string())),
+        );
+        let mut keys = BTreeSet::new();
+        for _ in 0..3 {
+            let delivery = server.next_delivery().await;
+            assert_eq!(delivery.body["status"], state);
+            assert_eq!(delivery.body["groupLabels"]["alertname"], name);
+            let key = delivery.body["groupKey"].as_str().unwrap();
+            let owner = key
+                .strip_prefix("team/")
+                .unwrap()
+                .split('/')
+                .next()
+                .unwrap();
+            assert!(
+                paths.remove(&(owner.to_owned(), delivery.path.clone())),
+                "{delivery:?}"
+            );
+            assert!(keys.insert(key.to_owned()));
+        }
+        server.expect_quiet().await;
+    }
+    let mut server = Harness::new().await;
+    let general = include_str!("../examples/alertmanager.yml");
+    let payments = include_str!("../examples/teams/payments/alertmanager.yml");
+    assert!(general.contains("group_wait: 30s") && general.contains("group_interval: 5m"));
+    assert!(payments.contains("group_wait: 5s"));
+    let general = general
+        .replace("http://127.0.0.1:5001", server.webhook_url())
+        .replace("group_wait: 30s", "group_wait: 100ms")
+        .replace("group_interval: 5m", "group_interval: 200ms");
+    let payments = payments.replace("group_wait: 5s", "group_wait: 100ms");
+    let platform = include_str!("../examples/teams/platform/alertmanager.yml");
+    server.write_config(&general);
+    server.write_team("payments", &payments);
+    server.write_team_file(
+        "payments",
+        "on-call.url",
+        &format!("{}/payments", server.webhook_url()),
+    );
+    server.write_team("platform", platform);
+    server.start().await;
+    let checkout = |name: &str| {
+        json!({"labels": {
+            "alertname": name, "service": "checkout", "severity": "critical", "cluster": "test"
+        }})
+    };
+    let mut first = checkout("First");
+    server.ingest(std::slice::from_ref(&first)).await;
+    check_calls(&mut server, "First", "firing", "/incidents").await;
+    first["endsAt"] = json!(Utc::now().to_rfc3339());
+    server.ingest(&[first]).await;
+    check_calls(&mut server, "First", "resolved", "/incidents").await;
+
+    server.write_team("payments", "route: [");
+    let edited = platform.replace("shared/incident-log", "new-log");
+    let replacement = format!(
+        "{edited}\nreceivers:\n  - name: new-log\n    webhook_configs: [{{url: {}/platform}}]\n",
+        server.webhook_url()
+    );
+    server.write_team("platform", &replacement);
+    let partial = expect_status(server.post("/-/reload"), StatusCode::OK)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(partial["retained"], json!(["payments"]));
+    assert_eq!(partial["applied"], json!(["platform"]));
+    assert!(!partial["errors"].as_array().unwrap().is_empty());
+    let mut fresh = checkout("Fresh");
+    server.ingest(std::slice::from_ref(&fresh)).await;
+    check_calls(&mut server, "Fresh", "firing", "/platform").await;
+    server.write_team("payments", &payments);
+    let repaired = expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    assert!(repaired.bytes().await.unwrap().is_empty());
+    server.expect_quiet().await;
+    server.stop().await;
+    server.start().await;
+    server.ingest(std::slice::from_ref(&fresh)).await;
+    server.expect_quiet().await;
+    fresh["endsAt"] = json!(Utc::now().to_rfc3339());
+    server.ingest(&[fresh]).await;
+    check_calls(&mut server, "Fresh", "resolved", "/platform").await;
+}

@@ -2,14 +2,13 @@
 
 ## Responsibility
 
-Reads the YAML configuration file, checks it completely and produces an immutable `Config` with compiled selectors. Evaluates time intervals.
+Validates the general file and team trees and produces an immutable `Config` with compiled selectors. Evaluates time intervals.
 
 ## Interface
 
 ```rust
 pub fn load(path: &Path) -> Result<Config, ConfigError>;
-/// `base` is the folder for relative file references.
-pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError>;
+pub fn reload(path: &Path, previous: &Config) -> Result<Config, ConfigError>;
 
 pub struct Global {
     pub resolve_timeout: Duration,
@@ -20,6 +19,9 @@ pub struct Global {
 pub struct Config {
     pub global: Global,
     pub route: RouteConfig,
+    pub teams_dir: String,
+    pub teams: BTreeMap<TeamId, Team>,
+    pub report: ReloadReport,
     pub receivers: BTreeMap<String, Arc<Receiver>>,
     pub inhibit_rules: Vec<InhibitRule>,
     pub time_intervals: BTreeMap<String, TimeInterval>,
@@ -60,6 +62,8 @@ pub struct Problem { pub path: String, pub message: String }
 ### File format
 
 ```yaml
+# alertmanager.yml
+teams_dir: teams
 global:
   resolve_timeout: 5m          # for alerts sent without an end time
   max_groups: 0               # 0 allows unlimited live groups
@@ -67,18 +71,11 @@ global:
   max_concurrent_webhooks: 64 # active attempts across all receivers
 
 route:                         # required
-  receiver: default            # required here, otherwise inherited
+  receiver: default            # fallback when no team matches
   group_by: [alertname]        # default: no labels; ["..."] means all labels
   group_wait: 30s              # the values shown are the defaults
   group_interval: 5m
   repeat_interval: 4h
-  routes:
-    - selector: labels.team == "db"     # required in every child route
-      continue: false
-      receiver: db
-      mute_time_intervals: [weekends]   # not inherited
-      active_time_intervals: []         # not inherited
-      routes: []
 
 inhibit_rules:
   - name: node-down            # optional, default "rule-<position from 1>"
@@ -110,9 +107,23 @@ time_intervals:
         location: Europe/Berlin         # IANA name, default UTC
 ```
 
+Add `teams/data/alertmanager.yml` with the following tree. See [team routing](../team-routing.md) for naming, discovery and reload rules.
+
+```yaml
+# teams/data/alertmanager.yml
+route:
+  routes:
+    - selector: labels.team == "db"     # required in every child route
+      continue: false
+      receiver: shared/db
+      mute_time_intervals: [weekends]   # not inherited
+      active_time_intervals: []         # not inherited
+      routes: []
+```
+
 ## Interactions
 
-- `server` loads the file at startup and on reload, and logs `warnings`.
+- `server` uses `load` at startup and `reload` with the active config on reload, and logs `warnings`.
 - `cli` uses `load` for `check-config` and `config routes test`, so that results agree with the server.
 - `dispatch`, `inhibition` and `notify` are built from `Config`. Each route holds the validated calendar references. The effective YAML lists their names.
 - A webhook with `ca_file` trusts only that bundle. Omitting the field uses the built-in roots. Configuration loading checks the client certificate against its key and validates inline authorization headers. Rotating URL and token files are read on each attempt.
@@ -133,7 +144,7 @@ Unknown keys and duplicate YAML keys are errors. After the file has the right st
 - invalid combinations, as noted in the example
 - a CA, certificate or key file that cannot be read or parsed
 
-`url_file`, `credentials_file` and `password_file` are read for every attempt to send, so that secrets can be rotated. They are not required to exist when loading. Their content is trimmed. Relative paths are relative to the configuration file.
+`url_file`, `credentials_file` and `password_file` are read for every attempt to send, so that secrets can be rotated. They are not required to exist when loading. Their content is trimmed. Resolve paths relative to the file declaring each receiver.
 
 These keys of the original get their own message, with a short example of the CEL form:
 

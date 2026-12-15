@@ -30,23 +30,32 @@ fn check_paths(error: &ConfigError, expected: &[&str]) {
     assert_eq!(error.problems.len(), expected.len(), "{error}");
 }
 
-fn example(markdown: &str) -> &str {
-    markdown
-        .split_once("```yaml\n")
-        .unwrap()
-        .1
-        .split_once("```")
-        .unwrap()
-        .0
+fn load_example(directory: &Path, markdown: &str) -> Config {
+    for file in ["alertmanager.yml", "teams/data/alertmanager.yml"] {
+        let marker = format!("```yaml\n# {file}\n");
+        let yaml = markdown
+            .split_once(&marker)
+            .and_then(|(_, text)| text.split_once("```"))
+            .unwrap_or_else(|| panic!("missing example for {file}"))
+            .0;
+        let path = directory.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, yaml).unwrap();
+    }
+    let path = directory.join("alertmanager.yml");
+    load(&path).unwrap()
 }
 
 #[test]
 fn loads_both_approved_examples() {
-    let overview = example(include_str!(
-        "../../docs/architecture/alertmanager-in-rust/overview.md"
-    ));
-    let overview = config(overview);
-    assert_eq!(overview.route.routes[0].receiver, "db-oncall");
+    let overview = load_example(
+        tempdir().unwrap().path(),
+        include_str!("../../docs/architecture/alertmanager-in-rust/overview.md"),
+    );
+    assert_eq!(
+        overview.teams.values().next().unwrap().root.routes[0].receiver,
+        "data/db-oncall"
+    );
     assert_eq!(
         overview.inhibit_rules[0].selector.join_labels(),
         &[("cluster".into(), "cluster".into())]
@@ -63,20 +72,20 @@ fn loads_both_approved_examples() {
         client.signing_key.serialize_pem(),
     )
     .unwrap();
-    let path = directory.path().join("alertmanager.yaml");
-    fs::write(
-        &path,
-        example(include_str!(
-            "../../docs/architecture/alertmanager-in-rust/modules/config.md"
-        )),
-    )
-    .unwrap();
-    let config = parse(&fs::read_to_string(&path).unwrap(), directory.path()).unwrap();
-    // Check the full effective document against the input schema without
-    // treating the redacted secret placeholders as real credentials.
-    let effective = yaml::read(&config.to_redacted_yaml()).unwrap();
+    let config = load_example(
+        directory.path(),
+        include_str!("../../docs/architecture/alertmanager-in-rust/modules/config.md"),
+    );
+    let mut effective = yaml::read(&config.to_redacted_yaml()).unwrap();
+    let teams = effective.as_mapping_mut().unwrap().remove("teams").unwrap();
+    assert!(teams["data"].is_mapping());
+    for route in teams.as_mapping().unwrap().values() {
+        let mut team = Value::Mapping(Default::default());
+        team["route"] = route.clone();
+        assert_eq!(yaml::check_team(&team).unwrap(), vec![]);
+    }
     assert_eq!(yaml::check(&effective).unwrap(), vec![]);
-    let webhook = &config.receivers["db"].webhooks[0];
+    let webhook = &config.receivers["shared/db"].webhooks[0];
     let tls = &webhook.http_config.tls_config;
     assert_eq!(tls.ca_certificates[0].as_ref(), ca.cert.der().as_ref());
     assert!(!tls.use_builtin_roots());

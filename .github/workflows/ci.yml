@@ -25,6 +25,17 @@ jobs:
         run: |
           cargo +stable build --release --locked --bins
           target/release/amtool check-config examples/alertmanager.yml
+          probe() {
+            target/release/amtool config routes test --config-file examples/alertmanager.yml "$@"
+          }
+          critical=$(probe service=checkout severity=critical)
+          echo "$critical"
+          test "$(awk 'NR > 1 {print $1, $2}' <<< "$critical")" = $'payments payments/on-call\npayments shared/incident-log\nplatform shared/incident-log'
+          fallback=$(probe service=search severity=warning)
+          echo "$fallback"
+          test "$(awk 'NR > 1 {print $1, $2}' <<< "$fallback")" = '(general) shared/unmatched'
+      - name: Verify shared webhook delivery through partial reload and restart
+        run: cargo +stable test --locked --test end_to_end example_team_routing_lifecycle -- --exact
       - name: Compare webhook behavior with Alertmanager v0.28.1
         run: |
           archive=alertmanager-0.28.1.linux-amd64.tar.gz

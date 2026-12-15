@@ -24,11 +24,29 @@ curl --fail -H 'Content-Type: application/json' \
 target/release/amtool --url http://127.0.0.1:9093 alert query
 ```
 
-The [example](examples/alertmanager.yml) keeps warnings local. Critical alerts go to `http://127.0.0.1:5001/alerts`. Start a receiver there or change the URL before sending critical alerts. To check a route offline, run `target/release/amtool config routes test --config-file examples/alertmanager.yml severity=critical`.
+The [example](examples/alertmanager.yml) sends unmatched alerts to `http://127.0.0.1:5001/triage`. Start a local webhook recorder on port 5001 to see requests, or edit the destinations before posting. A critical checkout alert produces three deliveries. Payments calls `/payments` and `/incidents`, and platform independently calls `/incidents`.
+
+## Team configuration
+
+Every deployment requires a general file with `teams_dir` and at least one team. Operators own the fallback receiver, shared receivers, timing defaults, limits, inhibition and time intervals. Silences apply across teams. Add `teams/<team>/alertmanager.yml` for each team. See [payments](examples/teams/payments/alertmanager.yml) and [platform](examples/teams/platform/alertmanager.yml).
+
+The server evaluates all trees. A team may reference its own receivers by bare name or general receivers as `shared/name`. Only when no team matches does the general fallback run. API queries, webhooks and metrics use qualified receiver names. Use `groupKey` to distinguish groups that share a receiver. All team authors must be trusted because any tree can select any alert and reference files accessible to the server.
+
+```sh
+target/release/amtool config routes test --config-file examples/alertmanager.yml service=checkout severity=critical
+target/release/amtool config routes test --config-file examples/alertmanager.yml service=search severity=warning
+```
+
+### Switching from a single file
+
+1. Keep the old binary and configuration for rollback. Put grouping defaults and the fallback in the general `route`. Move its child branches into team files under `route.routes`. Give every first-level branch an explicit receiver. Review any former sibling stopping rules across teams, since `continue` only affects siblings in the same tree.
+2. Move local receivers and their files together. Keep real webhook URLs and credentials outside version control. The example URL file points to localhost. Resolve relative paths from the file declaring the receiver. Check permissions on rotating URL and credential files separately, since the server reads them at send time.
+3. Validate the full directory with `amtool check-config` and probe representative labels. Deploy the binary and complete tree together. Changing route IDs and receiver names can trigger repeat notifications for active incidents. To roll back the switch, restore the prior binary and files together. Rollback can also repeat notifications.
+4. For subsequent edits, publish all files before reload. A partial reload can retain a broken team's prior declaration in memory. Repair the files and validate again before restarting. See the [routing and recovery guide](docs/architecture/alertmanager-in-rust/team-routing.md) for removal and shared dependency rules.
 
 ## Operations
 
-- Use `GET /-/ready` for readiness, `GET /metrics` for Prometheus and `POST /-/reload` or `SIGHUP` for configuration reloads. A rejected configuration leaves the old pipeline running. Client validation checks local setup without sending webhooks.
+- Use `GET /-/ready` for readiness, `GET /metrics` for Prometheus and `POST /-/reload` or `SIGHUP` for configuration reloads. A clean reload returns an empty HTTP 200. A partial reload returns HTTP 200 with a JSON report of applied, retained, skipped and removed teams and errors. Review `config.teams` in `GET /api/v2/status` or the UI. A partial or rejected reload sets `alertmanager_config_last_reload_successful` to 0. HTTP 400 leaves the old pipeline running. Client validation checks local setup without sending webhooks.
 - Restrict reload access at the reverse proxy. The server accepts command-line POSTs without an Origin header. It rejects foreign browser origins and cross-site fetches with HTTP 403. These checks do not authenticate a client.
 - A firing alert older than `group_wait` triggers an immediate first flush, even if it joins a waiting group. Reload preserves the running `group_interval` for unchanged groups. New webhook destinations and interrupted deliveries get an immediate check. During reload, alert submissions and reads use the validated replacement configuration while old webhooks drain for up to five seconds. New groups count toward the replacement’s `max_groups` immediately. The server buffers the latest revision of each alert in memory and starts delivery timers after the drain. Time in the buffer counts toward `group_wait`.
 - The UI and CLI send `expectedUpdatedAt` when editing a silence. A changed or expired silence returns HTTP 409. API clients can opt in by copying `updatedAt` from the original response. Omitting the field retains the unconditional update behavior, including replacement of expired silences.

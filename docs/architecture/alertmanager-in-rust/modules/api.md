@@ -70,14 +70,14 @@ The server and CLI share the alert and silence types in `api::model`.
   "updatedAt": "2026-01-01T10:00:05.000Z",
   "generatorURL": "http://prometheus.internal/graph",
   "fingerprint": "a1b2c3d4e5f60718",
-  "receivers": [{ "name": "db" }],
+  "receivers": [{ "name": "data/db" }],
   "status": { "state": "active", "silencedBy": [], "inhibitedBy": [], "mutedBy": [] }
 }
 ```
 
 `state` is `suppressed` if any of the three lists is not empty, otherwise `active`. `mutedBy` has names of time intervals. It is filled only in groups, because it depends on the route.
 
-Clients can track group expansion across refreshes using `groupKey`. A group is `{"groupKey": "...", "labels": {...}, "receiver": {"name": "db"}, "routeLabels": {}, "alerts": [...]}`. Groups are ordered by labels, then receiver, then group key. Alerts are ordered by fingerprint.
+Clients can track group expansion across refreshes using `groupKey`. A group is `{"groupKey": "...", "team": "data", "labels": {...}, "receiver": {"name": "data/db"}, "routeLabels": {}, "alerts": [...]}`. Fallback omits `team`. Alert receiver lists contain each qualified name once even if several teams use it. Groups are ordered by labels, then receiver, then group key. Alerts are ordered by fingerprint.
 
 | Parameter | For | Meaning |
 |---|---|---|
@@ -115,12 +115,12 @@ A returned silence has the same fields plus `updatedAt` and `"status": {"state":
 {
   "cluster": { "status": "disabled" },
   "versionInfo": { "version": "0.1.0", "revision": "abc1234" },
-  "config": { "original": "route: ..." },
+  "config": { "original": "teams_dir: ...", "teams": { "applied": ["data"], "retained": [], "skipped": [], "removed": [], "errors": [] } },
   "uptime": "2026-01-01T09:00:00.000Z"
 }
 ```
 
-`uptime` is the start time, as in the original. `original` is the effective configuration with secrets redacted.
+`uptime` is the start time, as in the original. `original` is the effective configuration with secrets redacted. This combined view cannot be loaded as an input file.
 
 ## Interactions
 

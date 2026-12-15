@@ -1,0 +1,4 @@
+route:
+  routes:
+    - selector: 'labels.severity == "critical"'
+      receiver: shared/incident-log

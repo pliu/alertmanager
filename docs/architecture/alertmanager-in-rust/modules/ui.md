@@ -15,7 +15,7 @@ The server serves the UI at `/` and its files under `/ui/`. Views are addressed 
 | `#/silences/new?selector=...` | New silence, optionally with a selector |
 | `#/silences/<id>` | One silence |
 | `#/silences/<id>/edit` | Change a silence |
-| `#/status` | Version, start time, configuration |
+| `#/status` | Version, start time, redacted configuration and team reload outcomes |
 
 An empty fragment opens `#/alerts`. An unknown one shows "Not found" with a link to the alerts.
 
@@ -34,7 +34,7 @@ Files: `index.html`, `style.css`, `app.js` (navigation), `api.js` (requests), `v
 
 ### Alerts
 
-- Groups show labels, receiver, alert count, severity, age and suppression. Narrow screens use collapsible filters. Opening one shows its alerts with labels, annotations, start time, source link and state. Suppressed alerts name their silences as links, the inhibiting alert, or the time interval.
+- Groups show team ownership or general fallback, labels, qualified receiver, alert count, severity, age and suppression. Narrow screens use collapsible filters. Opening one shows its alerts with labels, annotations, start time, source link and state. Suppressed alerts name their silences as links, the inhibiting alert, or the time interval.
 - A text field has the CEL filter. It is applied with Enter or a button and kept in the address. An error from the server appears under the field, and the previous results stay visible.
 - Clicking a label adds a condition to the filter: `labels.name == "value"`, joined with `&&`. An existing filter is put in parentheses if it contains `||` or `?`. Names that are not plain identifiers, or are reserved in CEL, use `labels["name"]`. Values are quoted with `JSON.stringify`.
 - Silenced and inhibited alerts are hidden at first and can be shown with two checkboxes.

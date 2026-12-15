@@ -1,6 +1,6 @@
 # Team-owned alert routing
 
-**Design proposal** · [Implementation tasks](team-routing-tasks.md) · [Current architecture](overview.md)
+**Configuration guide** · [Implementation tasks](team-routing-tasks.md) · [Current architecture](overview.md)
 
 Teams own their routing trees and webhook definitions. Operators own the general configuration. Prometheus posts each alert once. Every team evaluates the same labels independently. A single general fallback handles alerts that match no team.
 
@@ -116,7 +116,7 @@ The directory layout supports per-team code review and ownership rules. It assum
 
 ## Reload and recovery
 
-**Choose a working version per team, then publish one consistent generation.** A payments syntax error must not prevent platform from shipping a valid edit. The following edge-case policies are proposed defaults.
+**Choose a working version per team, then publish one consistent generation.** A payments syntax error must not prevent platform from shipping a valid edit. Startup and reload handle errors as follows.
 
 | Event | Outcome |
 |---|---|
@@ -132,8 +132,8 @@ Cache the last activated **declarations** in memory alongside compiled teams. Pr
 
 Use this sequence for `SIGHUP` and `POST /-/reload`.
 
-1. Discover files, compile the general settings, validate team candidates and build webhook clients outside the ingestion lock. Collect errors with relative source paths such as `teams/payments/alertmanager.yml:route.routes[0].receiver`. Redact values using existing rules. Compute unused shared receiver warnings across the final set.
-2. Assemble the selected versions. If no effective change can be applied, report any errors without draining. Otherwise run one capacity preflight against firing alerts and pending resolutions. Only a successful preflight can start the staged handoff.
+1. Discover files, compile the general settings, validate team candidates and build webhook clients outside the ingestion lock. Collect errors with source paths such as `teams/payments/alertmanager.yml:route.routes[0].receiver`. Redact values using existing rules. Compute unused shared receiver warnings across the final set.
+2. Assemble the selected versions. If errors occur and all selected source contents and TLS assets are unchanged, report the errors without draining. Otherwise run one capacity preflight against firing alerts and pending resolutions. Only a successful preflight can start the staged handoff.
 3. Let the existing dispatcher drain. Ingestion and HTTP views use the staged configuration. Reconcile inherited revisions and preserve pending membership and deadlines by stable group key and receiver. Activate once and update the last working team versions only on success. Preserve the shutdown guard.
 4. Re-evaluate firing alerts on team additions and removals. A newly matching team can receive an immediate firing if the alert is already older than its wait. Unchanged teams retain cadence and deduplication. If no teams still match, fallback becomes eligible. Existing recipients can continue to believe an incident is firing after a route is removed. Plan route removals accordingly.
 
@@ -149,7 +149,7 @@ Keep the current empty HTTP 200 for a clean reload. For a partial reload return 
 | `dispatch/admission`, `notify`, `store` | Retain every target even if receiver names coincide. Deduplicate receiver names only in the alert list. Reuse the existing semaphore, webhook clients, group timers and durable notification keys. Keep source locations for client construction errors. |
 | `api`, `amtool`, UI | Show one alert with unique qualified receivers. Return separate groups with an additive `team` field, omitted for general fallback. Display team ownership on each group. Keep webhook v4 fields intact. Show the redacted effective configuration and retained/skipped status, never the rejected YAML. |
 
-Both `amtool check-config alertmanager.yml` and `amtool config routes test --config-file alertmanager.yml service=checkout severity=critical` use the same strict loader as startup. Route testing should print team, receiver and route ID for all three matches in the example. A fallback row identifies the general file.
+Both `amtool check-config alertmanager.yml` and `amtool config routes test --config-file alertmanager.yml service=checkout severity=critical` use the same strict loader as startup. Route testing prints team, receiver and route ID for all three matches in the example. A fallback row identifies the general file.
 
 Use the same configuration-aware router constructor in `PipelineResources::build` and `amtool`. No standalone configuration path is supported.
 

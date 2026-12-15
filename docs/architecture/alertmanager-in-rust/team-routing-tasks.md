@@ -1,6 +1,6 @@
 # Team routing implementation tasks
 
-Proposed work for [team routing](team-routing.md). The examples and behavior in that proposal are the acceptance criteria. Each task should land with its own tests. Keep team mode unavailable to the server until the runtime, validation and operator views agree.
+The [team routing guide](team-routing.md) defines the acceptance criteria. Each task has its own commit and verification.
 
 ## 1. Establish routing behavior and identities
 
@@ -23,7 +23,7 @@ Proposed work for [team routing](team-routing.md). The examples and behavior in 
 ## 4. Verify and roll out
 
 - [x] **T10. Measure fan-out and reload cost.** In `scripts/alertmanager_check.py` or a companion harness, compare one, ten and one hundred teams with the same labels. Separate cold submissions from refreshes and sparse matches from all-team matches. Record POST latency, group count, RSS before and during reload, queue wait and actual webhook counts. Bound the all-match fixture so that group count is intentional. Depends on T9.
-- [ ] **T11. Ship examples, CI and migration instructions.** Migrate all Rust examples, tests and scripts to require `teams_dir`. Keep the upstream Go harness on Go's own format. In CI run validation, route probes and a real two-team webhook test. Document ownership, secret paths, coordinated deployment, migration repeats and rollback. Run the Rust and UI suites, the embedded UI check and the Go webhook comparison. Depends on T9 and T10.
+- [x] **T11. Ship examples, CI and migration instructions.** Migrate all Rust examples, tests and scripts to require `teams_dir`. Keep the upstream Go harness on Go's own format. In CI run validation, route probes and a real two-team webhook test. Document ownership, secret paths, coordinated deployment, migration repeats and rollback. Run the Rust and UI suites, the embedded UI check and the Go webhook comparison. Depends on T9 and T10.
 
 ## Release check
 

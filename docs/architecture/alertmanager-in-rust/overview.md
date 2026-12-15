@@ -2,15 +2,14 @@
 
 This project is a single-instance reimplementation of Prometheus Alertmanager. It receives alerts from Prometheus, groups them, suppresses those that are silenced, inhibited or outside their allowed time, and sends the rest to webhooks.
 
-It differs from the original in one main way: wherever the original uses label matchers, this version uses a [CEL](https://cel.dev) expression. That covers routes, silences, inhibition rules and alert filters in the API.
+Every team evaluates each alert using its own [routing tree](team-routing.md). Routes, silences, inhibition rules and API filters use [CEL](https://cel.dev). The general file sets defaults and a fallback for unmatched alerts.
 
 ```yaml
+# alertmanager.yml
+teams_dir: teams
 route:
   receiver: default
   group_by: [alertname, cluster]
-  routes:
-    - selector: labels.severity == "critical" && labels.team in ["db", "storage"]
-      receiver: db-oncall
 inhibit_rules:
   - name: critical-hides-warning
     selector: >-
@@ -19,6 +18,17 @@ inhibit_rules:
 receivers:
   - name: default
     webhook_configs: [{ url: "http://hooks.internal/default" }]
+```
+
+Add the following tree in `teams/data/alertmanager.yml`.
+
+```yaml
+# teams/data/alertmanager.yml
+route:
+  routes:
+    - selector: labels.severity == "critical" && labels.team in ["db", "storage"]
+      receiver: db-oncall
+receivers:
   - name: db-oncall
     webhook_configs: [{ url: "http://hooks.internal/db" }]
 ```
@@ -43,7 +53,7 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 |---|---|
 | [selector](modules/selector.md) | Compiles and evaluates CEL expressions over labels |
 | [alerts](modules/alerts.md) | Alert and label types, fingerprints, in-memory alert store |
-| [config](modules/config.md) | Loads and validates the YAML file; time intervals |
+| [config](modules/config.md) | Loads general and team files and validates time intervals |
 | [store](modules/store.md) | Persists silences and notification records with merge rules |
 | [silences](modules/silences.md) | Silence lifecycle and matching |
 | [inhibition](modules/inhibition.md) | Decides whether one alert mutes another |
@@ -89,7 +99,7 @@ flowchart LR
 ```
 
 - `selector` is used by `config`, `silences`, `inhibition`, `dispatch` and `api`. Both `selector` and `alerts` use the CEL label map from `labels`.
-- `config` produces one immutable `Config`. `pipeline` builds the configuration-dependent parts from it, including the routing tree, inhibitor, dispatcher and notifier. Together they are called the **pipeline**. A reload replaces the whole pipeline.
+- `config` produces one immutable `Config`. `pipeline` builds the configuration-dependent parts from it, including the routing trees, inhibitor, dispatcher and notifier. Together they are called the **pipeline**. A reload replaces the whole pipeline.
 - The alert store, the state store and silences live for the whole process and survive reloads.
 - The pipeline computes route matches once per fingerprint. Its `ingest` function writes to the alert store, then the inhibitor, then the dispatcher.
 
