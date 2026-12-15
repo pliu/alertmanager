@@ -17,8 +17,15 @@ use tokio::net::TcpListener;
 use support::{Harness, SILENCE, expect_status};
 
 const CONFIG: &str = r#"
+teams_dir: teams
+route: {receiver: fallback}
+receivers: [{name: fallback}]
+inhibit_rules:
+  - name: critical-hides-warning
+    selector: source.labels.severity == "critical" && target.labels.severity == "warning" && source.labels.team == target.labels.team
+"#;
+const TEAM: &str = r#"
 route:
-  receiver: fallback
   routes:
     - selector: labels.team == "db"
       receiver: db
@@ -26,15 +33,18 @@ route:
     - selector: labels.team == "db"
       receiver: audit
 receivers:
-  - name: fallback
   - name: db
     webhook_configs:
       - url: https://example.invalid/secret-token
   - name: audit
-inhibit_rules:
-  - name: critical-hides-warning
-    selector: source.labels.severity == "critical" && target.labels.severity == "warning" && source.labels.team == target.labels.team
 "#;
+
+fn write_offline(path: &std::path::Path) {
+    let team = path.parent().unwrap().join("teams/data");
+    fs::create_dir_all(&team).unwrap();
+    fs::write(team.join("alertmanager.yml"), TEAM).unwrap();
+    fs::write(path, CONFIG).unwrap();
+}
 
 fn amtool() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_amtool"));
@@ -78,6 +88,7 @@ fn json_output(result: &Output) -> Value {
 async fn start_server() -> (Harness, String) {
     let mut server = Harness::new().await;
     server.write_config(CONFIG);
+    server.write_team("data", TEAM);
     server.start().await;
     let url = server.server_url.clone();
     (server, url)
@@ -162,7 +173,7 @@ async fn adds_and_queries_alerts_and_reports_status_and_config() {
                 "query",
                 r#"labels.instance == "a=b""#,
                 "--receiver",
-                "db|audit",
+                "data/(db|audit)",
             ],
         ),
         0,
@@ -424,12 +435,12 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
     let valid = dir.path().join("valid.yml");
     let invalid = dir.path().join("invalid.yml");
     let warning = dir.path().join("warning.yml");
-    fs::write(&valid, CONFIG).unwrap();
+    write_offline(&valid);
     fs::write(&invalid, "route:\n  receiver: absent\n  routes:\n    - receiver: absent\nreceivers:\n  - name: available\n").unwrap();
     // Use a separate valid config with an unused receiver.
     fs::write(
         &warning,
-        "route:\n  receiver: used\nreceivers:\n  - name: used\n  - name: unused\n",
+        "teams_dir: teams\nroute:\n  receiver: used\nreceivers:\n  - name: used\n  - name: unused\n",
     )
     .unwrap();
 
@@ -443,8 +454,8 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
     );
     assert!(stdout(&checked).contains("3 route(s), 3 receiver(s), 1 inhibition rule(s)"));
     assert!(stdout(&checked).contains("warning.yml"));
-    assert!(stderr(&checked).contains("invalid.yml: route.receiver"));
-    assert!(stderr(&checked).contains("invalid.yml: route.routes[0].selector"));
+    assert!(stderr(&checked).contains("invalid.yml:route.receiver"));
+    assert!(stderr(&checked).contains("invalid.yml:route.routes"));
     assert!(stderr(&checked).contains("warning.yml: warning:"));
     let checked = check(
         amtool().arg("check-config").arg(&warning).output().unwrap(),
@@ -488,9 +499,32 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
     let lines: Vec<_> = stdout(&routes).lines().skip(1).collect();
     let test_receivers: Vec<_> = lines
         .iter()
-        .map(|line| line.split_whitespace().next().unwrap())
+        .map(|line| line.split_whitespace().nth(1).unwrap())
         .collect();
     assert_eq!(test_receivers, actual_receivers);
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.split_whitespace().next() == Some("data"))
+    );
+    let fallback = check(
+        amtool()
+            .args(["config", "routes", "test", "--config-file"])
+            .arg(&valid)
+            .arg("team=other")
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(
+        stdout(&fallback)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["(general)", "shared/fallback", "shared/{}"]
+    );
     assert!(lines[0].ends_with(r#"{}/{labels.team == "db"}"#));
     assert!(lines[1].ends_with(r#"{}/{labels.team == "db"}#2"#));
     check(
@@ -825,7 +859,7 @@ fn check_config_reports_every_invalid_file_with_stdout_closed() {
     let first = dir.path().join("first-invalid.yml");
     let valid = dir.path().join("valid.yml");
     let last = dir.path().join("last-invalid.yml");
-    fs::write(&valid, CONFIG).unwrap();
+    write_offline(&valid);
     for path in [&first, &last] {
         fs::write(path, "route: {}\nreceivers: []\n").unwrap();
     }
@@ -842,7 +876,7 @@ fn check_config_reports_every_invalid_file_with_stdout_closed() {
         1,
     );
     let errors = stderr(&result);
-    assert!(errors.contains("first-invalid.yml: route.receiver"));
-    assert!(errors.contains("last-invalid.yml: route.receiver"));
+    assert!(errors.contains("first-invalid.yml:route.receiver"));
+    assert!(errors.contains("last-invalid.yml:route.receiver"));
     assert!(!errors.contains("Broken pipe"));
 }

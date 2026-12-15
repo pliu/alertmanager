@@ -37,6 +37,12 @@ export function Status() {
       </section>
       <section class="panel configuration" aria-labelledby="configuration-heading">
         <h2 id="configuration-heading">Configuration</h2>
+        ${data.config.teams && html`
+          <p>Loaded teams · ${data.config.teams.applied.join(", ") || "None"}</p>
+          ${data.config.teams.retained.length > 0 && html`<p>Using previous version · ${data.config.teams.retained.join(", ")}</p>`}
+          ${data.config.teams.skipped.length > 0 && html`<p>Skipped teams · ${data.config.teams.skipped.join(", ")}</p>`}
+          ${data.config.teams.errors.map((error,i) => html`<p key=${i} class="error">${error}</p>`)}
+        `}
         <pre><code>${data.config.original}</code></pre>
       </section>
     `}

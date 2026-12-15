@@ -102,7 +102,7 @@ function Group({ group, open, onToggle, onLabel, updatedAt }) {
                   <span class="state severity" key=${level} data-level=${level.toLowerCase()}>${level}</span>`)}
               </button>
             </h3>
-            <p class="group-receiver">Receiver <span>${group.receiver.name}</span>
+            <p class="group-receiver">${group.team ? `Team ${group.team} · ` : "General fallback · "}Receiver <span>${group.receiver.name}</span>
               ${elapsed >= 0 && ` · Oldest ${age(elapsed)}`}
               ${suppressed > 0 && ` · ${suppressed} suppressed`}
             </p>

@@ -100,6 +100,11 @@ receivers:
         &self.webhook_url
     }
 
+    pub fn write_team(&self, id: &str, yaml: &str) {
+        let dir = self.files.path().join("teams").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("alertmanager.yml"), yaml).unwrap();
+    }
     pub fn write_config(&self, yaml: &str) {
         fs::write(self.files.path().join("alertmanager.yml"), yaml).unwrap();
     }

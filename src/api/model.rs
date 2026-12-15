@@ -66,6 +66,8 @@ pub struct AlertView {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team: Option<crate::config::TeamId>,
     pub group_key: String,
     pub labels: BTreeMap<String, String>,
     pub receiver: Receiver,

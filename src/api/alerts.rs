@@ -177,6 +177,7 @@ pub(super) async fn groups(
             continue;
         }
         result.push(GroupView {
+            team: group.route.team.clone(),
             group_key: group.key,
             labels: group.labels,
             receiver: Receiver {

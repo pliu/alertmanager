@@ -363,3 +363,55 @@ async fn nested_routes_and_webhooks_deduplicate_after_restart() {
     assert_eq!(fresh.body["groupKey"], expected[3].2);
     server.expect_quiet().await;
 }
+
+#[tokio::test]
+async fn api_shows_team_ownership_for_shared_groups_and_one_fallback() {
+    let mut server = Harness::new().await;
+    server.write_config(
+        "teams_dir: teams\nroute: {receiver: other}\nreceivers: [{name: other},{name: log}]",
+    );
+    for team in ["payments", "ops"] {
+        server.write_team(
+            team,
+            r#"
+route:
+  routes: [{selector: 'labels.instance == "both"', receiver: shared/log}]
+receivers:
+  - name: local
+    webhook_configs: [{url: https://example.invalid/hidden-token}]
+"#,
+        );
+    }
+    server.start().await;
+    server.ingest(&[alert("both"), alert("unmatched")]).await;
+    let get = async |path: &str| {
+        expect_status(server.get(path), StatusCode::OK)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        get("/api/v2/receivers").await,
+        json!([{"name":"ops/local"},{"name":"payments/local"},{"name":"shared/log"},{"name":"shared/other"}])
+    );
+    let matched = get("/api/v2/alerts?receiver=shared%2Flog").await;
+    assert_eq!(matched.as_array().unwrap().len(), 1);
+    assert_eq!(matched[0]["receivers"], json!([{"name":"shared/log"}]));
+    let groups = get("/api/v2/alerts/groups?receiver=shared%2Flog").await;
+    assert_eq!(groups.as_array().unwrap().len(), 2);
+    assert_eq!(groups[0]["team"], "ops");
+    assert_eq!(groups[1]["team"], "payments");
+    assert_ne!(groups[0]["groupKey"], groups[1]["groupKey"]);
+    let fallback = get("/api/v2/alerts/groups?receiver=shared%2Fother").await;
+    assert_eq!(fallback.as_array().unwrap().len(), 1);
+    assert!(fallback[0].get("team").is_none());
+    let status = get("/api/v2/status").await;
+    assert_eq!(
+        status["config"]["teams"]["applied"],
+        json!(["ops", "payments"])
+    );
+    let yaml = status["config"]["original"].as_str().unwrap();
+    assert!(yaml.contains("payments/local") && yaml.contains("shared/log"));
+    assert!(!yaml.contains("hidden-token"));
+}

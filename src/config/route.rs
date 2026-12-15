@@ -10,6 +10,7 @@ use crate::selector::Selector;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RouteOptions {
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub receiver: String,
     pub group_by: GroupBy,
     #[serde(serialize_with = "serialize_duration")]

@@ -135,6 +135,9 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
     let yaml = fs::read_to_string(path).map_err(|error| {
         Problem::new("", format!("cannot read configuration: {}", error.kind()))
     })?;
+    if yaml::read(&yaml)?.get("teams_dir").is_some() {
+        return load_teams(path);
+    }
     parse(&yaml, path.parent().unwrap_or_else(|| Path::new("")))
 }
 
@@ -354,12 +357,16 @@ impl Validation {
 }
 
 impl Config {
-    /// Returns the effective configuration in file format with redacted secrets.
+    /// Effective snapshot for operators. Secret fields are always redacted.
     pub fn to_redacted_yaml(&self) -> String {
         #[derive(Serialize)]
         struct Document<'a> {
             global: &'a Global,
             route: &'a RouteConfig,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            teams_dir: &'a str,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            teams: BTreeMap<&'a TeamId, &'a RouteConfig>,
             receivers: Vec<&'a Receiver>,
             inhibit_rules: &'a [InhibitRule],
             time_intervals: Vec<&'a TimeInterval>,
@@ -368,6 +375,8 @@ impl Config {
         let document = Document {
             global: &self.global,
             route: &self.route,
+            teams_dir: &self.teams_dir,
+            teams: self.teams.iter().map(|(id, t)| (id, &t.root)).collect(),
             receivers: self.receivers.values().map(Arc::as_ref).collect(),
             inhibit_rules: &self.inhibit_rules,
             time_intervals: self.time_intervals.values().collect(),

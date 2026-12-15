@@ -80,13 +80,17 @@ async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
 
 async fn status(State(app): State<Arc<App>>) -> Json<Value> {
     let pipeline = app.read_pipeline(Arc::clone).await;
+    let mut config = json!({"original":pipeline.config.to_redacted_yaml()});
+    if !pipeline.config.teams.is_empty() {
+        config["teams"] = json!(pipeline.config.report);
+    }
     Json(json!({
         "cluster": { "status": "disabled" },
         "versionInfo": {
             "version": env!("CARGO_PKG_VERSION"),
             "revision": env!("ALERTMANAGER_REVISION"),
         },
-        "config": { "original": pipeline.config.to_redacted_yaml() },
+        "config": config,
         "uptime": rfc3339_millis::format(&app.started_at),
     }))
 }

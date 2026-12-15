@@ -88,14 +88,20 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
                                 out,
                                 "{}: {} route(s), {} receiver(s), {} inhibition rule(s)",
                                 file.display(),
-                                route_count(&config.route),
+                                route_count(&config.route)
+                                    + config
+                                        .teams
+                                        .values()
+                                        .flat_map(|team| &team.root.routes)
+                                        .map(route_count)
+                                        .sum::<usize>(),
                                 config.receivers.len(),
                                 config.inhibit_rules.len()
                             )
                         });
                     }
                     Err(error) => {
-                        report_config_error(&file, error);
+                        report_config_error(error);
                         failed = true;
                     }
                 }
@@ -110,7 +116,7 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
             labels,
         })) => {
             let config = load_config(&config_file).map_err(|error| {
-                report_config_error(&config_file, error);
+                report_config_error(error);
                 Error::Reported
             })?;
             let labels = LabelSet::new(labels.into_iter().collect())
@@ -118,8 +124,17 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
             let routes = Router::from_config(&config).find(&labels);
             table(
                 out,
-                ["Receiver", "Route ID"],
-                routes.iter().map(|route| [&*route.receiver, &*route.id]),
+                ["Team", "Receiver", "Route ID"],
+                routes.iter().map(|route| {
+                    [
+                        route
+                            .team
+                            .as_ref()
+                            .map_or("(general)", config::TeamId::as_str),
+                        &*route.receiver,
+                        &*route.id,
+                    ]
+                }),
             )?;
         }
         Command::Alert(alert) => alerts(&connect()?, args.output, alert, out).await?,
@@ -223,16 +238,16 @@ async fn alerts(api: &Api, output: Output, command: Alert, out: &mut impl Write)
 }
 
 fn load_config(path: &Path) -> std::result::Result<LoadedConfig, config::ConfigError> {
-    let config = config::load(path)?;
+    let config = config::load_teams(path)?;
     for warning in &config.warnings {
         diagnostic(format_args!("{}: warning: {warning}", path.display()));
     }
     Ok(config)
 }
 
-fn report_config_error(path: &Path, error: config::ConfigError) {
+fn report_config_error(error: config::ConfigError) {
     for problem in error.problems {
-        diagnostic(format_args!("{}: {problem}", path.display()));
+        diagnostic(format_args!("{problem}"));
     }
 }
 
