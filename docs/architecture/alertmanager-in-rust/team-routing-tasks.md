@@ -5,7 +5,7 @@ Proposed work for [team routing](team-routing.md). The examples and behavior in 
 ## 1. Establish routing behavior and identities
 
 - [x] **T1. Cover route fan-out and restart.** Test nested routes, repeated selectors, `continue`, fallback, and a receiver with two webhooks. Verify independent grouping and durable per-integration deduplication across a restart. Old configuration formats and key encodings are not compatibility requirements.
-- [ ] **T2. Define team and receiver identities.** Add validated team IDs, explicit local and shared receiver resolution, and one canonical display format. Test equal local names, unknown references, reserved names, illegal separators and missing scopes. Define the team-specific route ID prefix in `dispatch/router.rs`. Adding or renaming an unrelated team must leave existing keys unchanged. Depends on T1.
+- [x] **T2. Define team and receiver identities.** Add validated team IDs, explicit local and shared receiver resolution, and one canonical display format. Test equal local names, unknown references, reserved names, illegal separators and missing scopes. Define the team-specific route ID prefix in `dispatch/router.rs`. Adding or renaming an unrelated team must leave existing keys unchanged. Depends on T1.
 
 ## 2. Build configuration and routing in parallel
 

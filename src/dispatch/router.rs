@@ -27,6 +27,14 @@ struct RouteNode {
 }
 
 impl Router {
+    /// The literal empty braces identify the root of the selector path.
+    pub fn root_id(team: Option<&crate::config::TeamId>) -> String {
+        match team {
+            Some(team) => format!("team/{team}/{{}}"),
+            None => "shared/{}".into(),
+        }
+    }
+
     pub fn new(root: &RouteConfig) -> Self {
         Self::with_reporter(root, Reporter::default())
     }

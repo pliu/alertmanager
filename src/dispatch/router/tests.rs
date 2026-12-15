@@ -279,3 +279,14 @@ fn nested_and_repeated_routes_have_distinct_group_keys() {
         ]
     );
 }
+
+#[test]
+fn team_root_key_depends_only_on_its_own_name() {
+    let db = config::TeamId::parse("db").unwrap();
+    for sibling in ["audit", "storage"] {
+        let other = config::TeamId::parse(sibling).unwrap();
+        assert_ne!(Router::root_id(Some(&db)), Router::root_id(Some(&other)));
+        assert_eq!(Router::root_id(Some(&db)), "team/db/{}");
+    }
+    assert_eq!(Router::root_id(None), "shared/{}");
+}
