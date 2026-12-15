@@ -91,7 +91,7 @@ stateDiagram-v2
   Flushing --> [*]: no alerts left
 ```
 
-- All groups are in one map behind a lock that is never held across an `await`. Each group has a Tokio task for its timer. `insert` adds the alert to the group of each matching route, and creates the group and its task if necessary.
+- All groups are in one map behind a lock that is never held across an `await`. Each active group has a Tokio task for its timer. A staged dispatcher buffers alerts in the same group map without creating timer tasks until the old dispatcher drains. It records the initial deadline at group creation, so elapsed wait time counts toward `group_wait`. `insert` adds the alert to the group of each matching route, and creates the group and its task if necessary.
 - A group has at most one version of each alert. A version with a lower `revision` than the stored one is ignored, so concurrent requests cannot bring back an old state.
 - The first flush waits `group_wait` from group creation unless a firing member has already been firing longer. A later arrival can wake this initial wait. Subsequent intervals keep their cadence. An unchanged reload preserves a running interval. Pending first flushes keep the earlier deadline.
 - Further flushes happen every `group_interval`, measured between the starts of flushes. If a flush takes longer, the next one follows immediately. Flushes of one group never overlap.

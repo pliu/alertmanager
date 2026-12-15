@@ -44,6 +44,10 @@ impl Matches {
 pub(crate) struct Batch<T>(pub(super) Vec<(T, Arc<Matches>)>);
 
 impl Batch<Alert> {
+    pub(crate) fn fingerprints(&self) -> impl Iterator<Item = Fingerprint> + '_ {
+        self.0.iter().map(|(alert, _)| alert.labels.fingerprint())
+    }
+
     pub(crate) fn discard_replays(
         &mut self,
         now: DateTime<Utc>,
@@ -143,42 +147,43 @@ impl Dispatcher {
 
     // Writers are serialized by the pipeline. Timers can only remove groups
     // between admission and publication, so the projection is an upper bound.
-    pub(crate) fn admit<T: std::borrow::Borrow<Alert>>(
+    pub(crate) fn fits_group_limit<T: std::borrow::Borrow<Alert>>(
         &self,
         batch: &Batch<T>,
         limit: usize,
         pending: Option<&Deadlines>,
     ) -> bool {
-        if limit != 0 {
-            let now = self.state.clock.now();
-            let mut keys = HashSet::new();
-            for (alert, matches) in &batch.0 {
-                for target in &matches.targets {
-                    if Self::eligible(target, alert.borrow(), now, pending) {
-                        keys.insert(&target.key);
-                        if keys.len() > limit {
-                            return false;
-                        }
+        if limit == 0 {
+            return true;
+        }
+        let now = self.state.clock.now();
+        let mut keys = HashSet::new();
+        for (alert, matches) in &batch.0 {
+            for target in &matches.targets {
+                if Self::eligible(target, alert.borrow(), now, pending) {
+                    keys.insert(&target.key);
+                    if keys.len() > limit {
+                        return false;
                     }
                 }
             }
-            let groups = self.state.groups();
-            if groups.len()
-                + keys
-                    .into_iter()
-                    .filter(|key| !groups.contains_key(*key))
-                    .count()
-                > limit
-            {
-                return false;
-            }
         }
+        let groups = self.state.groups();
+        groups.len()
+            + keys
+                .into_iter()
+                .filter(|key| !groups.contains_key(*key))
+                .count()
+            <= limit
+    }
+
+    // Cache only after all capacity checks have succeeded.
+    pub(crate) fn cache_routes(&self, batch: &Batch<Arc<Alert>>) {
         let mut routes = self.routes.write().unwrap();
         for (alert, matches) in &batch.0 {
             routes
-                .entry(alert.borrow().labels.fingerprint())
+                .entry(alert.labels.fingerprint())
                 .or_insert_with(|| matches.clone());
         }
-        true
     }
 }

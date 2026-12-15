@@ -746,12 +746,14 @@ receivers:
 fn capacity_limits_validate_and_round_trip() {
     let defaults = config(BASIC);
     assert_eq!(defaults.global.max_groups, 0);
+    assert_eq!(defaults.global.max_reload_buffer_alerts, 0);
     assert_eq!(defaults.global.max_concurrent_webhooks, 64);
     let limits = config(&format!(
-        "global: {{max_groups: 24, max_concurrent_webhooks: 3}}\n{BASIC}"
+        "global: {{max_groups: 24, max_reload_buffer_alerts: 250, max_concurrent_webhooks: 3}}\n{BASIC}"
     ));
     let loaded = config(&limits.to_redacted_yaml());
     assert_eq!(loaded.global.max_groups, 24);
+    assert_eq!(loaded.global.max_reload_buffer_alerts, 250);
     assert_eq!(loaded.global.max_concurrent_webhooks, 3);
     for bad in ["0", "-1", "18446744073709551615"] {
         check_paths(
@@ -761,8 +763,10 @@ fn capacity_limits_validate_and_round_trip() {
             &["global.max_concurrent_webhooks"],
         );
     }
-    check_paths(
-        &errors(&format!("global: {{max_groups: -1}}\n{BASIC}")),
-        &["global.max_groups"],
-    );
+    for key in ["max_groups", "max_reload_buffer_alerts"] {
+        check_paths(
+            &errors(&format!("global: {{{key}: -1}}\n{BASIC}")),
+            &[&format!("global.{key}")],
+        );
+    }
 }

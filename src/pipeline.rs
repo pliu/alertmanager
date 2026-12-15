@@ -1,5 +1,5 @@
 //! Owns the live pipeline and serializes changes to its indexes and timers.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -45,6 +45,8 @@ pub enum IngestError {
     ShuttingDown,
     #[error("global.max_groups exceeded")]
     GroupLimit,
+    #[error("global.max_reload_buffer_alerts exceeded")]
+    ReloadBufferLimit,
 }
 use IngestError::ShuttingDown;
 
@@ -59,13 +61,55 @@ struct PipelineResources {
     retention: Duration,
 }
 
+// During reload, submissions and their API snapshots use the validated
+// replacement. Only the active dispatcher may have deliveries in flight.
+struct Pipelines {
+    active: Arc<Pipeline>,
+    staged: Option<StagedPipeline>,
+}
+
+struct StagedPipeline {
+    pipeline: Arc<Pipeline>,
+    buffered: HashSet<Fingerprint>,
+}
+
+impl StagedPipeline {
+    // Count each submitted fingerprint once per drain, even across routes.
+    // Inherited alerts alone do not use the incoming buffer budget.
+    fn reserve(&mut self, batch: &Batch<Alert>) -> Result<(), IngestError> {
+        let limit = self.pipeline.config.global.max_reload_buffer_alerts;
+        if limit == 0 {
+            return Ok(());
+        }
+        let available = limit - self.buffered.len();
+        let mut added = HashSet::new();
+        for fp in batch.fingerprints() {
+            if self.buffered.contains(&fp) {
+                continue;
+            }
+            added.insert(fp);
+            if added.len() > available {
+                return Err(IngestError::ReloadBufferLimit);
+            }
+        }
+        self.buffered.extend(added);
+        Ok(())
+    }
+}
+
+impl Pipelines {
+    fn incoming(&self) -> &Arc<Pipeline> {
+        self.staged.as_ref().map_or(&self.active, |s| &s.pipeline)
+    }
+}
+
 // Acquire lifecycle (reload/shutdown), then mutation (live indexes), then
 // pipeline (snapshot/swap). Never hold the publication lock over I/O or drain.
 // A stopping read guard serializes the final synchronous swap with shutdown.
 struct PipelineRuntime {
     config_file: PathBuf,
     resources: Arc<PipelineResources>,
-    pipeline: RwLock<Arc<Pipeline>>,
+    pipelines: RwLock<Pipelines>,
     lifecycle: Mutex<()>,
     mutation: Mutex<()>,
     stopping: watch::Sender<bool>,
@@ -107,7 +151,10 @@ impl App {
         let runtime = Arc::new(PipelineRuntime {
             config_file,
             resources,
-            pipeline: RwLock::new(pipeline),
+            pipelines: RwLock::new(Pipelines {
+                active: pipeline,
+                staged: None,
+            }),
             lifecycle: Mutex::new(()),
             mutation: Mutex::new(()),
             stopping: watch::Sender::new(false),
@@ -142,13 +189,14 @@ impl App {
         &self.runtime.resources.metrics
     }
 
+    /// The active delivery pipeline until its in-flight work has drained.
     pub async fn pipeline(&self) -> Arc<Pipeline> {
-        self.runtime.pipeline.read().await.clone()
+        self.runtime.pipelines.read().await.active.clone()
     }
 
     pub(crate) async fn read_pipeline<T>(&self, read: impl FnOnce(&Arc<Pipeline>) -> T) -> T {
-        let pipeline = self.runtime.pipeline.read().await;
-        read(&pipeline)
+        let pipelines = self.runtime.pipelines.read().await;
+        read(pipelines.incoming())
     }
 
     pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), IngestError> {
@@ -166,7 +214,7 @@ impl App {
         // resolved revision as soon as it flushes, so per-group checks alone
         // cannot reject a delayed writer holding an older firing alert.
         let _mutation = self.runtime.mutation.lock().await;
-        let pipeline = self.pipeline().await;
+        let pipeline = self.read_pipeline(Arc::clone).await;
         if !self.is_ready() {
             return Err(ShuttingDown);
         }
@@ -175,23 +223,25 @@ impl App {
         let dispatcher = &pipeline.dispatcher;
         let mut batch = dispatcher.route(prepare(&pipeline.config, now));
         let limit = pipeline.config.global.max_groups;
-        if !dispatcher.admit(&batch, limit, None) {
+        if !dispatcher.fits_group_limit(&batch, limit, None) {
             // Preserve unknown resolutions after restart and any transition in
             // this batch. A settled replay needs no new group.
             let (held, _) = dispatcher.snapshot();
-            let held: std::collections::HashSet<_> =
-                held.iter().map(|a| a.labels.fingerprint()).collect();
+            let held: HashSet<_> = held.iter().map(|a| a.labels.fingerprint()).collect();
             batch.discard_replays(now, |fp| {
                 !held.contains(&fp) && self.alerts().get(fp).is_some_and(|old| !old.is_firing(now))
             });
-            if !dispatcher.admit(&batch, limit, None) {
+            if !dispatcher.fits_group_limit(&batch, limit, None) {
                 return Err(IngestError::GroupLimit);
             }
         }
         // API snapshots see either side of publication, never a partially seeded batch.
-        let _publication = self.runtime.pipeline.write().await;
+        let mut publication = self.runtime.pipelines.write().await;
         if !self.is_ready() {
             return Err(ShuttingDown);
+        }
+        if let Some(staged) = &mut publication.staged {
+            staged.reserve(&batch)?;
         }
         let batch = batch.store(|alert| self.alerts().put(alert, now));
         pipeline.seed(batch, None, now);
@@ -257,6 +307,7 @@ impl Pipeline {
     }
 
     fn seed(&self, batch: Batch<Arc<Alert>>, deadlines: Option<&Deadlines>, now: DateTime<Utc>) {
+        self.dispatcher.cache_routes(&batch);
         for alert in batch.alerts() {
             if alert.is_firing(now) {
                 self.suppression.inhibitor.observe(alert);
@@ -266,7 +317,10 @@ impl Pipeline {
                     .remove(std::slice::from_ref(alert));
             }
         }
-        self.dispatcher.publish(batch, deadlines);
+        match deadlines {
+            Some(pending) => self.dispatcher.stage(batch, pending),
+            None => self.dispatcher.publish(batch),
+        }
     }
 }
 
@@ -307,8 +361,9 @@ impl PipelineResources {
 }
 
 impl PipelineRuntime {
-    fn ensure_running(&self) -> Result<(), ConfigError> {
-        if *self.stopping.borrow() {
+    fn ensure_running(&self) -> Result<watch::Ref<'_, bool>, ConfigError> {
+        let stopping = self.stopping.borrow();
+        if *stopping {
             self.resources.metrics.config_load_failed();
             return Err(Problem {
                 path: String::new(),
@@ -316,7 +371,7 @@ impl PipelineRuntime {
             }
             .into());
         }
-        Ok(())
+        Ok(stopping)
     }
 
     async fn reload(&self) -> Result<(), ConfigError> {
@@ -337,9 +392,47 @@ impl PipelineRuntime {
             }
         };
 
-        let _mutation = self.mutation.lock().await;
-        self.ensure_running()?;
-        let current = self.pipeline.read().await.clone();
+        let current = {
+            let _mutation = self.mutation.lock().await;
+            self.ensure_running()?;
+            let current = self.pipelines.read().await.active.clone();
+            self.stage(&current, &replacement)?;
+            let mut pipelines = self.pipelines.write().await;
+            let _running = self.ensure_running()?;
+            current.dispatcher.begin_drain(SHUTDOWN_GRACE);
+            pipelines.staged = Some(StagedPipeline {
+                pipeline: replacement.clone(),
+                buffered: HashSet::new(),
+            });
+            current
+        };
+
+        // No ingestion or publication lock is held over old HTTP attempts.
+        let (_, mut deadlines) = current.dispatcher.finish_drain().await;
+        for schedule in deadlines.values_mut() {
+            schedule.expedite_new_targets(|receiver| {
+                replacement
+                    .notifier
+                    .has_new_targets(&current.notifier, receiver)
+            });
+        }
+        {
+            let _mutation = self.mutation.lock().await;
+            let mut pipelines = self.pipelines.write().await;
+            pipelines.staged = None;
+            let _running = self.ensure_running()?;
+            replacement.dispatcher.activate(&deadlines);
+            pipelines.active = replacement.clone();
+        }
+        log_config_warnings(&replacement.config);
+        self.resources
+            .metrics
+            .config_loaded(&replacement.config, self.resources.clock.now());
+        tracing::info!("configuration reloaded");
+        Ok(())
+    }
+
+    fn stage(&self, current: &Pipeline, replacement: &Pipeline) -> Result<(), ConfigError> {
         let alerts = &self.resources.alerts;
         let (held, before) = current.dispatcher.snapshot();
         let mut latest = BTreeMap::new();
@@ -351,7 +444,7 @@ impl PipelineRuntime {
             keep_latest(&mut latest, alert);
         }
         let batch = replacement.dispatcher.route(latest.into_values());
-        if !replacement.dispatcher.admit(
+        if !replacement.dispatcher.fits_group_limit(
             &batch,
             replacement.config.global.max_groups,
             Some(&before),
@@ -364,39 +457,7 @@ impl PipelineRuntime {
             log_config_error("configuration reload failed", &error);
             return Err(error);
         };
-        drop(before);
-        self.ensure_running()?;
-        // No publication lock is held while old HTTP attempts finish.
-        let (_, mut deadlines) = current.dispatcher.drain(SHUTDOWN_GRACE).await;
-        self.ensure_running()?;
-        for schedule in deadlines.values_mut() {
-            schedule.expedite_new_targets(|receiver| {
-                replacement
-                    .notifier
-                    .has_new_targets(&current.notifier, receiver)
-            });
-        }
-        let now = self.resources.clock.now();
-        // No writers can add revisions during drain. Per-group membership in
-        // the final snapshot filters out resolutions finished during grace.
-        {
-            let mut live = self.pipeline.write().await;
-            let stopping = self.stopping.borrow();
-            if *stopping {
-                return Err(Problem {
-                    path: String::new(),
-                    message: ShuttingDown.to_string(),
-                }
-                .into());
-            }
-            replacement.seed(batch, Some(&deadlines), now);
-            *live = replacement.clone();
-        }
-        log_config_warnings(&replacement.config);
-        self.resources
-            .metrics
-            .config_loaded(&replacement.config, self.resources.clock.now());
-        tracing::info!("configuration reloaded");
+        replacement.seed(batch, Some(&before), self.resources.clock.now());
         Ok(())
     }
 }
@@ -445,7 +506,8 @@ async fn maintain(
         } else {
             // Keep garbage collection from removing an alert between put and observe.
             let _mutation = runtime.mutation.lock().await;
-            let pipeline = runtime.pipeline.write().await;
+            let pipelines = runtime.pipelines.write().await;
+            let pipeline = pipelines.incoming();
             if *stopping.borrow() {
                 break;
             }
@@ -453,7 +515,7 @@ async fn maintain(
             pipeline.suppression.inhibitor.remove(&removed);
             let existing = resources.alerts.fingerprints();
             pipeline.dispatcher.retain_routes(&existing);
-            drop(pipeline);
+            drop(pipelines);
             resources.silences.retain_cache(&existing);
         }
     }

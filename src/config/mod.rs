@@ -45,6 +45,7 @@ pub struct Global {
     #[serde(serialize_with = "serialize_duration")]
     pub resolve_timeout: Duration,
     pub max_groups: usize,
+    pub max_reload_buffer_alerts: usize,
     pub max_concurrent_webhooks: usize,
 }
 
@@ -156,6 +157,7 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
         }
     };
     let max_groups = limit("max_groups", 0, 0, usize::MAX);
+    let max_reload_buffer_alerts = limit("max_reload_buffer_alerts", 0, 0, usize::MAX);
     let max_concurrent_webhooks = limit(
         "max_concurrent_webhooks",
         64,
@@ -226,6 +228,7 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
         global: Global {
             resolve_timeout,
             max_groups,
+            max_reload_buffer_alerts,
             max_concurrent_webhooks,
         },
         route: route.expect("validated configuration has a root route"),

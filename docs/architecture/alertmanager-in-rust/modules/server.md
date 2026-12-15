@@ -69,7 +69,7 @@ impl App {
 
 ### Ingestion
 
-The lifecycle lock serializes reload and shutdown. A mutation lock orders ingestion, collection of expired alerts and pipeline handoff. Persistent purge uses the store writer independently. The publication lock protects snapshots during batch publication and the final pipeline swap. Reads remain available while old HTTP requests drain. The pipeline computes a routing plan for each distinct fingerprint and checks group capacity before writing any alerts. It keeps the latest revision per fingerprint, observes all sources for inhibition, then publishes the batch to the dispatcher. The API reuses these routes until garbage collection or reload. At capacity, ingestion can discard an already settled resolution before retrying admission. Unknown resolutions still require capacity.
+The lifecycle lock serializes reload and shutdown. A mutation lock orders ingestion, collection of expired alerts and pipeline handoff. Persistent purge uses the store writer independently. The publication lock protects snapshots during batch publication and both reload transitions. Reload releases the mutation and publication locks while old HTTP requests drain. The pipeline computes a routing plan for each distinct fingerprint and checks group capacity before writing any alerts. It keeps the latest revision per fingerprint, observes all sources for inhibition, then publishes the batch to the dispatcher. The API reuses these routes until garbage collection or reload. At capacity, ingestion can discard an already settled resolution before retrying admission. Unknown resolutions still require capacity.
 
 ### Reload
 
@@ -82,18 +82,25 @@ sequenceDiagram
   participant N as New pipeline
   R->>R: load and check file
   R->>N: build
-  R->>R: pause mutations, keep old pipeline readable
-  R->>O: stop, up to 5 s grace
-  O-->>R: pending membership and deadlines by group
-  R->>N: add alerts
-  R->>R: swap under publication lock, resume mutations
+  R->>N: check capacity and seed groups without timers
+  R->>O: stop starting deliveries
+  R->>N: switch ingestion and API reads to staged groups
+  par During drain
+    O-->>R: finish deliveries within 5 s and return pending members and deadlines
+  and
+    N->>N: accept and merge alert updates
+  end
+  R->>N: reconcile inherited revisions and start timers
 ```
 
 - Everything that can fail, including the creation of the HTTP clients, happens before the old pipeline is stopped. A failure to create a client is reported as a `Problem` of its webhook. If anything fails, the old pipeline continues, the problems are logged, and the metric for the last reload is set to 0.
 - The new pipeline gets all firing alerts from the alert store, plus the alerts that the old groups still held. The second part has resolved alerts whose notification is still pending. If an alert is in both, the higher `revision` is used.
 - For the same group and receiver, the dispatcher preserves the running interval deadline when the interval is unchanged. During the initial wait it takes the earlier of the saved and fresh deadlines. Repeated reloads cannot indefinitely delay the first delivery. The server rejects a reload if the new group limit cannot accommodate existing alerts.
 - Preflight and handoff count an ended alert only in groups that still hold it. A grace interruption makes the group due immediately. Added delivery targets trigger an early evaluation and existing integrations keep their history. The inhibitor only receives live sources.
-- Shutdown prevents an in-progress reload from publishing a new pipeline after drain.
+- During drain, incoming requests use the replacement's defaults, routes, inhibition rules and group limit. The HTTP API shows these changes immediately. The Rust `App::pipeline()` accessor still returns the active delivery pipeline until activation.
+- The replacement's `global.max_reload_buffer_alerts` caps distinct submitted fingerprints during the drain. Inherited alerts take no slots until resubmitted. When full, the server still accepts updates for already buffered fingerprints. A batch exceeding either limit returns HTTP 503 before changing the alert store, route cache, or buffer. The buffer count resets after each drain.
+- The replacement keeps the latest revision per fingerprint in its groups. After drain, it drops inherited resolutions that the old pipeline finished. Newer revisions survive this check because the old pipeline never saw them. The new timers cannot send while old deliveries are still running.
+- Shutdown during drain prevents activation. Buffered alerts are volatile, like other in-memory alerts.
 - Flags cannot be reloaded.
 
 ### Periodic work

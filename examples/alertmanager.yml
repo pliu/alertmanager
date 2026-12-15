@@ -1,6 +1,7 @@
 global:
   resolve_timeout: 5m
   max_groups: 10000
+  max_reload_buffer_alerts: 10000
   max_concurrent_webhooks: 64
 
 route:

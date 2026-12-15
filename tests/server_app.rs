@@ -308,6 +308,127 @@ async fn reload_reports_client_creation_failure_at_named_webhook() {
 }
 
 #[tokio::test]
+async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits() {
+    let gate = Arc::new(Notify::new());
+    let mut server = TestApp::start_with_delivery_gate(Some(gate.clone())).await;
+    let http = HttpServer::start(server::routes(server.app.clone())).await;
+    let original = server.app.pipeline().await;
+    server.app.ingest(vec![firing_alert("A")]).await.unwrap();
+    assert_eq!(
+        server.deliver().await["alerts"][0]["labels"]["alertname"],
+        "A"
+    );
+
+    std::fs::write(
+        &server.config_file,
+        format!(
+            "global:\n  max_groups: 2\n  max_reload_buffer_alerts: 1\n  resolve_timeout: 2m\n{}",
+            yaml(&server.webhook.url)
+        ),
+    )
+    .unwrap();
+    let app = server.app.clone();
+    let reload = tokio::spawn(async move { app.reload().await });
+    timeout(TEST_TIMEOUT, async {
+        while !original.is_draining() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // A response must arrive while A still owns the delivery gate.
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let url = format!("{}/api/v2/alerts", http.url);
+    let input = |name: &str, value: &str| {
+        serde_json::json!({
+            "labels": {"alertname": name}, "annotations": {"value": value}
+        })
+    };
+    let submit = |items: &[Value]| client.post(&url).json(items).send();
+    let mut extra = input("B", "extra");
+    extra["labels"]["instance"] = "another".into();
+    // These two fingerprints fit in one group. Reject both without consuming a slot.
+    let rejected = submit(&[extra.clone(), input("B", "other")]).await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        rejected.json::<String>().await.unwrap(),
+        "global.max_reload_buffer_alerts exceeded"
+    );
+    assert_eq!(server.app.alerts().fingerprints().len(), 1);
+
+    for items in [
+        vec![input("B", "first"), input("B", "initial")],
+        vec![input("B", "latest")],
+    ] {
+        assert_eq!(submit(&items).await.unwrap().status(), StatusCode::OK);
+    }
+    // Check both independent limits and atomic rejection of a mixed batch.
+    for (other, key) in [
+        (extra.clone(), "max_reload_buffer_alerts"),
+        (input("C", "extra"), "max_groups"),
+    ] {
+        let rejected = submit(&[input("B", "rejected"), other]).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            rejected.json::<String>().await.unwrap(),
+            format!("global.{key} exceeded")
+        );
+    }
+    let alerts = client
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert_eq!(alerts.len(), 2);
+    let b = alerts
+        .iter()
+        .find(|a| a["labels"]["alertname"] == "B")
+        .unwrap();
+    assert_eq!(b["annotations"]["value"], "latest");
+    let timestamp = |name: &str| DateTime::parse_from_rfc3339(b[name].as_str().unwrap()).unwrap();
+    assert_eq!(
+        timestamp("endsAt") - timestamp("updatedAt"),
+        TimeDelta::minutes(2)
+    );
+    let groups = client
+        .get(format!("{url}/groups"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(original.group_count(), 1);
+    assert!(
+        timeout(Duration::from_millis(50), server.deliveries.recv())
+            .await
+            .is_err()
+    );
+    assert!(!reload.is_finished());
+
+    gate.notify_one();
+    reload.await.unwrap().unwrap();
+    let body = server.deliver().await;
+    assert_eq!(body["alerts"][0]["labels"]["alertname"], "B");
+    assert_eq!(body["alerts"][0]["annotations"]["value"], "latest");
+    gate.notify_one();
+    // The buffer limit applies only during drain.
+    assert_eq!(submit(&[extra]).await.unwrap().status(), StatusCode::OK);
+    server.app.shutdown().await;
+    assert!(server.deliveries.try_recv().is_err());
+    assert_eq!(server.app.store().snapshot().len(), 2);
+}
+
+#[tokio::test]
 async fn disconnected_reload_finishes_after_old_flush() {
     let gate = Arc::new(Notify::new());
     let mut server = TestApp::start_with_delivery_gate(Some(gate.clone())).await;

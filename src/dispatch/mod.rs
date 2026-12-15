@@ -23,7 +23,7 @@ pub struct Dispatcher {
     router: Arc<Router>,
     routes: std::sync::RwLock<HashMap<Fingerprint, Arc<Matches>>>,
     state: Arc<DispatchState>,
-    shutdown: watch::Sender<Shutdown>,
+    mode: watch::Sender<DispatchMode>,
 }
 
 pub struct GroupView {
@@ -96,7 +96,8 @@ pub struct FlushError {
 }
 
 #[derive(Clone, Copy)]
-enum Shutdown {
+enum DispatchMode {
+    Buffering { inherited_through: u64 },
     Running,
     Stopping { deadline: Option<Instant> },
 }
@@ -135,6 +136,15 @@ struct Group {
     alerts: Alerts,
 }
 
+impl Group {
+    fn overdue(&self, alert: &Alert, now: DateTime<Utc>) -> bool {
+        alert.is_firing(now)
+            && (now - alert.starts_at)
+                .to_std()
+                .is_ok_and(|age| age > self.route.group_wait)
+    }
+}
+
 struct DispatchState {
     groups: Mutex<BTreeMap<String, Group>>,
     notifier: Arc<dyn Flusher>,
@@ -151,79 +161,119 @@ impl Dispatcher {
                 notifier,
                 clock,
             }),
-            shutdown: watch::Sender::new(Shutdown::Running),
+            mode: watch::Sender::new(DispatchMode::Running),
         }
     }
 
     pub fn insert(&self, alert: Arc<Alert>) {
-        self.publish(self.route([alert]), None);
+        self.publish(self.route([alert]));
     }
 
-    pub(crate) fn publish(&self, batch: Batch<Arc<Alert>>, deadlines: Option<&Deadlines>) {
-        // The oldest firing member determines whether a new group has waited
-        // long enough. Publish the entire batch before a timer can read it.
+    /// Before the replacement is exposed to writers, populate its groups
+    /// without starting timers. New submissions use these same groups.
+    pub(crate) fn stage(&self, batch: Batch<Arc<Alert>>, pending: &Deadlines) {
+        // AlertStore assigns strictly increasing revisions. Record the latest
+        // revision this replacement could have inherited from the old pipeline.
+        let inherited_through = batch
+            .alerts()
+            .map(|alert| alert.revision)
+            .max()
+            .unwrap_or(0);
+        self.mode
+            .send_replace(DispatchMode::Buffering { inherited_through });
+        self.enqueue(batch, Some(pending));
+    }
+
+    pub(crate) fn publish(&self, batch: Batch<Arc<Alert>>) {
+        self.enqueue(batch, None);
+    }
+
+    fn enqueue(&self, batch: Batch<Arc<Alert>>, pending: Option<&Deadlines>) {
         let now = self.state.clock.now();
         let mut groups = self.state.groups();
-        if self.is_draining() {
-            return;
-        }
+        let running = match *self.mode.borrow() {
+            DispatchMode::Stopping { .. } => return,
+            DispatchMode::Buffering { .. } => false,
+            DispatchMode::Running => true,
+        };
         for (alert, matches) in batch.0 {
             for target in &matches.targets {
-                if !Self::eligible(target, &alert, now, deadlines) {
+                if !Self::eligible(target, &alert, now, pending) {
                     continue;
                 }
-                let route = &target.route;
                 let group = groups.entry(target.key.clone()).or_insert_with(|| {
-                    let saved = deadlines
-                        .and_then(|d| d.get(&target.key))
-                        .filter(|d| d.receiver == route.receiver);
-                    let (first, next_flush) = match saved {
-                        Some(d) if !d.first && d.interval == route.group_interval => {
-                            (false, d.next)
-                        }
-                        _ => {
-                            let fresh = Instant::now().checked_add(route.group_wait);
-                            (
-                                true,
-                                fresh.into_iter().chain(saved.and_then(|d| d.next)).min(),
-                            )
-                        }
-                    };
-                    let wake = Arc::new(Notify::new());
-                    if saved.is_some_and(|d| d.expedite) {
-                        wake.notify_one();
-                    }
-                    tokio::spawn(Arc::clone(&self.state).run_group(
-                        self.shutdown.subscribe(),
-                        target.key.clone(),
-                        next_flush,
-                        wake.clone(),
-                    ));
-                    Group {
-                        wake,
-                        first,
-                        next_flush,
+                    let group = Group {
+                        wake: Arc::new(Notify::new()),
+                        first: true,
+                        next_flush: Instant::now().checked_add(target.route.group_wait),
                         labels: target.labels.clone(),
-                        route: route.clone(),
+                        route: target.route.clone(),
                         alerts: BTreeMap::new(),
+                    };
+                    if running {
+                        self.start_group(&target.key, &group);
                     }
+                    group
                 });
                 keep_latest(&mut group.alerts, alert.clone());
-                if group.first
-                    && alert.is_firing(now)
-                    && (now - alert.starts_at)
-                        .to_std()
-                        .is_ok_and(|age| age > route.group_wait)
-                {
-                    // Notify retains the wakeup even before the task starts polling.
+                if running && group.first && group.overdue(&alert, now) {
                     group.wake.notify_one();
                 }
             }
         }
     }
 
+    fn start_group(&self, key: &str, group: &Group) {
+        tokio::spawn(Arc::clone(&self.state).run_group(
+            self.mode.subscribe(),
+            key.to_owned(),
+            group.next_flush,
+            group.wake.clone(),
+        ));
+    }
+
+    /// Reconcile only inherited revisions with the old dispatcher's final
+    /// snapshot. It never saw submissions accepted after preflight.
+    pub(crate) fn activate(&self, deadlines: &Deadlines) {
+        let mut groups = self.state.groups();
+        let now = self.state.clock.now();
+        let DispatchMode::Buffering { inherited_through } =
+            self.mode.send_replace(DispatchMode::Running)
+        else {
+            unreachable!("only staged dispatchers can be activated");
+        };
+        groups.retain(|key, group| {
+            let saved = deadlines
+                .get(key)
+                .filter(|d| d.receiver == group.route.receiver);
+            group.alerts.retain(|fp, alert| {
+                alert.revision > inherited_through
+                    || alert.is_firing(now)
+                    || saved.is_some_and(|d| d.members.contains(fp))
+            });
+            if group.alerts.is_empty() {
+                return false;
+            }
+            if let Some(d) = saved {
+                if !d.first && d.interval == group.route.group_interval {
+                    group.first = false;
+                    group.next_flush = d.next;
+                } else {
+                    group.next_flush = group.next_flush.into_iter().chain(d.next).min();
+                }
+            }
+            if saved.is_some_and(|d| d.expedite)
+                || (group.first && group.alerts.values().any(|a| group.overdue(a, now)))
+            {
+                group.wake.notify_one();
+            }
+            self.start_group(key, group);
+            true
+        });
+    }
+
     pub(crate) fn is_draining(&self) -> bool {
-        !matches!(*self.shutdown.borrow(), Shutdown::Running)
+        matches!(*self.mode.borrow(), DispatchMode::Stopping { .. })
     }
 
     pub fn groups(&self) -> Vec<GroupView> {
@@ -252,16 +302,22 @@ impl Dispatcher {
     }
 
     pub(crate) async fn drain(&self, grace: Duration) -> (Vec<Arc<Alert>>, Deadlines) {
-        {
-            let _groups = self.state.groups();
-            if !self.is_draining() {
-                self.shutdown.send_replace(Shutdown::Stopping {
-                    deadline: Instant::now().checked_add(grace),
-                });
-            }
+        self.begin_drain(grace);
+        self.finish_drain().await
+    }
+
+    pub(crate) fn begin_drain(&self, grace: Duration) {
+        let _groups = self.state.groups();
+        if !self.is_draining() {
+            self.mode.send_replace(DispatchMode::Stopping {
+                deadline: Instant::now().checked_add(grace),
+            });
         }
+    }
+
+    pub(crate) async fn finish_drain(&self) -> (Vec<Arc<Alert>>, Deadlines) {
         // Each group task holds a receiver until it ends.
-        self.shutdown.closed().await;
+        self.mode.closed().await;
         self.snapshot()
     }
 
@@ -296,7 +352,7 @@ impl DispatchState {
 
     async fn run_group(
         self: Arc<Self>,
-        mut shutdown: watch::Receiver<Shutdown>,
+        mut shutdown: watch::Receiver<DispatchMode>,
         key: String,
         mut next_flush: Option<Instant>,
         wake: Arc<Notify>,
@@ -313,7 +369,7 @@ impl DispatchState {
             let (started_at, mut flush, first) = {
                 let mut groups = self.groups();
                 // Share the lock with stop so a flush can only start while running.
-                if !matches!(*shutdown.borrow(), Shutdown::Running) {
+                if !matches!(*shutdown.borrow(), DispatchMode::Running) {
                     return;
                 }
                 let group = groups.get_mut(&key).expect("active group");
@@ -371,7 +427,7 @@ impl DispatchState {
         &self,
         flush: Flush,
         deadline: Option<Instant>,
-        shutdown: &mut watch::Receiver<Shutdown>,
+        shutdown: &mut watch::Receiver<DispatchMode>,
     ) -> FlushResult {
         let key = flush.group_key.clone();
         let notifier = Arc::clone(&self.notifier);
@@ -389,7 +445,7 @@ impl DispatchState {
             }
         });
         let grace_over = async {
-            if let Some(Shutdown::Stopping { deadline }) = stopping(shutdown).await {
+            if let Some(DispatchMode::Stopping { deadline }) = stopping(shutdown).await {
                 wait_until(deadline).await;
             }
         };
@@ -427,9 +483,9 @@ impl DispatchState {
     }
 }
 
-async fn stopping(shutdown: &mut watch::Receiver<Shutdown>) -> Option<Shutdown> {
+async fn stopping(shutdown: &mut watch::Receiver<DispatchMode>) -> Option<DispatchMode> {
     shutdown
-        .wait_for(|state| matches!(state, Shutdown::Stopping { .. }))
+        .wait_for(|state| matches!(state, DispatchMode::Stopping { .. }))
         .await
         .ok()
         .map(|state| *state)

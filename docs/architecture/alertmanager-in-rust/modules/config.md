@@ -14,6 +14,7 @@ pub fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError>;
 pub struct Global {
     pub resolve_timeout: Duration,
     pub max_groups: usize,
+    pub max_reload_buffer_alerts: usize,
     pub max_concurrent_webhooks: usize,
 }
 pub struct Config {
@@ -62,6 +63,7 @@ pub struct Problem { pub path: String, pub message: String }
 global:
   resolve_timeout: 5m          # for alerts sent without an end time
   max_groups: 0               # 0 allows unlimited live groups
+  max_reload_buffer_alerts: 0 # 0 allows unlimited distinct submissions during drain
   max_concurrent_webhooks: 64 # active attempts across all receivers
 
 route:                         # required
@@ -125,7 +127,7 @@ Unknown keys and duplicate YAML keys are errors. After the file has the right st
 - a selector that does not compile; the message includes the selector's own position
 - a reference to an undefined receiver or time interval; a duplicate receiver, rule or interval name; an empty name
 - `group_by` with `...` together with other names, or with a duplicate
-- a negative `max_groups` or a `max_concurrent_webhooks` outside the positive range supported by Tokio semaphores
+- a negative `max_groups` or `max_reload_buffer_alerts`, or a `max_concurrent_webhooks` outside the positive range supported by Tokio semaphores
 - `group_interval`, `repeat_interval`, `resolve_timeout` or webhook `timeout` of zero (`group_wait` may be zero)
 - a URL that is not absolute `http` or `https`
 - invalid combinations, as noted in the example

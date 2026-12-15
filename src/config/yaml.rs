@@ -25,6 +25,7 @@ const DOCUMENT: Shape = Map(&[
         Map(&[
             ("resolve_timeout", Duration),
             ("max_groups", Unsigned),
+            ("max_reload_buffer_alerts", Unsigned),
             ("max_concurrent_webhooks", Unsigned),
         ]),
     ),

@@ -441,7 +441,8 @@ async fn repeated_reloads_cannot_postpone_first_notification() {
         assert!(flushes.try_recv().is_err());
         let (alerts, deadlines) = dispatcher.drain(Duration::ZERO).await;
         (dispatcher, _, flushes) = scripted(route(10, 20), []);
-        dispatcher.publish(dispatcher.route(alerts), Some(&deadlines));
+        dispatcher.stage(dispatcher.route(alerts), &deadlines);
+        dispatcher.activate(&deadlines);
     }
     let flush = flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(10));
@@ -454,7 +455,7 @@ async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
     let start = Instant::now();
     let (dispatcher, _, mut flushes) = scripted(route(5, 20), []);
     let alerts = vec![alert("fresh", 1, 0, 100), alert("old", 2, -60, 1)];
-    dispatcher.publish(dispatcher.route(alerts), None);
+    dispatcher.publish(dispatcher.route(alerts));
     let initial = flushes.recv().await.unwrap();
     assert_eq!(initial.now, at(0));
     assert_eq!(initial.alerts.len(), 2);
@@ -462,7 +463,8 @@ async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
     tick(2).await;
     let (pending, deadlines) = dispatcher.drain(seconds(1)).await;
     let (next, _, mut flushes) = scripted(route(5, 20), []);
-    next.publish(next.route(pending), Some(&deadlines));
+    next.stage(next.route(pending), &deadlines);
+    next.activate(&deadlines);
     let _ = flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(20));
     next.stop(Duration::ZERO).await;
@@ -490,9 +492,43 @@ async fn reload_retries_an_interrupted_flush_immediately() {
     flushes.recv().await.unwrap();
     let (pending, deadlines) = dispatcher.drain(seconds(5)).await;
     let (next, _, mut flushes) = scripted(route(0, 300), []);
-    next.publish(next.route(pending), Some(&deadlines));
+    next.stage(next.route(pending), &deadlines);
+    next.activate(&deadlines);
     flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(5));
+    next.stop(Duration::ZERO).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
+    let (old, _, mut sent) = scripted(route(0, 30), [Step::SuccessAfter(3)]);
+    old.publish(old.route([alert("done", 1, -5, 0), alert("updated", 2, -5, 0)]));
+    sent.recv().await.unwrap();
+    let (held, before) = old.snapshot();
+    let (next, _, mut flushes) = scripted(route(0, 30), []);
+    next.stage(next.route(held), &before);
+    next.insert(alert("updated", 3, -5, 0));
+    next.insert(alert("new", 4, -5, 0));
+    let (_, after) = old.drain(seconds(5)).await;
+    assert!(after.is_empty());
+    assert!(flushes.try_recv().is_err());
+    next.activate(&after);
+    let sent = flushes.recv().await.unwrap();
+    let revisions: BTreeSet<_> = sent.alerts.iter().map(|a| a.revision).collect();
+    assert_eq!(revisions, BTreeSet::from([3, 4]));
+    next.stop(Duration::ZERO).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn buffered_group_wait_starts_at_ingestion_and_elapsed_wait_fires_on_activation() {
+    let (next, _, mut flushes) = scripted(route(3, 30), []);
+    next.stage(next.route(Vec::<Arc<Alert>>::new()), &Deadlines::new());
+    tick(1).await;
+    next.insert(alert("fresh", 1, 1, 90));
+    tick(5).await;
+    assert!(flushes.try_recv().is_err());
+    next.activate(&Deadlines::new());
+    assert_eq!(flushes.recv().await.unwrap().now, at(6));
     next.stop(Duration::ZERO).await;
 }
 

@@ -66,7 +66,7 @@ async fn read_json_body(request: Request) -> Result<Bytes, ApiError> {
 }
 
 async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
-    let pipeline = app.pipeline().await;
+    let pipeline = app.read_pipeline(Arc::clone).await;
     Json(
         pipeline
             .config
@@ -79,7 +79,7 @@ async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
 }
 
 async fn status(State(app): State<Arc<App>>) -> Json<Value> {
-    let pipeline = app.pipeline().await;
+    let pipeline = app.read_pipeline(Arc::clone).await;
     Json(json!({
         "cluster": { "status": "disabled" },
         "versionInfo": {
