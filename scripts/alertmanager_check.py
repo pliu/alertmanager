@@ -57,14 +57,20 @@ class WebhookServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
-def webhook_handler(deliveries):
+def webhook_handler(deliveries, gate):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             received = monotonic()
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            event = (received, self.path, payload)
+            held = gate is not None and payload["groupKey"].startswith("team/t0/")
+            if held:
+                deliveries.put(event)
+                gate.wait(TIMEOUT)
             self.send_response(204)
             self.end_headers()
-            deliveries.put((received, self.path, payload))
+            if not held:
+                deliveries.put(event)
 
         def log_message(self, *_args):
             pass
@@ -114,19 +120,39 @@ def config(webhook, upstream, *, group_wait="150ms", repeat="1h", benchmark=Fals
     return result
 
 
+def write_config(path, webhook, upstream, *, teams=None, dense=False, **settings):
+    general = config(webhook, upstream, **settings)
+    if not upstream:
+        general["teams_dir"] = "teams"
+        branches = general["route"].pop("routes", [{"selector": "true", "receiver": "default"}])
+        for branch in branches:
+            branch["receiver"] = "shared/" + branch["receiver"]
+        if teams:
+            general.setdefault("global", {})["max_groups"] = teams
+            general["route"]["group_interval"] = "1h"
+        for i in range(teams or 1):
+            folder = path.parent / "teams" / f"t{i}"
+            folder.mkdir(parents=True)
+            if teams:
+                # Keep predicate cost and submitted labels constant across modes.
+                branches = [{"selector": f'labels.team == "t{0 if dense else i}"',
+                             "receiver": "shared/default"}]
+            (folder / "alertmanager.yml").write_text(
+                json.dumps({"route": {"routes": branches}}), encoding="utf-8")
+    path.write_text(json.dumps(general), encoding="utf-8")
+
+
 @contextmanager
-def server(binary, upstream, *, memory=None, **settings):
+def server(binary, upstream, *, memory=None, gate=None, **settings):
     deliveries = Queue()
     with tempfile.TemporaryDirectory(prefix="alertmanager-check-") as folder, \
-            WebhookServer(("127.0.0.1", 0), webhook_handler(deliveries)) as hook:
+            WebhookServer(("127.0.0.1", 0), webhook_handler(deliveries, gate)) as hook:
         hook_thread = Thread(target=hook.serve_forever, kwargs={"poll_interval": 0.05})
         hook_thread.start()
         try:
             root = Path(folder)
             settings_file = root / "alertmanager.yml"
-            settings_file.write_text(json.dumps(config(
-                f"http://127.0.0.1:{hook.server_port}", upstream, **settings
-            )), encoding="utf-8")
+            write_config(settings_file, f"http://127.0.0.1:{hook.server_port}", upstream, **settings)
             # Upstream's log can display the configured address (port zero).
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -157,12 +183,14 @@ def server(binary, upstream, *, memory=None, **settings):
                         raise RuntimeError("server did not become ready")
                     if memory is not None:
                         memory["ready_rss_mib"] = resident_mib(child.pid)
-                    yield port, deliveries
+                    yield port, deliveries, child.pid, settings_file
                     if memory is not None:
                         memory["after_delivery_rss_mib"] = resident_mib(child.pid)
                 except Exception as error:
                     raise RuntimeError(f"{binary}: {error}\n{log.read_text()[-4000:]}") from error
                 finally:
+                    if gate is not None:
+                        gate.set()
                     stop_server(child, memory)
         finally:
             hook.shutdown()
@@ -237,7 +265,7 @@ def submit(connection, alerts):
 def expect_phase(deliveries, expected, alert_status, since, min_delay=0):
     events = {}
     for received, path, body in collect(deliveries, len(expected)):
-        receiver = body["receiver"]
+        receiver = body["receiver"].removeprefix("shared/")
         if path != f"/{receiver}" or receiver not in expected or receiver in events:
             raise RuntimeError(f"unexpected webhook receiver: {path} / {receiver}")
         alerts = body["alerts"]
@@ -254,7 +282,7 @@ def expect_phase(deliveries, expected, alert_status, since, min_delay=0):
 
 
 def scenario(binary, upstream, end):
-    with server(binary, upstream, repeat="800ms") as (port, deliveries), \
+    with server(binary, upstream, repeat="800ms") as (port, deliveries, _, _), \
             closing(HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)) as connection:
         matcher = (
             {"matchers": [{"name": "instance", "value": "silenced",
@@ -306,6 +334,8 @@ def scenario(binary, upstream, end):
         phases = {"firing": firing, "repeat": repeat, "release": release, "resolved": resolution}
         for phase, events in phases.items():
             for receiver, (_, body) in events.items():
+                if body["receiver"] != (receiver if upstream else "shared/" + receiver):
+                    raise RuntimeError(f"unexpected qualified receiver: {body['receiver']}")
                 if body["groupKey"] != firing[receiver][1]["groupKey"]:
                     raise RuntimeError(f"{phase} changed the group key for {receiver}")
                 for item in body["alerts"]:
@@ -327,6 +357,7 @@ def webhook_contract(body):
     fields = ("version", "status", "receiver", "groupLabels", "commonLabels",
               "commonAnnotations", "truncatedAlerts")
     result = {field: body[field] for field in fields}
+    result["receiver"] = body["receiver"].removeprefix("shared/")
     result["alerts"] = []
     for item in sorted(body["alerts"], key=lambda item: item["labels"]["instance"]):
         fields = ("status", "labels", "annotations", "generatorURL", "fingerprint")
@@ -415,7 +446,7 @@ def percentiles(samples):
 def benchmark(binary, upstream, args):
     memory = {} if sys.platform in ("darwin", "linux") else None
     with server(binary, upstream, memory=memory, group_wait="100ms",
-                benchmark=True) as (port, deliveries):
+                benchmark=True) as (port, deliveries, _, _):
         load(port, deliveries, args.workers, args.batch_size, args.workers, "warmup")
         ingest, webhook, first_sent, last_ack, last_received = load(
             port, deliveries, args.batches, args.batch_size, args.workers, "sample"

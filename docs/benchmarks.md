@@ -61,3 +61,38 @@ python3 scripts/alertmanager_check.py bench --upstream "$UPSTREAM" --batches 100
 | 25,000 | Go | 6 | 319,814.80 | 92,979.70 | 0.56 | 123.18 | 223.67 | 236.25 | 130.70 |
 
 </details>
+
+## Team fan-out and reload
+
+Run `python3 -B scripts/team_bench.py` after `cargo build --release --locked --bins`.
+The earlier Go comparison above predates team routing. These measurements use
+the Rust release binary from 8197092 on macOS arm64, one fresh process per row.
+Each POST contains the same 25 distinct instances with one alert name.
+Cold measures the first POST on a warm connection. Refresh is the median of
+ten more POSTs after the recorder receives every initial webhook. Each tree checks one equality. The sparse case
+matches only t0 and the dense case matches every team. Both one-team cases
+therefore exercise the same workload.
+
+| Teams | Matches | Cold ms | Refresh ms | Groups | Calls | Queued | Mean wait ms | RSS before MiB | RSS in drain MiB | Stage ms |
+|---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | one | 0.274 | 0.406 | 1 | 1 | 0 | 0.000 | 15.17 | 15.45 | 3.02 |
+| 1 | all | 0.590 | 0.363 | 1 | 1 | 0 | 0.000 | 14.97 | 15.20 | 3.06 |
+| 10 | one | 0.827 | 0.521 | 1 | 1 | 0 | 0.000 | 15.17 | 15.42 | 6.87 |
+| 10 | all | 1.076 | 0.669 | 10 | 10 | 0 | 0.000 | 16.44 | 16.75 | 2.59 |
+| 100 | one | 0.998 | 0.457 | 1 | 1 | 0 | 0.000 | 15.66 | 16.92 | 14.79 |
+| 100 | all | 2.821 | 0.800 | 100 | 100 | 36 | 4.365 | 23.12 | 26.33 | 11.01 |
+
+Each team can create one group and all groups target the same local webhook.
+The harness checks actual owners and membership. Mean wait divides the queue
+histogram sum by all calls, including immediate acquisitions of the 64 permits.
+The first t0 response stays open through refresh and staging so both pipelines
+are resident for the RSS sample. This occupies one delivery permit and can
+increase queue time and memory. Only waits produce histogram samples. The
+36 queued attempts in the last row waited about 12.1 ms each on average.
+The Go comparison runs the same branches in one Rust team and checks the
+qualified Rust receiver before comparing payloads with Go.
+Stage time includes the HTTP request and polling until the candidate appears in
+status. It excludes the rest of the drain. RSS samples are snapshots. The
+single cold observations, synthetic predicates, loopback receiver and small
+group counts make this a scaling check only. Avoid extrapolating to a memory
+limit for production.
