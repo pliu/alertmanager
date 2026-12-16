@@ -88,3 +88,9 @@ NODE_PATH="$browser/node_modules" node scripts/ui_check.cjs
 See the [architecture overview](docs/architecture/alertmanager-in-rust/overview.md) for module contracts and [upstream comparisons and benchmarks](docs/architecture/alertmanager-in-rust/overview.md#upstream-comparison-and-performance-benchmarks) for the local webhook workload.
 
 [Local benchmark results](docs/benchmarks.md) include all six paired runs at each workload size and the measurement limits.
+
+## License
+
+This project is licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`).
+
+The bundled [HTM](ui/vendor/LICENSE-HTM) and [Preact](ui/vendor/LICENSE-Preact) libraries retain their own licenses.
