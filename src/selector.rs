@@ -40,9 +40,12 @@ const VALUE_OVERHEAD_BYTES: usize = 64;
 
 thread_local! {
     static VALUE_BUDGET: Cell<usize> = const { Cell::new(0) };
+    // Each CEL context takes an Arc. Keep its reference counter local to
+    // the evaluating worker instead of contending on it for every selector.
+    static ENV: Arc<Env> = environment();
 }
 
-static ENV: LazyLock<Arc<Env>> = LazyLock::new(|| {
+fn environment() -> Arc<Env> {
     let mut env = Env::stdlib().with_optional_support(false);
     env.set_options(RuntimeOptions::default().with_max_iterations(10_000));
     env.add_overload(
@@ -82,7 +85,7 @@ static ENV: LazyLock<Arc<Env>> = LazyLock::new(|| {
     )
     .expect("unique global matches overload");
     Arc::new(env)
-});
+}
 
 static REGEX_CACHE: LazyLock<Mutex<LruCache<String, Arc<Regex>>>> =
     LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(1024).unwrap())));
@@ -378,7 +381,7 @@ fn parse(source: &str) -> Result<(IdedExpr, SourceInfo), SelectorError> {
                         let job = queue.lock().unwrap().recv();
                         let Ok((source, reply)) = job else { break };
                         let parsed = std::panic::catch_unwind(|| {
-                            ENV.parser().parse_with_source_info(&source)
+                            ENV.with(|env| env.parser().parse_with_source_info(&source))
                         })
                         .map_err(|_| SelectorError::new("selector parser failed"))
                         .and_then(|r| r.map_err(SelectorError::from_parse_errors));
@@ -409,7 +412,7 @@ fn evaluate(
     // The rewrite may insert a guard at each AST level and around the root.
     let stack_needed = (2 * depth + 3) * EVAL_STACK_PER_LEVEL;
     stacker::maybe_grow(stack_needed, EVAL_STACK_BYTES, || {
-        let mut context = Context::with_env(Arc::clone(&ENV));
+        let mut context = Context::with_env(ENV.with(Arc::clone));
         context.set_variable_resolver(resolver);
         Value::resolve(expression, &context)
     })

@@ -551,3 +551,53 @@ async fn queue_time_is_bounded_and_only_granted_once() {
     slow.measure(sleep(seconds(30))).await;
     assert_eq!(slow.allowance(), seconds(10));
 }
+
+#[tokio::test]
+async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matches() {
+    let (mut dispatcher, _, _) = scripted(route(30, 60), []);
+    let root = route(30, 60);
+    let mut team = route(30, 60);
+    let mut branch = route(30, 60);
+    branch.selector = Some(Selector::compile(r#"labels.alertname.startsWith("match")"#).unwrap());
+    branch.options.group_by = GroupBy::All;
+    team.routes.push(branch);
+    let ids: Vec<_> = (0..16)
+        .map(|n| crate::config::TeamId::parse(&format!("t{n}")).unwrap())
+        .collect();
+    dispatcher.router = Arc::new(Router::from_roots(
+        &root,
+        ids.iter().map(|id| (id, &team)),
+        Default::default(),
+    ));
+
+    let cached = alert("match-cached", 0, 0, 60);
+    let seeded = dispatcher.route([cached.clone()]);
+    dispatcher.cache_routes(&seeded, EPOCH);
+    let mut inputs = vec![(*cached).clone()];
+    // Enough distinct labels to split the uncached work across workers.
+    for n in 1..=513 {
+        let prefix = if n % 2 == 0 { "match" } else { "fallback" };
+        inputs.push((*alert(&format!("{prefix}-{n}"), n, 0, 60)).clone());
+    }
+    let mut duplicate = inputs[2].clone();
+    duplicate.revision = 514;
+    inputs.push(duplicate);
+    let batch = dispatcher.plan(inputs).await.unwrap();
+    assert_eq!(batch.0.len(), 515);
+    assert!(Arc::ptr_eq(&batch.0[0].1, &seeded.0[0].1));
+    assert!(Arc::ptr_eq(&batch.0[2].1, &batch.0[514].1));
+    for (index, (alert, matches)) in batch.0.iter().enumerate() {
+        assert_eq!(alert.revision, index as u64);
+        if index % 2 == 0 {
+            assert_eq!(matches.targets.len(), ids.len());
+            for (id, target) in ids.iter().zip(&matches.targets) {
+                assert_eq!(target.route.team.as_ref(), Some(id));
+                assert_eq!(target.labels["alertname"], alert.labels.get("alertname"));
+            }
+        } else {
+            assert_eq!(matches.targets.len(), 1);
+            assert!(matches.targets[0].route.team.is_none());
+        }
+    }
+    assert_eq!(dispatcher.routes.read().unwrap().len(), 1);
+}

@@ -47,6 +47,8 @@ pub enum IngestError {
     GroupLimit,
     #[error("global.max_reload_buffer_alerts exceeded")]
     ReloadBufferLimit,
+    #[error("route evaluation failed")]
+    Routing,
 }
 use IngestError::ShuttingDown;
 
@@ -104,15 +106,18 @@ impl Pipelines {
     }
 }
 
-// Acquire lifecycle (reload/shutdown), then mutation (live indexes), then
-// pipeline (snapshot/swap). Never hold the publication lock over I/O or drain.
+// Writers enter via lifecycle (reload/shutdown) or registration (ingestion),
+// then generation, admission (ingestion only), and pipelines (snapshot/swap).
+// Only lifecycle spans the old dispatcher's reload drain.
 // A stopping read guard serializes the final synchronous swap with shutdown.
 struct PipelineRuntime {
     config_file: PathBuf,
     resources: Arc<PipelineResources>,
     pipelines: RwLock<Pipelines>,
     lifecycle: Mutex<()>,
-    mutation: Mutex<()>,
+    registration: Mutex<()>,
+    generation: RwLock<()>,
+    admission: Mutex<()>,
     stopping: watch::Sender<bool>,
 }
 
@@ -158,7 +163,10 @@ impl App {
                 rejected_reload: None,
             }),
             lifecycle: Mutex::new(()),
-            mutation: Mutex::new(()),
+            registration: Mutex::new(()),
+            // Bound the number of batches retaining plans while awaiting publication.
+            generation: RwLock::with_max_readers((), 8),
+            admission: Mutex::new(()),
             stopping: watch::Sender::new(false),
         });
         let maintenance = tokio::spawn(maintain(
@@ -220,18 +228,38 @@ impl App {
         if !self.is_ready() {
             return Err(ShuttingDown);
         }
-        // Serialize publication through all three indexes. A group can forget a
-        // resolved revision as soon as it flushes, so per-group checks alone
-        // cannot reject a delayed writer holding an older firing alert.
-        let _mutation = self.runtime.mutation.lock().await;
-        let pipeline = self.read_pipeline(Arc::clone).await;
+        // Let one request at a time queue for a planning slot. Otherwise
+        // readers woken together after a reload could register out of order.
+        let registration = self.runtime.registration.lock().await;
+        // Pin the configuration, including resolve_timeout, through publication.
+        let _generation = self.runtime.generation.read().await;
         if !self.is_ready() {
             return Err(ShuttingDown);
         }
 
+        // Poll the FIFO lock before releasing registration, even at the end
+        // of a Tokio task budget. Planning can then run while admission waits.
+        // Cancellation drops the lock future or guard and frees the next writer.
+        let (_admission, (pipeline, batch)) = tokio::join!(
+            biased;
+            tokio::task::unconstrained(self.runtime.admission.lock()),
+            async {
+                drop(registration);
+                let pipeline = self.read_pipeline(Arc::clone).await;
+                let alerts = prepare(&pipeline.config, self.now());
+                let batch = pipeline.dispatcher.plan(alerts).await;
+                (pipeline, batch)
+            },
+        );
+        let mut batch = batch.map_err(|error| {
+            tracing::error!(%error, "route evaluation failed");
+            IngestError::Routing
+        })?;
+        if !self.is_ready() {
+            return Err(ShuttingDown);
+        }
         let now = self.now();
         let dispatcher = &pipeline.dispatcher;
-        let mut batch = dispatcher.route(prepare(&pipeline.config, now));
         let limit = pipeline.config.global.max_groups;
         if !dispatcher.fits_group_limit(&batch, limit) {
             dispatcher.filter_replays(&mut batch, now, |fp| {
@@ -281,7 +309,7 @@ impl App {
         if let Some(task) = maintenance.as_mut() {
             // Serialize with in-flight ingestion and any reload that already started.
             {
-                let _mutation = self.runtime.mutation.lock().await;
+                let _generation = self.runtime.generation.write().await;
                 self.pipeline().await.dispatcher.stop(SHUTDOWN_GRACE).await;
             }
             if let Err(error) = task.await {
@@ -409,7 +437,7 @@ impl PipelineRuntime {
         .expect("configuration loader panicked")?;
 
         let current = {
-            let _mutation = self.mutation.lock().await;
+            let _generation = self.generation.write().await;
             self.ensure_running()?;
             let current = self.pipelines.read().await.active.clone();
             self.stage(&current, &replacement)?;
@@ -434,7 +462,7 @@ impl PipelineRuntime {
             });
         }
         {
-            let _mutation = self.mutation.lock().await;
+            let _generation = self.generation.write().await;
             let mut pipelines = self.pipelines.write().await;
             pipelines.staged = None;
             let _running = self.ensure_running()?;
@@ -524,7 +552,7 @@ async fn maintain(
             }
         } else {
             // Keep garbage collection from removing an alert between put and observe.
-            let _mutation = runtime.mutation.lock().await;
+            let _generation = runtime.generation.write().await;
             let pipelines = runtime.pipelines.write().await;
             let pipeline = pipelines.incoming();
             if *stopping.borrow() {

@@ -69,7 +69,11 @@ impl App {
 
 ### Ingestion
 
-The lifecycle lock serializes reload and shutdown. A mutation lock orders ingestion, collection of expired alerts and pipeline handoff. Persistent purge uses the store writer independently. The publication lock protects snapshots during batch publication and both reload transitions. Reload releases the mutation and publication locks while old HTTP requests drain. The pipeline computes a routing plan for each distinct fingerprint and checks group capacity before writing any alerts. It keeps the latest revision per fingerprint, observes all sources for inhibition, then publishes the batch to the dispatcher. The API reuses these routes until garbage collection or reload. At capacity, ingestion can discard an already settled resolution before retrying admission. Unknown resolutions still require capacity.
+The lifecycle lock serializes reload and shutdown. Each ingestion request registers in FIFO order and pins the incoming pipeline with a shared generation lock. Registration ends as soon as the request has queued for admission. Up to eight batches can prepare routing plans concurrently, including batches waiting to publish. A later batch can finish evaluating its selectors first, but it must wait its turn to publish. Cancelling a request releases its place.
+
+Only the request at the head of the admission queue checks group capacity, reserves reload buffer slots and publishes to the live indexes. At capacity it can discard an already settled resolution before retrying admission. Unknown resolutions still require capacity. The publication lock keeps snapshots consistent while the pipeline stores the latest revision per fingerprint, observes inhibition sources, updates the route cache and dispatches the batch.
+
+Reload takes the generation lock exclusively for staging and activation. This keeps each batch on the same configuration from timestamp defaults through publication. New submissions during the old dispatcher's drain use the staged pipeline. Garbage collection and shutdown also take the exclusive lock. Persistent purge uses the store writer independently.
 
 ### Reload
 

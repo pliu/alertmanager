@@ -80,6 +80,10 @@ impl Router {
         routes
     }
 
+    pub(super) fn team_count(&self) -> usize {
+        self.teams.len()
+    }
+
     /// Matching routes in tree order. Never empty.
     pub fn find(&self, labels: &LabelSet) -> Vec<Arc<Route>> {
         let mut matches = Vec::new();

@@ -2,8 +2,17 @@
 use super::{Deadlines, Dispatcher, Route, Router};
 use crate::alerts::{Alert, Fingerprint, LabelSet};
 use chrono::{DateTime, Utc};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+// Amortize thread handoff across many team evaluations. Cached alerts do no CEL work.
+const TEAM_CHECKS_PER_JOB: usize = 2048;
+static MAX_JOBS: LazyLock<usize> = LazyLock::new(|| {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+});
 
 #[derive(Clone)]
 pub(super) struct Target {
@@ -44,6 +53,29 @@ impl Matches {
 
 /// Keep the matched routes attached to the exact alerts admitted for publication.
 pub(crate) struct Batch<T>(pub(super) Vec<(T, Arc<Matches>)>);
+
+// Preserve input order, including multiple updates for one fingerprint.
+struct Lookups<T>(Vec<(T, Option<Arc<Matches>>)>);
+
+impl<T: Borrow<Alert>> Lookups<T> {
+    fn finish(self, router: &Router, mut fresh: HashMap<Fingerprint, Arc<Matches>>) -> Batch<T> {
+        Batch(
+            self.0
+                .into_iter()
+                .map(|(alert, cached)| {
+                    let matches = cached.unwrap_or_else(|| {
+                        let labels = &alert.borrow().labels;
+                        fresh
+                            .entry(labels.fingerprint())
+                            .or_insert_with(|| Arc::new(Matches::new(router, labels)))
+                            .clone()
+                    });
+                    (alert, matches)
+                })
+                .collect(),
+        )
+    }
+}
 
 impl Batch<Alert> {
     pub(crate) fn fingerprints(&self) -> impl Iterator<Item = Fingerprint> + '_ {
@@ -185,30 +217,65 @@ impl Dispatcher {
         batch
     }
 
-    pub(crate) fn route<T: std::borrow::Borrow<Alert>>(
-        &self,
-        alerts: impl IntoIterator<Item = T>,
-    ) -> Batch<T> {
+    // Only snapshot cache hits under the lock. Never hold it across CEL work.
+    fn lookups<T: Borrow<Alert>>(&self, alerts: impl IntoIterator<Item = T>) -> Lookups<T> {
         let cached = self.routes.read().unwrap();
-        let mut fresh = HashMap::new();
-        Batch(
+        Lookups(
             alerts
                 .into_iter()
                 .map(|alert| {
-                    let labels = &alert.borrow().labels;
-                    let fp = labels.fingerprint();
-                    let routes = cached
-                        .get(&fp)
-                        .unwrap_or_else(|| {
-                            fresh
-                                .entry(fp)
-                                .or_insert_with(|| Arc::new(Matches::new(&self.router, labels)))
-                        })
-                        .clone();
-                    (alert, routes)
+                    let hit = cached.get(&alert.borrow().labels.fingerprint()).cloned();
+                    (alert, hit)
                 })
                 .collect(),
         )
+    }
+
+    pub(crate) fn route<T: Borrow<Alert>>(&self, alerts: impl IntoIterator<Item = T>) -> Batch<T> {
+        self.lookups(alerts).finish(&self.router, HashMap::new())
+    }
+
+    pub(crate) async fn plan(
+        &self,
+        alerts: Vec<Alert>,
+    ) -> Result<Batch<Alert>, tokio::task::JoinError> {
+        let teams = self.router.team_count();
+        if alerts.len().saturating_mul(teams) < 2 * TEAM_CHECKS_PER_JOB {
+            return Ok(self.route(alerts));
+        }
+        let lookups = self.lookups(alerts);
+        let mut seen = HashSet::new();
+        let missing: Vec<_> = lookups
+            .0
+            .iter()
+            .filter(|(alert, hit)| hit.is_none() && seen.insert(alert.labels.fingerprint()))
+            .map(|(alert, _)| alert.labels.clone())
+            .collect();
+        let work = missing.len().saturating_mul(teams);
+        let jobs = (work / TEAM_CHECKS_PER_JOB)
+            .min(missing.len())
+            .min(*MAX_JOBS);
+        if jobs < 2 {
+            return Ok(lookups.finish(&self.router, HashMap::new()));
+        }
+
+        let chunks = missing.chunks(missing.len().div_ceil(jobs)).map(|chunk| {
+            let router = self.router.clone();
+            let labels = chunk.to_vec();
+            crate::blocking::offload(move || {
+                labels
+                    .into_iter()
+                    .map(|labels| {
+                        (
+                            labels.fingerprint(),
+                            Arc::new(Matches::new(&router, &labels)),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
+        let results = futures_util::future::try_join_all(chunks).await?;
+        Ok(lookups.finish(&self.router, results.into_iter().flatten().collect()))
     }
 
     // Writers are serialized by the pipeline. Timers can only remove groups

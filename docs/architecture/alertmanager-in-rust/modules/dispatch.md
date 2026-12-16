@@ -72,6 +72,14 @@ Evaluate every team in ID order. If no tree matches, use the general fallback on
 
 A selector that fails at runtime does not match.
 
+### Routing plans and caching
+
+Each dispatcher keeps an in-memory map from the fingerprint of the complete label set to the matching routes, grouping labels, group keys and unique receiver names. Changing annotations or timestamps alone reuses the plan. Suppression and delivery decisions still use current state.
+
+The dispatcher snapshots cached matches under a read lock and releases it before evaluating selectors. Each distinct missing fingerprint is evaluated once per batch. Large batches split those fingerprints across bounded workers. A worker traverses the trees in configuration order for each alert, so sibling stopping rules and the general fallback are unchanged. The dispatcher reassembles the results in input order, including repeated updates to one alert.
+
+Only admitted firing alerts populate the cache. Cleanup removes entries for alerts that leave the store. A reload builds a separate cache by routing the live alerts through the replacement configuration. A failed reload leaves the current cache intact. The cache is never written to disk.
+
 ### Route and group keys
 
 The key of a group identifies it in the notification log, so it must be the same after a restart.

@@ -514,3 +514,85 @@ async fn staged_multi_team_match_consumes_one_buffer_slot() {
     assert_eq!(app.alerts().fingerprints().len(), 1);
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn concurrent_plans_publish_in_order_and_compete_for_the_last_group_slot() {
+    let (app, router) = common::app_and_router(
+        "global: {max_groups: 1}\nroute: {name: fallback, receiver: test, group_by: [alertname], group_wait: 1h}\nreceivers: [{name: test}]",
+        "route: {name: root, routes: [{name: main, selector: 'int(labels.alertname) > 0', receiver: shared/test}]}",
+        Arc::new(Store::in_memory()),
+    );
+    let post = |name, version| {
+        Box::pin(request(
+            &router,
+            Method::POST,
+            "/api/v2/alerts",
+            Some("application/json"),
+            serde_json::json!([{"labels":{"alertname":name}, "annotations":{"version":version}}])
+                .to_string(),
+        ))
+    };
+    let handoff = app.runtime.generation.write().await;
+    let gate = app.runtime.admission.lock().await;
+    let mut cancelled = post("cancelled", "0");
+    let mut first = post("one", "1");
+    let mut second = post("one", "2");
+    let mut other = post("other", "3");
+    for request in [&mut cancelled, &mut first, &mut second, &mut other] {
+        assert!(futures_util::poll!(request).is_pending());
+    }
+    // A reload can wake several waiting requests together. Resume them
+    // out of order, then let them all finish planning.
+    drop(handoff);
+    assert!(futures_util::poll!(&mut second).is_pending());
+    for request in [&mut cancelled, &mut first, &mut second, &mut other] {
+        assert!(futures_util::poll!(request).is_pending());
+    }
+    // Every nonnumeric name causes a CEL evaluation error and takes the
+    // fallback. All four have routed despite admission still being blocked.
+    let metrics = Scrape::get(&router).await;
+    assert_eq!(
+        metrics.samples[r#"selector_errors_total{kind="route"}"#],
+        4.0
+    );
+    assert!(app.alerts().fingerprints().is_empty());
+    assert!(app.runtime.generation.try_write().is_err());
+
+    drop(cancelled);
+    drop(gate);
+    // Poll in reverse order. Only the first writer may publish.
+    assert!(futures_util::poll!(&mut other).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    empty_ok(first.await).await;
+    empty_ok(second.await).await;
+    assert_eq!(other.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let groups = app.pipeline().await.groups();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].alerts[0].annotations["version"], "2");
+    assert_eq!(groups[0].alerts[0].revision, 2);
+    assert_eq!(app.alerts().fingerprints().len(), 1);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_rejects_a_planned_batch_before_publication() {
+    let (app, router) = common::app_and_router(
+        "route: {name: fallback, receiver: test}\nreceivers: [{name: test}]",
+        "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/test}]}",
+        Arc::new(Store::in_memory()),
+    );
+    let gate = app.runtime.admission.lock().await;
+    let mut post = Box::pin(request(
+        &router,
+        Method::POST,
+        "/api/v2/alerts",
+        Some("application/json"),
+        r#"[{"labels":{"alertname":"late"}}]"#,
+    ));
+    assert!(futures_util::poll!(&mut post).is_pending());
+    app.begin_shutdown();
+    drop(gate);
+    assert_eq!(post.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(app.alerts().fingerprints().is_empty());
+    app.shutdown().await;
+}
