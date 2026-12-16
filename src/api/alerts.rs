@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 
 use crate::alerts::{Alert, LabelSet};
 use crate::config::Config;
-use crate::pipeline::{App, Pipeline};
+use crate::pipeline::App;
 use crate::suppression::{AlertState, Causes, Evaluation, muted_by_time};
 use crate::time::rfc3339_millis;
 
@@ -17,9 +17,7 @@ use super::error::ApiError;
 use super::query::AlertQuery;
 use super::{Timestamp, read_json_body};
 
-use super::model::{
-    AlertRequest, AlertStatus, AlertView, DryRun, GroupMatch, GroupView, Receiver, RouteError,
-};
+use super::model::{AlertRequest, AlertStatus, AlertView, DryRun, GroupMatch, GroupView, Receiver};
 
 impl AlertRequest<Timestamp> {
     fn parse(raw: &RawValue) -> Result<Self, String> {
@@ -112,46 +110,6 @@ pub(super) async fn receive(
     }
 }
 
-impl GroupMatch {
-    fn new(
-        route: &crate::dispatch::Route,
-        group_key: String,
-        labels: BTreeMap<String, String>,
-    ) -> Self {
-        Self {
-            team: route.team.clone(),
-            node: route.name.clone(),
-            group_key,
-            labels,
-            receiver: Receiver {
-                name: route.receiver.clone(),
-            },
-        }
-    }
-}
-
-impl DryRun {
-    fn preview(pipeline: &Pipeline, labels: &LabelSet) -> Self {
-        let mut selector_errors = Vec::new();
-        let groups = pipeline
-            .preview_routes(labels, |route, error| {
-                selector_errors.push(RouteError {
-                    team: route.team.clone(),
-                    node: route.name.clone(),
-                    message: error.to_string(),
-                });
-            })
-            .into_iter()
-            .map(|target| GroupMatch::new(&target.route, target.key, target.labels))
-            .collect();
-        Self {
-            fingerprint: labels.fingerprint().to_string(),
-            groups,
-            selector_errors,
-        }
-    }
-}
-
 pub(super) async fn dry_run(
     State(app): State<Arc<App>>,
     request: Request,
@@ -172,7 +130,9 @@ pub(super) async fn dry_run(
             .map(|alert| {
                 previews
                     .entry(alert.labels.fingerprint())
-                    .or_insert_with(|| Arc::new(DryRun::preview(&pipeline, &alert.labels)))
+                    .or_insert_with(|| {
+                        Arc::new(DryRun::from(pipeline.preview_routes(&alert.labels)))
+                    })
                     .clone()
             })
             .collect();

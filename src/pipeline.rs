@@ -15,7 +15,7 @@ use url::Url;
 
 use crate::alerts::{Alert, AlertStore, Fingerprint, LabelSet};
 use crate::config::{self, Config, ConfigError, Problem};
-use crate::dispatch::{Batch, Dispatcher, GroupView, Route, Router, Target, keep_latest};
+use crate::dispatch::{Batch, Dispatcher, GroupView, Prediction, Route, Router, keep_latest};
 use crate::inhibition::Inhibitor;
 use crate::metrics;
 use crate::notify::Notifier;
@@ -325,12 +325,8 @@ impl Pipeline {
     }
     /// Evaluate the pinned routing tree without consulting or populating the
     /// live route cache, reserving capacity, or publishing the alert.
-    pub(crate) fn preview_routes(
-        &self,
-        labels: &LabelSet,
-        on_error: impl FnMut(&Route, &crate::selector::EvalError),
-    ) -> Vec<Target> {
-        self.dispatcher.planner.preview(labels, on_error)
+    pub(crate) fn preview_routes(&self, labels: &LabelSet) -> Prediction {
+        self.dispatcher.planner.router.predict(labels)
     }
 
     pub(crate) fn groups_matching(&self, matches: impl Fn(&Route) -> bool) -> Vec<GroupView> {

@@ -80,7 +80,9 @@ Default to identifiers and bounded reasons. A raw group key can include selector
 
 ### 3. Verify delivery from outside the process
 
-Run a periodic canary against an isolated recording destination using the normal ingestion endpoint. Keep expected routes, members and deadlines in a fixture reviewed independently of the router. A dry run is useful for diagnosis but shares the production routing implementation.
+Keep the canary code and expected fixtures in this repository so routing changes and coverage can be reviewed together. Deploy the canary outside the Alertmanager process and its failure domain, with independent scheduling and alerting. Start with a scheduled job and an isolated recording destination. Use a continuously running receiver if late deliveries or long repeat windows must be checked between runs.
+
+Submit canary alerts through the normal ingestion endpoint. Keep expected routes, members and deadlines in a fixture reviewed independently of the router. Both the dry-run API and offline CLI share the production router. Comparing them can identify configuration drift, but a shared routing bug could make both agree on an incorrect result.
 
 1. Submit two alerts that should group together and a third that differs on a grouping label. Verify exact group keys, membership and independent team deliveries to a shared receiver.
 2. Exercise an unmatched alert, a suppressed alert and recovery after suppression. Use an isolated deployment for fallback or suppression tests that could reach real recipients.

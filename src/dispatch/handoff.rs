@@ -1,7 +1,6 @@
 //! Preserve membership and scheduling across a configuration change.
 use super::{
-    Alerts, Batch, DispatchMode, Dispatcher, Group, keep_latest,
-    planning::{Matches, Target},
+    Alerts, Batch, DispatchMode, Dispatcher, Group, Target, keep_latest, planning::Matches,
 };
 use crate::alerts::{Alert, Fingerprint};
 use chrono::{DateTime, Utc};

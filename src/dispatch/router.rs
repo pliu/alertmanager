@@ -93,7 +93,7 @@ impl Router {
 
     // Previews return selector failures to the caller instead of logging them
     // and incrementing the production error counter.
-    pub(crate) fn find_with(
+    pub(super) fn find_with(
         &self,
         labels: &LabelSet,
         mut on_error: impl FnMut(&Route, &EvalError),

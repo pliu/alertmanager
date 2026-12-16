@@ -45,6 +45,13 @@ target/release/amtool config routes test --config-file examples/alertmanager.yml
 target/release/amtool config routes test --config-file examples/alertmanager.yml service=search severity=warning
 ```
 
+The offline command shows matching nodes, receivers, grouping labels, group keys and route IDs. Use `--output json` to compare a local prediction with the [dry-run API](docs/architecture/alertmanager-in-rust/modules/api.md#previewing-alerts). For example, this command tests the same labels as the HTTP request below.
+
+```sh
+target/release/amtool --output json config routes test --config-file examples/alertmanager.yml \
+  alertname=ApiDown cluster=prod service=checkout severity=critical
+```
+
 ### Preview alerts against the running server
 
 Send the same JSON array to `POST /api/v2/alerts/dry-run` that you would send to `POST /api/v2/alerts`. Use an array even for a single alert. Only `labels` is required per alert.

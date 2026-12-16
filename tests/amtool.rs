@@ -480,8 +480,6 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
             .args([
                 "--url",
                 "unusable",
-                "--output",
-                "json",
                 "config",
                 "routes",
                 "test",
@@ -526,8 +524,18 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>(),
-        ["(general)", "shared/fallback", "fallback", "shared/{}"]
+        [
+            "(general)",
+            "shared/fallback",
+            "fallback",
+            "{}",
+            "shared/{}:{}",
+            "shared/{}"
+        ]
     );
+    assert!(stdout(&routes).contains("Group labels"));
+    assert!(stdout(&routes).contains("Group key"));
+    assert!(lines[1].contains(r#"team/data/{}/{labels.team == "db"}#2:{}"#));
     assert_eq!(lines[0].split_whitespace().nth(2), Some("database"));
     assert_eq!(lines[1].split_whitespace().nth(2), Some("audit"));
     assert!(lines[0].ends_with(r#"{}/{labels.team == "db"}"#));
@@ -541,6 +549,88 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
             .unwrap(),
         1,
     );
+}
+
+#[tokio::test]
+async fn offline_predictions_match_the_live_dry_run_including_selector_errors() {
+    let general = r#"
+teams_dir: teams
+route: {name: fallback, receiver: log, group_by: [alertname]}
+receivers: [{name: log}]
+"#;
+    let team = r#"
+route:
+  name: root
+  routes:
+    - name: high
+      selector: 'int(labels.port) > 80'
+      receiver: shared/log
+      continue: true
+      group_by: [cluster]
+    - name: critical
+      selector: 'labels.severity == "critical"'
+      receiver: shared/log
+"#;
+    let mut server = Harness::new().await;
+    server.write_config(general);
+    for id in ["db", "ops"] {
+        server.write_team(id, team);
+    }
+    let config = server.data_dir().with_file_name("alertmanager.yml");
+    let offline = |format: &str, port: &str, severity: &str| {
+        check(
+            amtool()
+                .args([
+                    "--url",
+                    "unusable",
+                    "--output",
+                    format,
+                    "config",
+                    "routes",
+                    "test",
+                    "--config-file",
+                ])
+                .arg(&config)
+                .args([
+                    "alertname=Down",
+                    "cluster=east",
+                    &format!("port={port}"),
+                    &format!("severity={severity}"),
+                ])
+                .output()
+                .unwrap(),
+            0,
+        )
+    };
+    // Exercise local formatting before starting any Alertmanager process.
+    let table = offline("simple", "443", "critical");
+    assert!(stdout(&table).contains(r#"{"cluster":"east"}"#));
+    assert!(stdout(&table).contains(r#"team/db/{}/{int(labels.port) > 80}:{cluster="east"}"#));
+    let errors = offline("simple", "invalid", "warning");
+    assert!(stderr(&errors).contains("db/high"));
+    assert!(stderr(&errors).contains("ops/high"));
+    assert!(stdout(&errors).contains("(general)"));
+
+    server.start().await;
+    for (port, severity, groups, errors) in [
+        ("443", "critical", 4, 0),
+        ("80", "warning", 1, 0),
+        ("invalid", "critical", 2, 2),
+    ] {
+        let local = json_output(&offline("json", port, severity));
+        let input = json!([{"labels":{"alertname":"Down","cluster":"east","port":port,"severity":severity}}]);
+        let live = expect_status(
+            server.post("/api/v2/alerts/dry-run").json(&input),
+            StatusCode::OK,
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+        assert_eq!(local, live);
+        assert_eq!(local[0]["groups"].as_array().unwrap().len(), groups);
+        assert_eq!(local[0]["selectorErrors"].as_array().unwrap().len(), errors);
+    }
 }
 
 #[test]

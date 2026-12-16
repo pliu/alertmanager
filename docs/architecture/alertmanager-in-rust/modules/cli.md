@@ -66,4 +66,6 @@ amtool silence add 'labels.cluster == "a" && labels.severity != "critical"' --co
 
 - `check-config` prints, for each file, either the number of routes, receivers and inhibition rules, or all problems with their paths. Warnings are printed but do not change the exit code.
 - `config show` prints the server's redacted configuration.
-- `config routes test` prints team, qualified receiver, node name and route ID in match order. General fallback is labeled `(general)`.
+- `config routes test` accepts one label set as `NAME=VALUE` arguments. It uses the same predictor as the [dry-run API](api.md#previewing-alerts). Local files must pass strict validation. The running server may have retained an older team during a partial reload.
+- The default table lists team, qualified receiver, node, grouping labels, group key and route ID in match order. General fallback is labeled `(general)`. Runtime selector errors appear on standard error and evaluation continues with other branches.
+- `--output json` prints a one-element array in the dry-run response format, including `fingerprint`, `groups` and `selectorErrors`. This replaces the previous table printed in JSON mode. For CI, assert that `selectorErrors` is empty and compare the groups with expected values. A runtime error on an individual branch leaves the command successful, just as a dry run returns HTTP 200. Invalid configuration or labels fail the command.

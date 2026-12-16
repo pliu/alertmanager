@@ -7,9 +7,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use alertmanager::alerts::LabelSet;
-use alertmanager::api::model::{AlertRequest, AlertView};
+use alertmanager::api::model::{AlertRequest, AlertView, DryRun};
 use alertmanager::config::{self, Config as LoadedConfig};
-use alertmanager::dispatch::Router;
+use alertmanager::dispatch::{Prediction, Router};
 use clap::Parser;
 use serde_json::Value;
 
@@ -115,22 +115,11 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
             })?;
             let labels = LabelSet::new(labels.into_iter().collect())
                 .map_err(|error| Error::Failed(error.to_string()))?;
-            let routes = Router::from_config(&config).find(&labels);
-            table(
-                out,
-                ["Team", "Receiver", "Node", "Route ID"],
-                routes.iter().map(|route| {
-                    [
-                        route
-                            .team
-                            .as_ref()
-                            .map_or("(general)", config::TeamId::as_str),
-                        &*route.receiver,
-                        &*route.name,
-                        &*route.id,
-                    ]
-                }),
-            )?;
+            let prediction = Router::from_config(&config).predict(&labels);
+            match args.output {
+                Output::Simple => print_prediction(out, &prediction)?,
+                Output::Json => print_json(out, &[DryRun::from(prediction)])?,
+            }
         }
         Command::Alert(alert) => alerts(&connect()?, args.output, alert, out).await?,
         Command::Silence(silence) => silences::run(&connect()?, args.output, silence, out).await?,
@@ -230,6 +219,52 @@ async fn alerts(api: &Api, output: Output, command: Alert, out: &mut impl Write)
         }
     }
     Ok(())
+}
+
+fn print_prediction(out: &mut impl Write, prediction: &Prediction) -> io::Result<()> {
+    fn owner(team: &Option<config::TeamId>) -> &str {
+        team.as_ref().map_or("(general)", config::TeamId::as_str)
+    }
+    for error in &prediction.selector_errors {
+        diagnostic(format_args!(
+            "warning: selector failed for {}/{}: {}",
+            owner(&error.team),
+            error.node,
+            error.message
+        ));
+    }
+    let labels = prediction
+        .groups
+        .iter()
+        .map(|group| serde_json::to_string(&group.labels))
+        .collect::<serde_json::Result<Vec<_>>>()
+        .map_err(io::Error::from)?;
+    table(
+        out,
+        [
+            "Team",
+            "Receiver",
+            "Node",
+            "Group labels",
+            "Group key",
+            "Route ID",
+        ],
+        prediction
+            .groups
+            .iter()
+            .zip(&labels)
+            .map(|(group, labels)| {
+                let route = &group.route;
+                [
+                    owner(&route.team),
+                    &route.receiver,
+                    &route.name,
+                    labels,
+                    &group.key,
+                    &route.id,
+                ]
+            }),
+    )
 }
 
 fn load_config(path: &Path) -> std::result::Result<LoadedConfig, config::ConfigError> {

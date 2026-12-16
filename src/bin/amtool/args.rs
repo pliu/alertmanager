@@ -130,6 +130,7 @@ pub(super) enum Config {
 
 #[derive(Subcommand)]
 pub(super) enum Routes {
+    /// Predict matching nodes, receivers and groups from local configuration files
     Test {
         #[arg(long, value_name = "FILE")]
         config_file: PathBuf,

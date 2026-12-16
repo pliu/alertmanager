@@ -94,7 +94,7 @@ For example, with the bundled configuration this alert reaches the general fallb
 - `fingerprint` identifies the complete normalized label set. Each group's `labels` contains just the effective grouping labels. Equal `groupKey` values identify the same route and group across alerts. The key is opaque to clients.
 - `groups` lists direct matches in team and tree traversal order. A team match includes `team`. Only the single fallback omits it. Multiple nodes can produce distinct groups for the same receiver. A predicted group can be new or already exist.
 - A runtime selector error counts as a failed match. The response still returns HTTP 200 and includes an entry with `team`, `node` and `message` in `selectorErrors` for each failing selector visited. Skipped siblings do not run. Dry runs leave production selector counters and diagnostic rate limits untouched.
-- All entries in a request share one reference time and one snapshot of the incoming pipeline. During reload drain that is the validated replacement, including retained teams. A later submission can see a different configuration.
+- The [offline CLI](cli.md#configuration) returns this same array format for one label set with `--output json`. All entries in an HTTP request share one reference time and one snapshot of the incoming pipeline. During reload drain that is the validated replacement, including retained teams. A later submission can see a different configuration.
 - This operation evaluates routing only. It bypasses the live cache, admission limits, publication, suppression, timers, deduplication and receivers. Even an already ended alert gets a routing prediction. A match makes no promise of delivery.
 
 ### Returned alerts and groups

@@ -1,5 +1,5 @@
 //! Check group capacity before publishing to any live index.
-use super::{Batch, Dispatcher, planning::Target};
+use super::{Batch, Dispatcher, Target};
 use crate::alerts::{Alert, Fingerprint};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;

@@ -1,12 +1,14 @@
 mod admission;
 mod handoff;
 mod planning;
+mod prediction;
 mod router;
 mod scheduler;
 
 #[cfg(test)]
 use handoff::Deadlines;
-pub(crate) use planning::{Batch, Target};
+pub(crate) use planning::Batch;
+pub use prediction::{Prediction, RouteError, Target};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};

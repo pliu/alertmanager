@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub use crate::dispatch::RouteError;
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertRequest<T> {
@@ -74,13 +76,22 @@ pub struct GroupMatch {
     pub receiver: Receiver,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RouteError {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team: Option<crate::config::TeamId>,
-    pub node: String,
-    pub message: String,
+impl GroupMatch {
+    pub(super) fn new(
+        route: &crate::dispatch::Route,
+        group_key: String,
+        labels: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            team: route.team.clone(),
+            node: route.name.clone(),
+            group_key,
+            labels,
+            receiver: Receiver {
+                name: route.receiver.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -89,6 +100,20 @@ pub struct DryRun {
     pub fingerprint: String,
     pub groups: Vec<GroupMatch>,
     pub selector_errors: Vec<RouteError>,
+}
+
+impl From<crate::dispatch::Prediction> for DryRun {
+    fn from(prediction: crate::dispatch::Prediction) -> Self {
+        Self {
+            fingerprint: prediction.fingerprint.to_string(),
+            groups: prediction
+                .groups
+                .into_iter()
+                .map(|target| GroupMatch::new(&target.route, target.key, target.labels))
+                .collect(),
+            selector_errors: prediction.selector_errors,
+        }
+    }
 }
 
 #[derive(Serialize)]

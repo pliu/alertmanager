@@ -1,5 +1,5 @@
 //! Plan each fingerprint once per batch and cache admitted firing routes.
-use super::{Route, Router};
+use super::{Router, Target};
 use crate::alerts::{Alert, Fingerprint, LabelSet};
 use chrono::{DateTime, Utc};
 use std::borrow::Borrow;
@@ -13,24 +13,6 @@ static MAX_JOBS: LazyLock<usize> = LazyLock::new(|| {
         .map_or(1, usize::from)
         .min(8)
 });
-
-#[derive(Clone)]
-pub(crate) struct Target {
-    pub(crate) key: String,
-    pub(crate) labels: BTreeMap<String, String>,
-    pub(crate) route: Arc<Route>,
-}
-
-impl Target {
-    pub(super) fn new(route: Arc<Route>, labels: &LabelSet) -> Self {
-        let labels = route.group_labels(labels);
-        Self {
-            key: route.group_key(&labels),
-            labels,
-            route,
-        }
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct Matches {
@@ -103,7 +85,7 @@ impl Batch<Arc<Alert>> {
 }
 
 pub(crate) struct Planner {
-    pub(super) router: Arc<Router>,
+    pub(crate) router: Arc<Router>,
     routes: std::sync::RwLock<HashMap<Fingerprint, Arc<Matches>>>,
 }
 
@@ -152,18 +134,6 @@ impl Planner {
                 })
                 .collect(),
         )
-    }
-
-    pub(crate) fn preview(
-        &self,
-        labels: &LabelSet,
-        on_error: impl FnMut(&Route, &crate::selector::EvalError),
-    ) -> Vec<Target> {
-        self.router
-            .find_with(labels, on_error)
-            .into_iter()
-            .map(|route| Target::new(route, labels))
-            .collect()
     }
 
     pub(crate) fn route<T: Borrow<Alert>>(&self, alerts: impl IntoIterator<Item = T>) -> Batch<T> {
