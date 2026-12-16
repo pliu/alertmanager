@@ -6,13 +6,13 @@ Start with an alert's labels, the approximate arrival time and the deployment th
 
 | Question | Evidence | Limit |
 |---|---|---|
-| Which routes would match now? | [Dry run](modules/api.md#previewing-one-alert) against the server, or `amtool config routes test` against files | The files on disk can differ from the running configuration. Neither tool reconstructs an earlier decision. |
+| Which routes would match now? | [Dry run](modules/api.md#previewing-alerts) against the server, or `amtool config routes test` against files | The files on disk can differ from the running configuration. Neither tool reconstructs an earlier decision. |
 | Which groups currently contain this alert? | `GET /api/v2/alerts/groups`, optionally filtered by `team` and `node` | The API shows firing members. Ended alerts can remain in dispatcher state while awaiting a flush. |
 | Why is it suppressed now? | The member's `status.silencedBy`, `inhibitedBy` and `mutedBy` in each group | A status snapshot can change before the next flush. Time windows depend on the route. |
 | Did delivery fail? | Receiver metrics and warning logs for failed attempts | A retry may succeed. An absence of failures cannot establish that a particular notification was sent. |
 | Did the destination receive these members? | Match the recorded receiver payload's `groupKey` and alert fingerprints to the expected set | HTTP 2xx establishes acceptance by the endpoint. Confirm downstream handling with the receiving service. |
 
-Use `GET /api/v2/status` to check `config.teams` and `config.rejectedReloadErrors`. Compare a dry run's `fingerprint` and each `groupKey` with the live members. Check `selectorErrors` even if the fallback matched. For example, two critical checkout alerts with different instances and the same alert name and cluster should appear together on three routes in the [example configuration](../../../examples/alertmanager.yml). Changing the cluster should split each of those groups. Two of the routes share a receiver and still produce independent deliveries.
+Use `GET /api/v2/status` to check `config.teams` and `config.rejectedReloadErrors`. For each result in the dry-run response, compare its `fingerprint` and each `groupKey` with the live members. Check `selectorErrors` even if the fallback matched. For example, two critical checkout alerts with different instances and the same alert name and cluster should appear together on three routes in the [example configuration](../../../examples/alertmanager.yml). Changing the cluster should split each of those groups. Two of the routes share a receiver and still produce independent deliveries.
 
 Allow for `group_wait` on new groups, `group_interval` on existing groups and `repeat_interval` on unchanged firing sets. A group can flush without sending anything. Its members might be suppressed, already reported or resolved before the first flush. A receiver can also have no integrations.
 

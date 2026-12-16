@@ -381,7 +381,7 @@ async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits(
     let submit = |items: &[Value]| client.post(&url).json(items).send();
     let preview = client
         .post(format!("{url}/dry-run"))
-        .json(&input("preview", "only"))
+        .json(&[input("preview", "only")])
         .send()
         .await
         .unwrap()
@@ -390,7 +390,7 @@ async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits(
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(preview["groups"][0]["node"], "replacement");
+    assert_eq!(preview[0]["groups"][0]["node"], "replacement");
     let mut extra = input("B", "extra");
     extra["labels"]["instance"] = "another".into();
     // These two fingerprints fit in one group. Reject both without consuming a slot.
@@ -874,7 +874,7 @@ route:
         .build()
         .unwrap()
         .post(format!("{}/api/v2/alerts/dry-run", http.url))
-        .json(&serde_json::json!({"labels":{"alertname":"A"}}))
+        .json(&serde_json::json!([{"labels":{"alertname":"A"}}]))
         .send()
         .await
         .unwrap()
@@ -883,7 +883,7 @@ route:
         .json::<Value>()
         .await
         .unwrap();
-    let predicted = preview["groups"].as_array().unwrap();
+    let predicted = preview[0]["groups"].as_array().unwrap();
     assert_eq!(predicted.len(), 2);
     assert_eq!(predicted[0]["team"], "db");
     assert_eq!(predicted[1]["team"], "ops");

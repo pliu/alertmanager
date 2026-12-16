@@ -45,19 +45,19 @@ target/release/amtool config routes test --config-file examples/alertmanager.yml
 target/release/amtool config routes test --config-file examples/alertmanager.yml service=search severity=warning
 ```
 
-### Preview an alert against the running server
+### Preview alerts against the running server
 
-Send one alert object to `POST /api/v2/alerts/dry-run`. Only `labels` is required.
+Send the same JSON array to `POST /api/v2/alerts/dry-run` that you would send to `POST /api/v2/alerts`. Use an array even for a single alert. Only `labels` is required per alert.
 
 ```sh
 curl -sS -H 'Content-Type: application/json' \
-  -d '{"labels":{"alertname":"ApiDown","cluster":"prod","service":"checkout","severity":"critical"}}' \
+  -d '[{"labels":{"alertname":"ApiDown","cluster":"prod","service":"checkout","severity":"critical"}}]' \
   http://127.0.0.1:9093/api/v2/alerts/dry-run
 ```
 
-With the example configuration, this matches `payments/checkout`, `payments/critical-checkout` and `platform/critical`. The last two groups share a receiver but have different `groupKey` values. Compare keys across previews to check whether alerts would group together. Check `selectorErrors` for routes that failed to evaluate.
+The response is an array of previews in input order. With the example configuration, this alert matches `payments/checkout`, `payments/critical-checkout` and `platform/critical`. The last two groups share a receiver but have different `groupKey` values. Compare keys across results to check whether alerts would group together. Check `selectorErrors` for routes that failed to evaluate.
 
-A preview uses the configuration currently receiving alerts. It creates no alerts or groups and sends no notifications. See the [API contract](docs/architecture/alertmanager-in-rust/modules/api.md#previewing-one-alert) for the response and [observability guide](docs/architecture/alertmanager-in-rust/observability.md) for delivery checks and proposed audit tooling.
+A preview uses the configuration currently receiving alerts. It creates no alerts or groups and sends no notifications. See the [API contract](docs/architecture/alertmanager-in-rust/modules/api.md#previewing-alerts) for the response and [observability guide](docs/architecture/alertmanager-in-rust/observability.md) for delivery checks and proposed audit tooling.
 
 ### Switching from a single file
 

@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 
 use crate::alerts::{Alert, LabelSet};
 use crate::config::Config;
-use crate::pipeline::App;
+use crate::pipeline::{App, Pipeline};
 use crate::suppression::{AlertState, Causes, Evaluation, muted_by_time};
 use crate::time::rfc3339_millis;
 
@@ -61,6 +61,30 @@ impl AlertRequest<Timestamp> {
     }
 }
 
+// Parse before ingestion registration, then validate timestamps using the
+// configuration and reference time pinned for the entire batch.
+struct AlertBatch(Vec<Result<AlertRequest<Timestamp>, String>>);
+
+impl AlertBatch {
+    async fn read(request: Request) -> Result<Self, ApiError> {
+        let body = read_json_body(request).await?;
+        let raw: Vec<&RawValue> = serde_json::from_slice(&body)
+            .map_err(|error| ApiError::bad_request(format!("invalid alert array: {error}")))?;
+        Ok(Self(raw.into_iter().map(AlertRequest::parse).collect()))
+    }
+
+    fn validate(self, config: &Config, now: DateTime<Utc>, errors: &mut Vec<String>) -> Vec<Alert> {
+        let mut alerts = Vec::new();
+        for (index, input) in self.0.into_iter().enumerate() {
+            match input.and_then(|input| input.into_alert(config, now)) {
+                Ok(alert) => alerts.push(alert),
+                Err(reason) => errors.push(format!("alert[{index}]: {reason}")),
+            }
+        }
+        alerts
+    }
+}
+
 pub(super) async fn receive(
     State(app): State<Arc<App>>,
     request: Request,
@@ -68,35 +92,19 @@ pub(super) async fn receive(
     if !app.is_ready() {
         return Err(ApiError::shutting_down());
     }
-    let body = read_json_body(request).await?;
-    let raw_alerts: Vec<&RawValue> = serde_json::from_slice(&body)
-        .map_err(|error| ApiError::bad_request(format!("invalid alert array: {error}")))?;
-    let inputs: Vec<_> = raw_alerts.into_iter().map(AlertRequest::parse).collect();
+    let batch = AlertBatch::read(request).await?;
     let mut errors = Vec::new();
     let (mut firing, mut resolved) = (0, 0);
     app.ingest_with(|config, now| {
-        let mut alerts = Vec::new();
-        for (index, input) in inputs.into_iter().enumerate() {
-            match input.and_then(|input| input.into_alert(config, now)) {
-                Ok(alert) => {
-                    if alert.is_firing(now) {
-                        firing += 1;
-                    } else {
-                        resolved += 1;
-                    }
-                    alerts.push(alert);
-                }
-                Err(reason) => {
-                    errors.push(format!("alert[{index}]: {reason}"));
-                }
-            }
-        }
+        let alerts = batch.validate(config, now, &mut errors);
+        firing = alerts.iter().filter(|alert| alert.is_firing(now)).count();
+        resolved = alerts.len() - firing;
         alerts
     })
     .await
     .map_err(|error| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?;
     app.metrics()
-        .alerts_received(firing, resolved, errors.len() as u64);
+        .alerts_received(firing as u64, resolved as u64, errors.len() as u64);
     if errors.is_empty() {
         Ok(StatusCode::OK)
     } else {
@@ -122,23 +130,11 @@ impl GroupMatch {
     }
 }
 
-pub(super) async fn dry_run(
-    State(app): State<Arc<App>>,
-    request: Request,
-) -> Result<Json<DryRun>, ApiError> {
-    let body = read_json_body(request).await?;
-    let raw: &RawValue = serde_json::from_slice(&body)
-        .map_err(|error| ApiError::bad_request(format!("invalid alert: {error}")))?;
-    let input = AlertRequest::parse(raw).map_err(ApiError::bad_request)?;
-    let (pipeline, now) = app.read_pipeline(|p| (Arc::clone(p), app.now())).await;
-    let labels = input
-        .into_alert(&pipeline.config, now)
-        .map_err(ApiError::bad_request)?
-        .labels;
-    crate::blocking::offload(move || {
+impl DryRun {
+    fn preview(pipeline: &Pipeline, labels: &LabelSet) -> Self {
         let mut selector_errors = Vec::new();
         let groups = pipeline
-            .preview_routes(&labels, |route, error| {
+            .preview_routes(labels, |route, error| {
                 selector_errors.push(RouteError {
                     team: route.team.clone(),
                     node: route.name.clone(),
@@ -148,14 +144,42 @@ pub(super) async fn dry_run(
             .into_iter()
             .map(|target| GroupMatch::new(&target.route, target.key, target.labels))
             .collect();
-        Json(DryRun {
+        Self {
             fingerprint: labels.fingerprint().to_string(),
             groups,
             selector_errors,
-        })
+        }
+    }
+}
+
+pub(super) async fn dry_run(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Json<Vec<Arc<DryRun>>>, ApiError> {
+    let batch = AlertBatch::read(request).await?;
+    let (pipeline, now) = app.read_pipeline(|p| (Arc::clone(p), app.now())).await;
+    crate::blocking::offload(move || {
+        let mut errors = Vec::new();
+        let alerts = batch.validate(&pipeline.config, now, &mut errors);
+        if !errors.is_empty() {
+            return Err(ApiError::bad_request(errors.join("\n")));
+        }
+
+        // Preserve input positions while routing each fingerprint only once.
+        let mut previews = HashMap::new();
+        let results = alerts
+            .into_iter()
+            .map(|alert| {
+                previews
+                    .entry(alert.labels.fingerprint())
+                    .or_insert_with(|| Arc::new(DryRun::preview(&pipeline, &alert.labels)))
+                    .clone()
+            })
+            .collect();
+        Ok(Json(results))
     })
     .await
-    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "route evaluation failed"))
+    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "route evaluation failed"))?
 }
 
 pub(super) async fn list(

@@ -79,8 +79,10 @@ receivers: [{name: local}]
 "#,
     );
     let labels = json!({"alertname":"Down","cluster":"east","service":"db","severity":"critical","empty":""});
-    let input = json!({"labels":labels,"annotations":{"note":"example"}});
-    let preview = dry_run(&router, input.clone(), StatusCode::OK).await;
+    let input = json!([{"labels":labels,"annotations":{"note":"example"}}]);
+    let predictions = dry_run(&router, input.clone(), StatusCode::OK).await;
+    assert_eq!(predictions.as_array().unwrap().len(), 1);
+    let preview = &predictions[0];
     assert_eq!(preview["fingerprint"], fingerprint(&labels));
     assert_eq!(preview["selectorErrors"], json!([]));
     let predicted = preview["groups"].as_array().unwrap();
@@ -95,7 +97,7 @@ receivers: [{name: local}]
     assert_eq!(app.pipeline().await.group_count(), 0);
     assert!(app.store().snapshot().is_empty());
 
-    empty_ok(post(&router, json!([input]).to_string()).await).await;
+    empty_ok(post(&router, input.to_string()).await).await;
     let actual = get(&router, GROUPS, &[], StatusCode::OK).await;
     assert_eq!(actual.as_array().unwrap().len(), predicted.len());
     for destination in predicted {
@@ -112,11 +114,11 @@ receivers: [{name: local}]
     }
     let again = dry_run(
         &router,
-        json!({"labels":labels,"endsAt":NOW}),
+        json!([{"labels":labels,"endsAt":NOW}]),
         StatusCode::OK,
     )
     .await;
-    assert_eq!(again, preview);
+    assert_eq!(again, predictions);
     assert_eq!(get(&router, GROUPS, &[], StatusCode::OK).await, actual);
 }
 
@@ -133,8 +135,21 @@ async fn dry_run_reports_selector_errors_and_fallback_without_changing_metrics()
             .unwrap()
     }
     let before = metrics(&router).await;
-    let input = json!({"labels":{"port":"bad","alertname":"Down"}});
-    let preview = dry_run(&router, input, StatusCode::OK).await;
+    let bad_port = json!({"port":"bad","alertname":"Down"});
+    let high_port = json!({"port":"443","alertname":"Down"});
+    let input = json!([
+        {"labels":bad_port},
+        {"labels":high_port, "generatorURL":"https://example.org", "startsAt":NOW},
+        {"labels":bad_port, "annotations":{"summary":"updated"}}
+    ]);
+    let results = dry_run(&router, input, StatusCode::OK).await;
+    assert_eq!(results.as_array().unwrap().len(), 3);
+    assert_eq!(results[2], results[0]);
+    assert_eq!(results[0]["fingerprint"], fingerprint(&bad_port));
+    assert_eq!(results[1]["fingerprint"], fingerprint(&high_port));
+    assert_eq!(results[1]["groups"][0]["node"], "high");
+    assert_eq!(results[1]["selectorErrors"], json!([]));
+    let preview = &results[0];
     assert_eq!(
         preview["groups"],
         json!([{
@@ -151,18 +166,23 @@ async fn dry_run_reports_selector_errors_and_fallback_without_changing_metrics()
 }
 
 #[tokio::test]
-async fn dry_run_validates_one_alert_like_ingestion() {
+async fn dry_run_validates_the_same_alert_array_as_ingestion() {
     let (app, router) = setup(BASIC);
+    assert_eq!(dry_run(&router, json!([]), StatusCode::OK).await, json!([]));
+    empty_ok(post(&router, "[]").await).await;
     for input in [
-        json!([]),
-        json!({}),
-        json!({"labels":{"all":""}}),
-        json!({"labels":{"alertname":1}}),
-        json!({"labels":{"a":"b"},"startsAt":"invalid"}),
-        json!({"labels":{"a":"b"},"startsAt":NOW,"endsAt":"2025-01-01T00:00:00Z"}),
+        json!({"labels":{"alertname":"Down"}}),
+        json!([null, {}, {"labels":{"all":""}}, {"labels":{"alertname":1}}]),
+        json!([{"labels":{"a":"b"},"startsAt":"invalid"}]),
+        json!([{"labels":{"a":"b"},"startsAt":NOW,"endsAt":"2025-01-01T00:00:00Z"}]),
     ] {
-        let error = dry_run(&router, input, StatusCode::BAD_REQUEST).await;
-        assert!(error.is_string());
+        let error = dry_run(&router, input.clone(), StatusCode::BAD_REQUEST).await;
+        let ingest_error = decode(
+            post(&router, input.to_string()).await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error, ingest_error);
     }
     for (method, content, body, status) in [
         (Method::GET, None, "", StatusCode::METHOD_NOT_ALLOWED),
@@ -178,6 +198,31 @@ async fn dry_run_validates_one_alert_like_ingestion() {
         assert!(decode(response, status).await.is_string());
     }
     assert!(app.alerts().fingerprints().is_empty());
+}
+
+#[tokio::test]
+async fn mixed_dry_run_reports_all_invalid_indexes_and_publishes_nothing() {
+    let (app, router) = setup(BASIC);
+    let batch = json!([
+        {"labels":{"alertname":"Valid"}},
+        false,
+        {"labels":{"alertname":"Another"}},
+        {"labels":{"a":"b"},"startsAt":NOW,"endsAt":"2025-01-01T00:00:00Z"}
+    ]);
+    let error = dry_run(&router, batch.clone(), StatusCode::BAD_REQUEST).await;
+    assert_eq!(
+        error,
+        "alert[1]: expected an alert object\nalert[3]: endsAt is before startsAt"
+    );
+    assert!(app.alerts().fingerprints().is_empty());
+    assert_eq!(app.pipeline().await.group_count(), 0);
+    let ingest_error = decode(
+        post(&router, batch.to_string()).await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(ingest_error, error);
+    assert_eq!(app.alerts().fingerprints().len(), 2);
 }
 
 async fn get(router: &Router, path: &str, params: &[(&str, &str)], status: StatusCode) -> Value {
