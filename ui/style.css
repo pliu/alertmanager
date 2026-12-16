@@ -148,6 +148,33 @@ body {
 
 .site-header a:focus-visible { outline-color: #9fc3ff; }
 
+.team-picker {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  margin-inline-start: auto;
+  min-width: 0;
+  font-size: 0.9rem;
+  font-weight: 650;
+  color: var(--nav-text);
+}
+
+.team-picker select {
+  color-scheme: dark;
+  background: var(--nav-active);
+  color: white;
+  border: 1px solid #465a7b;
+  border-radius: 0.5rem;
+  padding: 0.5rem 0.65rem;
+  font: inherit;
+  width: 13rem;
+  max-width: 100%;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.team-picker select:focus-visible { outline-color: #9fc3ff; }
+
 .skip-link {
   position: fixed;
   z-index: 1;
@@ -264,14 +291,45 @@ button { cursor: pointer; }
   padding-block: 0.6rem;
 }
 .alert-totals .metric dd { font-size: 1.3rem; }
+.filter-bar, .node-picker {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.filter-bar {
+  justify-content: space-between;
+  padding: 0.45rem 0.75rem 0.45rem 1rem;
+}
+
+.node-picker {
+  min-width: 0;
+  font-size: 0.9rem;
+  font-weight: 650;
+}
+
+.node-picker span { flex: none; }
+
+.node-picker select {
+  min-width: 0;
+  width: 18rem;
+  padding: 0.48rem 0.65rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--input-border);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
 .filters-toggle {
-  width: 100%;
+  flex: none;
   border: 0;
   background: transparent;
   display: flex;
   align-items: center;
   gap: 0.7rem;
-  padding: 0.75rem 1rem;
+  padding: 0.45rem 0.35rem;
   font-weight: 650;
 }
 .filters-toggle:hover { color: var(--accent); }
@@ -279,7 +337,7 @@ button { cursor: pointer; }
 .filters {
   border-top: 1px solid var(--border);
   display: grid;
-  grid-template-columns: minmax(0, 5fr) minmax(0, 3fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.9rem 1.2rem;
   padding: 1.15rem;
 }
@@ -291,11 +349,6 @@ button { cursor: pointer; }
   margin-bottom: 0.4rem;
   font-size: 0.9rem;
   font-weight: 650;
-}
-
-.field-context {
-  color: var(--secondary);
-  font-weight: 450;
 }
 
 .field input,
@@ -620,6 +673,7 @@ dd {
 }
 
 .configuration h2 { padding: 0.85rem 1.1rem; }
+.configuration p { margin: 0 1.1rem 0.85rem; overflow-wrap: anywhere; }
 
 .configuration pre {
   padding: 1rem 1.1rem;
@@ -630,22 +684,28 @@ dd {
   white-space: pre-wrap;
 }
 
+@media (max-width: 56rem) {
+  .header-content {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 0.45rem 0.75rem;
+    padding-block: 0.8rem;
+  }
+  .site-nav { grid-row: 2; grid-column: 1 / -1; margin-inline-start: -0.35rem; }
+  .team-picker { grid-area: 1 / 2; max-width: 100%; }
+}
+
 @media (max-width: 42rem) {
   .alert-totals .metric { display: grid; grid-template-rows: 1fr auto; }
-  .filters { grid-template-columns: minmax(0, 1fr); }
+  .node-picker span { display: none; }
+  .filter-bar { padding-inline: 0.6rem; }
   .status-overview { grid-template-columns: minmax(0, 1fr); }
   .group-header, .alert, .filters { padding: 0.85rem; }
 }
 
 @media (max-width: 30rem) {
-  .header-content {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 0.45rem;
-    padding-block: 0.8rem;
-  }
-
-  .site-nav { margin-inline-start: -0.35rem; }
+  .team-picker span { display: none; }
+  .team-picker select { padding-inline: 0.35rem; }
   .overview { gap: 0.45rem; }
   .metric { padding-inline: 0.55rem; }
   .metric dt { line-height: 1.3; }

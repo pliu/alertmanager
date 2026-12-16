@@ -8,6 +8,7 @@ Every team evaluates each alert using its own [routing tree](team-routing.md). R
 # alertmanager.yml
 teams_dir: teams
 route:
+  name: fallback
   receiver: default
   group_by: [alertname, cluster]
 inhibit_rules:
@@ -25,8 +26,10 @@ Add the following tree in `teams/data/alertmanager.yml`.
 ```yaml
 # teams/data/alertmanager.yml
 route:
+  name: data
   routes:
-    - selector: labels.severity == "critical" && labels.team in ["db", "storage"]
+    - name: critical
+      selector: labels.severity == "critical" && labels.team in ["db", "storage"]
       receiver: db-oncall
 receivers:
   - name: db-oncall

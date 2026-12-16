@@ -18,7 +18,7 @@ use support::{Harness, SILENCE, expect_status};
 
 const CONFIG: &str = r#"
 teams_dir: teams
-route: {receiver: fallback}
+route: {name: fallback, receiver: fallback}
 receivers: [{name: fallback}]
 inhibit_rules:
   - name: critical-hides-warning
@@ -26,11 +26,14 @@ inhibit_rules:
 "#;
 const TEAM: &str = r#"
 route:
+  name: root
   routes:
-    - selector: labels.team == "db"
+    - name: database
+      selector: labels.team == "db"
       receiver: db
       continue: true
-    - selector: labels.team == "db"
+    - name: audit
+      selector: labels.team == "db"
       receiver: audit
 receivers:
   - name: db
@@ -436,11 +439,11 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
     let invalid = dir.path().join("invalid.yml");
     let warning = dir.path().join("warning.yml");
     write_offline(&valid);
-    fs::write(&invalid, "route:\n  receiver: absent\n  routes:\n    - receiver: absent\nreceivers:\n  - name: available\n").unwrap();
+    fs::write(&invalid, "route:\n  name: fallback\n  receiver: absent\n  routes:\n    - name: invalid\n      receiver: absent\nreceivers:\n  - name: available\n").unwrap();
     // Use a separate valid config with an unused receiver.
     fs::write(
         &warning,
-        "teams_dir: teams\nroute:\n  receiver: used\nreceivers:\n  - name: used\n  - name: unused\n",
+        "teams_dir: teams\nroute:\n  name: fallback\n  receiver: used\nreceivers:\n  - name: used\n  - name: unused\n",
     )
     .unwrap();
 
@@ -523,8 +526,10 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>(),
-        ["(general)", "shared/fallback", "shared/{}"]
+        ["(general)", "shared/fallback", "fallback", "shared/{}"]
     );
+    assert_eq!(lines[0].split_whitespace().nth(2), Some("database"));
+    assert_eq!(lines[1].split_whitespace().nth(2), Some("audit"));
     assert!(lines[0].ends_with(r#"{}/{labels.team == "db"}"#));
     assert!(lines[1].ends_with(r#"{}/{labels.team == "db"}#2"#));
     check(

@@ -66,4 +66,4 @@ amtool silence add 'labels.cluster == "a" && labels.severity != "critical"' --co
 
 - `check-config` prints, for each file, either the number of routes, receivers and inhibition rules, or all problems with their paths. Warnings are printed but do not change the exit code.
 - `config show` prints the server's redacted configuration.
-- `config routes test` prints team, qualified receiver and route ID in match order. General fallback is labeled `(general)`.
+- `config routes test` prints team, qualified receiver, node name and route ID in match order. General fallback is labeled `(general)`.

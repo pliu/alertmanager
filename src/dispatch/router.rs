@@ -15,6 +15,7 @@ pub struct Router {
 #[derive(Debug)]
 pub struct Route {
     pub team: Option<TeamId>,
+    pub name: String,
     pub id: String,
     pub options: RouteOptions,
     pub mute_time_intervals: Vec<TimeInterval>,
@@ -117,6 +118,7 @@ impl RouteNode {
         Self {
             route: Arc::new(Route {
                 team: team.cloned(),
+                name: config.name.clone(),
                 id,
                 options: config.options.clone(),
                 mute_time_intervals: config.mute_time_intervals.clone(),

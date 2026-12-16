@@ -23,12 +23,22 @@ pub struct RouteOptions {
 
 #[derive(Debug, Default)]
 pub struct RouteConfig {
+    pub name: String,
     pub selector: Option<Selector>,
     pub continue_matching: bool,
     pub options: RouteOptions,
     pub mute_time_intervals: Vec<TimeInterval>,
     pub active_time_intervals: Vec<TimeInterval>,
     pub routes: Vec<RouteConfig>,
+}
+
+impl RouteConfig {
+    pub(crate) fn visit<'a>(&'a self, visit: &mut impl FnMut(&'a Self)) {
+        visit(self);
+        for child in &self.routes {
+            child.visit(visit);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +74,7 @@ pub(super) fn compile_tree(
 ) -> RouteConfig {
     Compiler {
         scope: Scope::Shared,
+        names: BTreeSet::new(),
         receivers,
         intervals,
         validation,
@@ -81,6 +92,7 @@ pub(super) fn compile_team(
 ) -> RouteConfig {
     let mut compiler = Compiler {
         scope: Scope::Team(id),
+        names: BTreeSet::new(),
         receivers,
         intervals,
         validation,
@@ -96,6 +108,7 @@ pub(super) fn compile_team(
 
 struct Compiler<'a> {
     scope: Scope<'a>,
+    names: BTreeSet<String>,
     receivers: &'a BTreeSet<String>,
     intervals: &'a BTreeMap<String, TimeInterval>,
     validation: &'a mut Validation,
@@ -103,6 +116,16 @@ struct Compiler<'a> {
 
 impl Compiler<'_> {
     fn route(&mut self, node: &Node<'_>, parent: &RouteConfig, root: bool) -> RouteConfig {
+        let name = self
+            .validation
+            .name(node, None, &mut self.names)
+            .unwrap_or_default();
+        if name.trim() != name || name.chars().any(char::is_control) || name.contains('/') {
+            self.validation.problem(
+                node.field("name"),
+                "route names cannot contain slashes, control characters or surrounding whitespace",
+            );
+        }
         if root {
             for field in [
                 "selector",
@@ -182,6 +205,7 @@ impl Compiler<'_> {
             ));
         }
         let mut route = RouteConfig {
+            name,
             selector,
             continue_matching: node.boolean("continue", false),
             options: RouteOptions {
@@ -260,6 +284,7 @@ impl Serialize for RouteConfig {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct View<'a> {
+            name: &'a str,
             #[serde(flatten)]
             options: &'a RouteOptions,
             #[serde(flatten)]
@@ -275,6 +300,7 @@ impl Serialize for RouteConfig {
             active_time_intervals: Vec<&'a str>,
         }
         View {
+            name: &self.name,
             options: &self.options,
             routes: &self.routes,
             child: self.selector.as_ref().map(|s| Child {

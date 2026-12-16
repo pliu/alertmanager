@@ -20,23 +20,31 @@ fn finds_deepest_matches_in_order_and_respects_continue_at_each_level() {
     let router = parse(
         r#"
 route:
+  name: fallback
   receiver: default
 receivers: [{name: default}]
 "#,
         r#"route:
+  name: root
   routes:
-    - selector: 'labels.team == "db"'
+    - name: database
+      selector: 'labels.team == "db"'
       receiver: shared/default
       continue: true
       routes:
-        - selector: 'labels.cluster == "a"'
-        - selector: 'labels.cluster != ""'
-    - selector: 'labels.team.startsWith("d")'
+        - name: cluster-a
+          selector: 'labels.cluster == "a"'
+        - name: any-cluster
+          selector: 'labels.cluster != ""'
+    - name: starts-with-d
+      selector: 'labels.team.startsWith("d")'
       receiver: shared/default
       routes:
-        - selector: 'labels.cluster == "a"'
+        - name: primary-cluster
+          selector: 'labels.cluster == "a"'
           continue: true
-    - selector: 'labels.team.endsWith("b")'
+    - name: ends-with-b
+      selector: 'labels.team.endsWith("b")'
       receiver: shared/default
 "#,
     );
@@ -63,27 +71,36 @@ fn numbers_duplicate_selectors_per_parent_and_preserves_configured_text() {
     let router = parse(
         r#"
 route:
+  name: fallback
   receiver: default
 receivers: [{name: default}]
 "#,
         r#"route:
+  name: root
   routes:
-    - selector: 'true'
+    - name: first
+      selector: 'true'
       receiver: shared/default
       continue: true
       routes:
-        - selector: 'true'
+        - name: child-one
+          selector: 'true'
           continue: true
-        - selector: 'true'
-    - selector: ' true '
+        - name: child-two
+          selector: 'true'
+    - name: spaced
+      selector: ' true '
       receiver: shared/default
       continue: true
-    - selector: 'true'
+    - name: second
+      selector: 'true'
       receiver: shared/default
       continue: true
       routes:
-        - selector: 'true'
-    - selector: 'true'
+        - name: nested
+          selector: 'true'
+    - name: third
+      selector: 'true'
       receiver: shared/default
 "#,
     );
@@ -105,14 +122,18 @@ fn reports_a_failing_selector_with_its_route_id_and_tries_later_siblings() {
     let router = parse(
         r#"
 route:
+  name: fallback
   receiver: default
 receivers: [{name: default}]
 "#,
         r#"route:
+  name: root
   routes:
-    - selector: 'int(labels.port) > 80'
+    - name: high-port
+      selector: 'int(labels.port) > 80'
       receiver: shared/default
-    - selector: 'has(labels.port)'
+    - name: any-port
+      selector: 'has(labels.port)'
       receiver: shared/default
 "#,
     );
@@ -133,6 +154,7 @@ fn uses_inherited_grouping_and_formats_the_design_keys() {
     let router = parse(
         r#"
 route:
+  name: fallback
   receiver: default
   group_by: [cluster, missing, alertname]
   group_wait: 7s
@@ -146,8 +168,10 @@ time_intervals:
     time_intervals: [{weekdays: ['monday:friday']}]
 "#,
         r#"route:
+  name: root
   routes:
-    - selector: 'labels.team == "db"'
+    - name: scheduled
+      selector: 'labels.team == "db"'
       receiver: shared/default
       mute_time_intervals: [weekends]
       active_time_intervals: [business-hours]
@@ -196,13 +220,16 @@ fn groups_by_all_or_no_labels_and_quotes_values_as_json() {
     let router = parse(
         r#"
 route:
+  name: fallback
   receiver: default
   group_by: ['...']
 receivers: [{name: default}]
 "#,
         r#"route:
+  name: root
   routes:
-    - selector: 'has(labels.ungrouped)'
+    - name: ungrouped
+      selector: 'has(labels.ungrouped)'
       receiver: shared/default
       group_by: []
 "#,
@@ -231,17 +258,21 @@ fn delimiters_in_labels_and_selector_comments_cannot_merge_groups() {
     let router = parse(
         r#"
 route:
+  name: fallback
   receiver: default
   group_by: ['...']
 receivers: [{name: default}, {name: second}]
 "#,
         r#"route:
+  name: root
   routes:
-    - selector: 'true // parent'
+    - name: parent
+      selector: 'true // parent'
       receiver: shared/default
       continue: true
-      routes: [{selector: 'true'}]
-    - selector: 'true // parent}/{true'
+      routes: [{name: child, selector: 'true'}]
+    - name: sibling
+      selector: 'true // parent}/{true'
       receiver: shared/second
 "#,
     );
@@ -390,11 +421,11 @@ fn every_team_gets_an_independent_tree_and_one_global_fallback() {
     std::fs::rename(&renamed, &payments).unwrap();
     std::fs::write(
         tmp.path().join("teams/payments/alertmanager.yml"),
-        "route: {routes: [{selector: 'int(labels.port) > 80', receiver: shared/incident-log}]}",
+        "route: {name: root, routes: [{name: main, selector: 'int(labels.port) > 80', receiver: shared/incident-log}]}",
     )
     .unwrap();
     std::fs::write(tmp.path().join("teams/platform/alertmanager.yml"),
-        "route: {routes: [{selector: 'true', receiver: shared/incident-log, mute_time_intervals: [all]}]}").unwrap();
+        "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/incident-log, mute_time_intervals: [all]}]}").unwrap();
     let base = std::fs::read_to_string(&main).unwrap();
     std::fs::write(
         &main,

@@ -124,8 +124,10 @@ def write_config(path, webhook, upstream, *, teams=None, dense=False, **settings
     general = config(webhook, upstream, **settings)
     if not upstream:
         general["teams_dir"] = "teams"
+        general["route"]["name"] = "fallback"
         branches = general["route"].pop("routes", [{"selector": "true", "receiver": "default"}])
         for branch in branches:
+            branch["name"] = branch["receiver"]
             branch["receiver"] = "shared/" + branch["receiver"]
         if teams:
             general.setdefault("global", {})["max_groups"] = teams
@@ -135,10 +137,10 @@ def write_config(path, webhook, upstream, *, teams=None, dense=False, **settings
             folder.mkdir(parents=True)
             if teams:
                 # Keep predicate cost and submitted labels constant across modes.
-                branches = [{"selector": f'labels.team == "t{0 if dense else i}"',
+                branches = [{"name": "main", "selector": f'labels.team == "t{0 if dense else i}"',
                              "receiver": "shared/default"}]
             (folder / "alertmanager.yml").write_text(
-                json.dumps({"route": {"routes": branches}}), encoding="utf-8")
+                json.dumps({"route": {"name": "root", "routes": branches}}), encoding="utf-8")
     path.write_text(json.dumps(general), encoding="utf-8")
 
 

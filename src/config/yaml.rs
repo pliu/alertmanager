@@ -37,6 +37,7 @@ const DOCUMENT: Shape = Map(&[
     ("time_intervals", List(&INTERVAL)),
 ]);
 const ROUTE_FIELDS: &[(&str, Shape)] = &[
+    ("name", Text),
     ("selector", Text),
     ("continue", Bool),
     ("receiver", Text),

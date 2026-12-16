@@ -30,6 +30,12 @@ The [example](examples/alertmanager.yml) sends unmatched alerts to `http://127.0
 
 Every deployment requires a general file with `teams_dir` and at least one team. Operators own the fallback receiver, shared receivers, timing defaults, limits, inhibition and time intervals. Silences apply across teams. Add `teams/<team>/alertmanager.yml` for each team. See [payments](examples/teams/payments/alertmanager.yml) and [platform](examples/teams/platform/alertmanager.yml).
 
+Give every route a `name`, including the general fallback and each team root. Names must be unique within a tree. Different teams can reuse a name. Avoid slashes, control characters and surrounding whitespace. Renaming a node preserves its group keys and notification history.
+
+Use the **Team** selector in the UI to filter alert groups and configuration. The selection stays in the URL when you switch between Alerts and Status. Choose **General fallback** for unmatched groups and general settings.
+
+On Alerts, select a team and leave **Routing node** set to **All nodes** to see groups across its entire tree. Selecting a node shows only groups it delivers directly, excluding its children. Changing teams resets the node selection. CEL and suppression filters still apply.
+
 The server evaluates all trees. A team may reference its own receivers by bare name or general receivers as `shared/name`. Only when no team matches does the general fallback run. API queries, webhooks and metrics use qualified receiver names. Use `groupKey` to distinguish groups that share a receiver. All team authors must be trusted because any tree can select any alert and reference files accessible to the server.
 
 ```sh

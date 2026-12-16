@@ -126,11 +126,12 @@ fn write_team(file: &std::path::Path, team: &str) {
     std::fs::write(dir.join("alertmanager.yml"), team).unwrap();
 }
 
-const DATA: &str = "route: {routes: [{selector: 'true', receiver: shared/db}]}";
+const DATA: &str =
+    "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/db}]}";
 
 fn yaml(webhook: &str) -> String {
     format!(
-        "teams_dir: teams\nroute:\n  receiver: db\n  group_by: [alertname]\n  group_wait: 10ms\n  group_interval: 1h\n\
+        "teams_dir: teams\nroute:\n  name: fallback\n  receiver: db\n  group_by: [alertname]\n  group_wait: 10ms\n  group_interval: 1h\n\
          receivers:\n- name: db\n  webhook_configs:\n  - url: {webhook}\n"
     )
 }
@@ -242,10 +243,12 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
     std::fs::write(
         &server.config_file,
         r#"route:
+  name: fallback
   receiver: missing
   group_interval: 0s
   routes:
-  - selector: 'labels.alertname.matches("[")'
+  - name: invalid
+    selector: 'labels.alertname.matches("[")'
 receivers: []
 "#,
     )
@@ -547,7 +550,7 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
     write_team(&file, DATA);
     std::fs::write(
         &file,
-        "teams_dir: teams\nroute: {receiver: db}\nreceivers: [{name: db}]",
+        "teams_dir: teams\nroute: {name: fallback, receiver: db}\nreceivers: [{name: db}]",
     )
     .unwrap();
     let app = App::new(
@@ -636,7 +639,7 @@ async fn no_dead_source_after_reload() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("am.yml");
     write_team(&file, DATA);
-    std::fs::write(&file,"teams_dir: teams\nroute: {receiver: db, group_wait: 3m}\nreceivers: [{name: db}]\ninhibit_rules:\n  - selector: 'source.labels.alertname == \"Source\" && target.labels.alertname == \"Target\"'\n").unwrap();
+    std::fs::write(&file,"teams_dir: teams\nroute: {name: fallback, receiver: db, group_wait: 3m}\nreceivers: [{name: db}]\ninhibit_rules:\n  - selector: 'source.labels.alertname == \"Source\" && target.labels.alertname == \"Target\"'\n").unwrap();
     let now = DateTime::UNIX_EPOCH;
     let app = App::new(
         file.clone(),
@@ -718,6 +721,7 @@ async fn reload_preserves_only_the_pending_branch_at_capacity() {
 teams_dir: teams
 global: {max_groups: 2}
 route:
+  name: fallback
   receiver: main
   group_by: [alertname]
   group_wait: 0s
@@ -729,9 +733,10 @@ receivers: [{name: main}, {name: fast}, {name: slow}]
     write_team(
         &file,
         r#"route:
+  name: root
   routes:
-    - {receiver: shared/fast, selector: 'true', continue: true}
-    - {receiver: shared/slow, selector: 'labels.alertname == "A"', group_interval: 1h}
+    - {name: fast, receiver: shared/fast, selector: 'true', continue: true}
+    - {name: slow, receiver: shared/slow, selector: 'labels.alertname == "A"', group_interval: 1h}
 "#,
     );
     let now = Utc::now();
@@ -770,9 +775,9 @@ async fn replayed_resolution_does_not_displace_a_live_refresh() {
     let file = tmp.path().join("am.yml");
     write_team(
         &file,
-        "route: {routes: [{selector: 'true', receiver: shared/main}]}",
+        "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/main}]}",
     );
-    std::fs::write(&file,"teams_dir: teams\nglobal: {max_groups: 1}\nroute: {receiver: main, group_by: [alertname], group_wait: 0s, group_interval: 1s}\nreceivers: [{name: main}]").unwrap();
+    std::fs::write(&file,"teams_dir: teams\nglobal: {max_groups: 1}\nroute: {name: fallback, receiver: main, group_by: [alertname], group_wait: 0s, group_interval: 1s}\nreceivers: [{name: main}]").unwrap();
     let now = Utc::now();
     let app = App::new(
         file.clone(),
@@ -810,7 +815,7 @@ async fn two_teams_share_one_receiver_but_keep_independent_delivery_history() {
             format!(
                 r#"teams_dir: teams
 global: {{max_groups: 2}}
-route: {{receiver: fallback, group_by: [alertname], group_wait: 0s, group_interval: 200ms}}
+route: {{name: fallback, receiver: fallback, group_by: [alertname], group_wait: 0s, group_interval: 200ms}}
 receivers:
   - name: fallback
   - name: log
@@ -828,8 +833,9 @@ receivers:
                 format!(
                     r#"
 route:
+  name: root
   group_interval: {interval}
-  routes: [{{selector: 'true', receiver: shared/log}}]
+  routes: [{{name: main, selector: 'true', receiver: shared/log}}]
 "#
                 ),
             )

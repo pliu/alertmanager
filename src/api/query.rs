@@ -4,11 +4,14 @@ use regex::Regex;
 use regex_syntax::hir::{Hir, Look};
 
 use crate::alerts::LabelSet;
+use crate::config::TeamFilter;
 use crate::selector::{Selector, SelectorCache};
 
 use super::error::ApiError;
 
 pub(super) struct AlertQuery {
+    team: TeamFilter,
+    node: Option<String>,
     filters: Vec<Arc<Selector>>,
     receiver: Option<Regex>,
     pub(super) active: bool,
@@ -45,6 +48,8 @@ impl AlertQuery {
         cache: &SelectorCache,
     ) -> Result<Self, ApiError> {
         let mut params = Self {
+            team: TeamFilter::All,
+            node: None,
             filters: Vec::new(),
             receiver: None,
             active: true,
@@ -60,10 +65,27 @@ impl AlertQuery {
                 "silenced" => params.silenced = parse_bool(&name, &value)?,
                 "inhibited" => params.inhibited = parse_bool(&name, &value)?,
                 "muted" if groups => params.muted = parse_bool(&name, &value)?,
+                "team" if groups => params.team = parse_team(&value)?,
+                "node" if groups => params.node = (!value.is_empty()).then(|| value.into_owned()),
                 _ => {}
             }
         }
         Ok(params)
+    }
+
+    pub(super) fn matches_route(&self, route: &crate::dispatch::Route) -> bool {
+        let team = route.team.as_ref();
+        self.team.matches(team)
+            && self.node.as_deref().is_none_or(|node| {
+                // A qualified name distinguishes same-named nodes in the all-teams view.
+                match node.split_once('/') {
+                    Some((owner, name)) => {
+                        owner == team.map_or("shared", crate::config::TeamId::as_str)
+                            && name == route.name
+                    }
+                    None => node == route.name,
+                }
+            })
     }
 
     pub(super) fn matches_labels(&self, labels: &LabelSet) -> bool {
@@ -77,6 +99,10 @@ impl AlertQuery {
             .as_ref()
             .is_none_or(|regex| regex.is_match(name))
     }
+}
+
+pub(super) fn parse_team(value: &str) -> Result<TeamFilter, ApiError> {
+    TeamFilter::parse(value).map_err(|error| ApiError::bad_request(format!("team: {error}")))
 }
 
 pub(super) fn parse_bool(name: &str, value: &str) -> Result<bool, ApiError> {

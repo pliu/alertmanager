@@ -296,6 +296,12 @@ impl Pipeline {
     pub fn groups(&self) -> Vec<GroupView> {
         self.dispatcher.groups()
     }
+    pub(crate) fn groups_matching(
+        &self,
+        matches: impl Fn(&crate::dispatch::Route) -> bool,
+    ) -> Vec<GroupView> {
+        self.dispatcher.groups_matching(matches)
+    }
     pub fn group_count(&self) -> usize {
         self.dispatcher.group_count()
     }

@@ -68,6 +68,7 @@ pub struct AlertView {
 pub struct GroupView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team: Option<crate::config::TeamId>,
+    pub node: String,
     pub group_key: String,
     pub labels: BTreeMap<String, String>,
     pub receiver: Receiver,

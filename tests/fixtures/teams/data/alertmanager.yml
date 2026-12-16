@@ -1,11 +1,15 @@
 route:
+  name: root
   routes:
-    - selector: labels.team == "db"
+    - name: database
+      selector: labels.team == "db"
       receiver: primary
       continue: true
       routes:
-        - selector: labels.severity == "critical"
-    - selector: labels.team == "db"
+        - name: critical
+          selector: labels.severity == "critical"
+    - name: audit
+      selector: labels.team == "db"
       receiver: audit
 receivers:
   - name: primary

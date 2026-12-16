@@ -124,7 +124,7 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
             let routes = Router::from_config(&config).find(&labels);
             table(
                 out,
-                ["Team", "Receiver", "Route ID"],
+                ["Team", "Receiver", "Node", "Route ID"],
                 routes.iter().map(|route| {
                     [
                         route
@@ -132,6 +132,7 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
                             .as_ref()
                             .map_or("(general)", config::TeamId::as_str),
                         &*route.receiver,
+                        &*route.name,
                         &*route.id,
                     ]
                 }),

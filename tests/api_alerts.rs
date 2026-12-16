@@ -21,14 +21,14 @@ const GROUPS: &str = "/api/v2/alerts/groups";
 const DEFAULT_END: &str = "2026-01-01T10:07:00.000Z";
 const BASIC: &str = r#"
 global: {resolve_timeout: 7m}
-route: {receiver: db, group_by: [alertname], group_wait: 1h}
+route: {name: fallback, receiver: db, group_by: [alertname], group_wait: 1h}
 receivers: [{name: db}]
 "#;
 
 fn setup(yaml: &str) -> (Arc<App>, Router) {
     setup_with_team(
         yaml,
-        "route: {routes: [{selector: 'false', receiver: shared/db}]}",
+        "route: {name: root, routes: [{name: main, selector: 'false', receiver: shared/db}]}",
     )
 }
 
@@ -75,12 +75,13 @@ fn alert(labels: Value, receivers: Value) -> Value {
 
 fn group(labels: Value, receiver: &str, alerts: Vec<Value>) -> Value {
     let (name, value) = labels.as_object().unwrap().iter().next().unwrap();
-    let route = match name.as_str() {
-        "alertname" => "{}/{true}#2",
-        "bucket" if value == "timed" => r#"{}/{labels.alertname == "Timed"}"#,
-        _ => "{}",
+    let (route, node) = match name.as_str() {
+        "alertname" => ("{}/{true}#2", "db"),
+        "bucket" if value == "timed" => (r#"{}/{labels.alertname == "Timed"}"#, "timed"),
+        _ => ("{}", "fallback"),
     };
     let mut group = json!({
+        "node": node,
         "labels": labels,
         "receiver": {"name": receiver},
         "routeLabels": {},
@@ -107,6 +108,7 @@ async fn accepts_prometheus_batch_and_returns_complete_alerts_groups_and_receive
         r#"
 global: {resolve_timeout: 7m}
 route:
+  name: fallback
   receiver: unused
   group_by: [alertname]
   group_wait: 1h
@@ -114,10 +116,11 @@ receivers: [{name: web}, {name: db}, {name: unused}]
 "#,
         r#"
 route:
+  name: root
   routes:
-  - {selector: 'true', receiver: shared/web, continue: true}
-  - {selector: 'true', receiver: shared/db, continue: true}
-  - {selector: 'true', receiver: shared/web}
+  - {name: web, selector: 'true', receiver: shared/web, continue: true}
+  - {name: db, selector: 'true', receiver: shared/db, continue: true}
+  - {name: web-copy, selector: 'true', receiver: shared/web}
 "#,
     );
     empty_ok(
@@ -167,12 +170,13 @@ route:
     }
     let expected_groups = |labels, alerts: Vec<Value>| {
         [
-            ("shared/db", "#2"),
-            ("shared/web", "#3"),
-            ("shared/web", ""),
+            ("shared/db", "#2", "db"),
+            ("shared/web", "#3", "web-copy"),
+            ("shared/web", "", "web"),
         ]
-        .map(|(receiver, suffix)| {
+        .map(|(receiver, suffix, node)| {
             let mut result = group(json!({"alertname": labels}), receiver, alerts.clone());
+            result["node"] = json!(node);
             result["groupKey"] = json!(result["groupKey"].as_str().unwrap().replace("#2", suffix));
             result
         })
@@ -210,6 +214,53 @@ route:
     assert_eq!(
         get(&router, "/api/v2/receivers", &[], StatusCode::OK).await,
         json!([{"name":"shared/db"},{"name":"shared/unused"},{"name":"shared/web"}])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_filter_selects_direct_groups_even_when_children_inherit_the_receiver() {
+    let (_app, router) = setup_with_team(
+        BASIC,
+        r#"
+route:
+  name: root
+  routes:
+    - name: database
+      selector: 'true'
+      receiver: shared/db
+      routes:
+        - {name: urgent, selector: 'labels.severity == "critical"'}
+        - {name: inactive, selector: 'false'}
+"#,
+    );
+    let team = ("team", "data");
+    assert_eq!(
+        get(&router, "/api/v2/routes", &[team], StatusCode::OK).await,
+        json!(["data/database", "data/urgent", "data/inactive"])
+    );
+    empty_ok(
+        post(
+            &router,
+            r#"[
+        {"labels":{"alertname":"Slow","severity":"warning"}},
+        {"labels":{"alertname":"Down","severity":"critical"}}
+    ]"#,
+        )
+        .await,
+    )
+    .await;
+    for (node, alert) in [("database", "Slow"), ("urgent", "Down")] {
+        let groups = get(&router, GROUPS, &[team, ("node", node)], StatusCode::OK).await;
+        assert_eq!(groups.as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["node"], node);
+        assert_eq!(groups[0]["labels"]["alertname"], alert);
+        assert_eq!(groups[0]["receiver"]["name"], "shared/db");
+    }
+    let all = get(&router, GROUPS, &[team], StatusCode::OK).await;
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert_eq!(
+        get(&router, GROUPS, &[team, ("node", "root")], StatusCode::OK).await,
+        json!([])
     );
 }
 
@@ -414,9 +465,10 @@ async fn one_alert_keeps_distinct_route_muting_in_group_queries() {
     let (app, router) = setup_with_team(
         &format!("{BASIC}time_intervals: [{{name: always, time_intervals: [{{}}]}}]\n"),
         r#"route:
+  name: root
   routes:
-    - {selector: 'true', receiver: shared/db, continue: true, mute_time_intervals: [always]}
-    - {selector: 'true', receiver: shared/db}
+    - {name: maintenance, selector: 'true', receiver: shared/db, continue: true, mute_time_intervals: [always]}
+    - {name: regular, selector: 'true', receiver: shared/db}
 "#,
     );
     assert_eq!(
@@ -441,6 +493,7 @@ async fn reports_and_filters_silenced_inhibited_active_and_time_muted_alerts() {
         r#"
 global: {resolve_timeout: 7m}
 route:
+  name: fallback
   receiver: db
   group_by: [bucket]
   group_wait: 1h
@@ -454,8 +507,10 @@ time_intervals:
 "#,
         r#"
 route:
+  name: root
   routes:
-  - selector: 'labels.alertname == "Timed"'
+  - name: timed
+    selector: 'labels.alertname == "Timed"'
     receiver: shared/db
     mute_time_intervals: [maintenance]
 "#,
@@ -590,7 +645,7 @@ route:
 async fn returns_complete_status_with_redacted_effective_configuration() {
     let (app, router) = setup(
         r#"
-route: {receiver: db}
+route: {name: fallback, receiver: db}
 receivers:
 - name: db
   webhook_configs:

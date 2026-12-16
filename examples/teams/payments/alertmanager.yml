@@ -1,10 +1,13 @@
 route:
+  name: payments
   group_wait: 5s
   routes:
-    - selector: 'labels.service == "checkout"'
+    - name: checkout
+      selector: 'labels.service == "checkout"'
       receiver: on-call
       continue: true
-    - selector: 'labels.service == "checkout" && labels.severity == "critical"'
+    - name: critical-checkout
+      selector: 'labels.service == "checkout" && labels.severity == "critical"'
       receiver: shared/incident-log
 receivers:
   - name: on-call

@@ -37,6 +37,40 @@ async function check(page, base, root) {
   const owners = page.locator(".group-receiver");
   assert.match(await owners.first().innerText(), /Team payments .*shared\/local/);
   assert.match(await owners.nth(1).innerText(), /Team platform .*shared\/local/);
+  const picker = page.getByRole("combobox", { name: "Team" });
+  const node = page.getByRole("combobox", { name: "Routing node" });
+  assert.equal(await page.locator("#receiver").count(), 0);
+  await node.selectOption("platform/main");
+  await page.locator(".alert-totals dd").first().getByText("1", { exact: true }).waitFor();
+  assert.match(await owners.first().innerText(), /Team platform .*Node main/);
+  assert.equal(new URLSearchParams(new URL(page.url()).hash.split("?")[1]).get("node"), "platform/main");
+  await picker.selectOption("payments");
+  await page.locator(".alert-totals dd").first().getByText("1", { exact: true }).waitFor();
+  assert.equal(await groups.count(), 1);
+  await owners.filter({ hasText: "Team payments" }).waitFor();
+  assert.equal(await node.inputValue(), "");
+  assert.equal(await node.locator("option:checked").textContent(), "All nodes");
+  await node.selectOption("payments/main");
+  await page.waitForURL(/node=payments%2Fmain/);
+  await page.reload();
+  await group.waitFor();
+  assert.equal(await picker.inputValue(), "payments");
+  assert.equal(await node.inputValue(), "payments/main");
+  await page.getByRole("link", { name: "Status", exact: true }).click();
+  const config = page.locator(".configuration code");
+  await config.filter({ hasText: "payments:" }).waitFor();
+  assert.doesNotMatch(await config.textContent(), /platform:/);
+  await picker.selectOption("platform");
+  await config.filter({ hasText: "platform:" }).waitFor();
+  assert.doesNotMatch(await config.textContent(), /payments:/);
+  await picker.selectOption("shared");
+  await config.filter({ hasText: "global:" }).waitFor();
+  assert.doesNotMatch(await config.textContent(), /platform:|payments:/);
+  await page.getByRole("link", { name: "Alerts", exact: true }).click();
+  await page.locator(".empty").waitFor();
+  assert.equal(await picker.inputValue(), "shared");
+  await picker.selectOption("");
+  await groups.nth(1).waitFor();
   await group.click();
   assert.equal(await groups.nth(1).getAttribute("aria-expanded"), "false");
   await page.locator(".filters-toggle").click();
@@ -76,6 +110,9 @@ async function check(page, base, root) {
   });
   await page.goto(base + "/#/alerts");
   await page.locator(".group-receiver").filter({ hasText: "General fallback" }).waitFor();
+  await picker.selectOption("shared");
+  await owners.filter({ hasText: "General fallback" }).waitFor();
+  assert.equal(await owners.count(), 1);
   await fs.writeFile(path.join(root, "teams/payments/alertmanager.yml"), "route: [");
   await fs.mkdir(path.join(root, "teams/broken"));
   await fs.appendFile(path.join(root, "teams/platform/alertmanager.yml"), "receivers: [{name: alerts}]\n");
@@ -89,6 +126,23 @@ async function check(page, base, root) {
   await page.goto(base + "/#/status");
   await page.getByText(/Using previous version .*payments/).waitFor();
   await page.getByText(/Skipped teams .*broken/).waitFor();
+  await picker.selectOption("payments");
+  await page.getByText(/Using previous version .*payments/).waitFor();
+  await config.filter({ hasText: "payments:" }).waitFor();
+  assert.doesNotMatch(await config.textContent(), /platform:/);
+  await page.request.post(base + "/api/v2/alerts", {
+    data: [{ labels: { alertname: "Queue", severity: "warning", service: "archive" } }],
+  });
+  await page.getByRole("link", { name: "Alerts", exact: true }).click();
+  await groups.nth(1).waitFor();
+  assert.equal(await groups.count(), 2);
+  await node.selectOption("payments/archive");
+  await page.locator(".alert-totals dd").first().getByText("1", { exact: true }).waitFor();
+  assert.match(await group.innerText(), /Queue/);
+  await node.selectOption("");
+  await groups.nth(1).waitFor();
+  assert.equal(await picker.inputValue(), "payments");
+  assert.equal(await owners.filter({ hasText: "Team payments" }).count(), 2);
   assert.deepEqual(errors, []);
 }
 
@@ -97,12 +151,16 @@ async function main() {
   await fs.access(binary, fs.constants.X_OK);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "alertmanager-browser-"));
   const config = path.join(root, "config.yml");
-  await fs.writeFile(config, "teams_dir: teams\nroute: {receiver: local, group_by: [alertname]}\nreceivers: [{name: local}]\n");
+  await fs.writeFile(config, "teams_dir: teams\nroute: {name: fallback, receiver: local, group_by: [alertname]}\nreceivers: [{name: local}]\n");
   for (const team of ["payments", "platform"]) {
     const dir = path.join(root, "teams", team);
     await fs.mkdir(dir, { recursive: true });
+    const branches = [{ name: "main", selector: 'labels.severity == "critical"', receiver: "shared/local" }];
+    if (team === "payments") {
+      branches.push({ name: "archive", selector: 'labels.service == "archive"', receiver: "shared/local" });
+    }
     await fs.writeFile(path.join(dir, "alertmanager.yml"),
-      "route: {routes: [{selector: 'labels.severity == \"critical\"', receiver: shared/local}]}\n");
+      `route:\n  name: root\n  routes: ${JSON.stringify(branches)}\n`);
   }
   const server = spawn(binary, [
     "--config-file", config, "--data-dir", root, "--listen-address=127.0.0.1:0", "--log-format=json",

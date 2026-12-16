@@ -13,7 +13,7 @@ pub struct Team {
     pub path: PathBuf,
     declaration: Value,
     version: [u8; 32],
-    receivers: BTreeMap<String, Arc<Receiver>>,
+    pub(super) receivers: BTreeMap<String, Arc<Receiver>>,
 }
 
 fn at(path: &Path, mut error: ConfigError) -> ConfigError {
@@ -93,18 +93,17 @@ fn compile_root(
 }
 
 pub(super) fn unused(config: &mut Config) {
-    fn collect(route: &RouteConfig, used: &mut BTreeSet<String>) {
-        used.insert(route.receiver.clone());
-        for child in &route.routes {
-            collect(child, used);
-        }
-    }
     let mut used = BTreeSet::new();
-    collect(&config.route, &mut used);
-    for team in config.teams.values() {
-        collect(&team.root, &mut used);
+    for root in std::iter::once(&config.route).chain(config.teams.values().map(|team| &team.root)) {
+        root.visit(&mut |route| {
+            used.insert(route.receiver.as_str());
+        });
     }
-    for name in config.receivers.keys().filter(|n| !used.contains(*n)) {
+    for name in config
+        .receivers
+        .keys()
+        .filter(|n| !used.contains(n.as_str()))
+    {
         config.warnings.push(format!("unused receiver {name:?}"));
     }
 }
@@ -160,12 +159,13 @@ pub use selection::{load, reload};
 mod tests {
     use super::*;
     use std::fs;
-    const GENERAL: &str = "teams_dir: teams\nroute: {receiver: other, group_wait: 5s}\nreceivers: [{name: other}, {name: audit}]\n";
+    const GENERAL: &str = "teams_dir: teams\nroute: {name: fallback, receiver: other, group_wait: 5s}\nreceivers: [{name: other}, {name: audit}]\n";
     const LOCAL: &str = r#"
 route:
+  name: root
   routes:
-    - {selector: 'true', receiver: page, continue: true}
-    - {selector: 'true', receiver: shared/audit}
+    - {name: primary, selector: 'true', receiver: page, continue: true}
+    - {name: audit, selector: 'true', receiver: shared/audit}
 receivers:
   - name: page
     webhook_configs: [{url_file: hook.url}]
@@ -244,7 +244,7 @@ receivers:
         .unwrap();
         fs::write(
             tmp.path().join("teams/platform/alertmanager.yml"),
-            "global: {}\nroute: {receiver: page}",
+            "global: {}\nroute: {name: fallback, receiver: page}",
         )
         .unwrap();
         let err = load(&path).unwrap_err().to_string();
@@ -275,8 +275,9 @@ receivers:
         let team = dir.join("alertmanager.yml");
         let yaml = r#"
 route:
+  name: root
   routes:
-    - {selector: 'true', receiver: page, mute_time_intervals: [always]}
+    - {name: muted, selector: 'true', receiver: page, mute_time_intervals: [always]}
 receivers:
   - name: page
     webhook_configs:

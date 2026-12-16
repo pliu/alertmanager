@@ -16,6 +16,7 @@ impl Router {
 
 pub struct Route {
     pub team: Option<TeamId>,
+    pub name: String,
     pub id: String,
     pub options: RouteOptions,
     pub mute_time_intervals: Vec<TimeInterval>,

@@ -211,6 +211,30 @@ async fn reports_an_alert_resolved_while_the_server_was_stopped() {
 }
 
 #[tokio::test]
+async fn renaming_a_node_updates_groups_without_repeating_notifications() {
+    let mut server = start().await;
+    server.ingest(&[alert("node-1")]).await;
+    let sent = expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
+    server.write_team(
+        "test",
+        "route: {name: root, routes: [{name: renamed, selector: 'true', receiver: shared/primary}]}",
+    );
+    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    let groups = expect_status(
+        server.get("/api/v2/alerts/groups?node=renamed"),
+        StatusCode::OK,
+    )
+    .await
+    .json::<Vec<Value>>()
+    .await
+    .unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["node"], "renamed");
+    assert_eq!(groups[0]["groupKey"], sent.body["groupKey"]);
+    server.expect_quiet().await;
+}
+
+#[tokio::test]
 async fn valid_reload_sends_existing_alerts_to_the_new_receiver() {
     let mut server = start().await;
     server.ingest(&[alert("node-1")]).await;
@@ -228,7 +252,9 @@ async fn invalid_reload_keeps_the_original_receiver() {
     server.ingest(&[alert("node-1")]).await;
     expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
 
-    server.write_config("route: {receiver: missing}\nreceivers: [{name: replacement}]\n");
+    server.write_config(
+        "route: {name: fallback, receiver: missing}\nreceivers: [{name: replacement}]\n",
+    );
     let error = expect_status(server.post("/-/reload"), StatusCode::BAD_REQUEST)
         .await
         .text()
@@ -378,14 +404,15 @@ async fn nested_routes_and_webhooks_deduplicate_after_restart() {
 async fn api_shows_team_ownership_for_shared_groups_and_one_fallback() {
     let mut server = Harness::new().await;
     server.write_config(
-        "teams_dir: teams\nroute: {receiver: other}\nreceivers: [{name: other},{name: log}]",
+        "teams_dir: teams\nroute: {name: fallback, receiver: other}\nreceivers: [{name: other},{name: log}]\ntime_intervals: [{name: work, time_intervals: [{}]}, {name: unused, time_intervals: [{}]}]",
     );
     for team in ["payments", "ops"] {
         server.write_team(
             team,
             r#"
 route:
-  routes: [{selector: 'labels.instance == "both"', receiver: shared/log}]
+  name: root
+  routes: [{name: main, selector: 'labels.instance == "both"', receiver: shared/log, active_time_intervals: [work]}]
 receivers:
   - name: local
     webhook_configs: [{url: https://example.invalid/hidden-token}]
@@ -413,9 +440,36 @@ receivers:
     assert_eq!(groups[0]["team"], "ops");
     assert_eq!(groups[1]["team"], "payments");
     assert_ne!(groups[0]["groupKey"], groups[1]["groupKey"]);
+    assert_eq!(get("/api/v2/teams").await, json!(["ops", "payments"]));
+    assert_eq!(
+        get("/api/v2/routes").await,
+        json!(["shared/fallback", "ops/main", "payments/main"])
+    );
+    assert_eq!(
+        get("/api/v2/routes?team=payments").await,
+        json!(["payments/main"])
+    );
+    assert_eq!(
+        get("/api/v2/alerts/groups?node=payments%2Fmain").await,
+        json!([groups[1]])
+    );
+    assert_eq!(
+        get("/api/v2/alerts/groups?team=ops&node=payments%2Fmain").await,
+        json!([])
+    );
+    assert_eq!(
+        get("/api/v2/alerts/groups?team=payments&receiver=shared%2Flog").await,
+        json!([groups[1]])
+    );
+    assert_eq!(get("/api/v2/alerts/groups?team=unknown").await, json!([]));
     let fallback = get("/api/v2/alerts/groups?receiver=shared%2Fother").await;
     assert_eq!(fallback.as_array().unwrap().len(), 1);
     assert!(fallback[0].get("team").is_none());
+    assert_eq!(get("/api/v2/alerts/groups?team=shared").await, fallback);
+    assert_eq!(
+        get("/api/v2/alerts/groups?node=shared%2Ffallback").await,
+        fallback
+    );
     let status = get("/api/v2/status").await;
     assert_eq!(
         status["config"]["teams"]["applied"],
@@ -424,17 +478,45 @@ receivers:
     let yaml = status["config"]["original"].as_str().unwrap();
     assert!(yaml.contains("payments/local") && yaml.contains("shared/log"));
     assert!(!yaml.contains("hidden-token"));
+    let payments = get("/api/v2/status?team=payments").await;
+    let yaml = payments["config"]["original"].as_str().unwrap();
+    assert!(!yaml.contains("hidden-token"));
+    let selected: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
+    assert_eq!(selected["teams"].as_mapping().unwrap().len(), 1);
+    assert_eq!(selected["teams"]["payments"]["name"], "root");
+    assert_eq!(selected["teams"]["payments"]["routes"][0]["name"], "main");
+    assert_eq!(selected["receivers"].as_sequence().unwrap().len(), 2);
+    assert_eq!(selected["receivers"][0]["name"], "payments/local");
+    assert_eq!(selected["receivers"][1]["name"], "shared/log");
+    assert_eq!(selected["time_intervals"].as_sequence().unwrap().len(), 1);
+    assert_eq!(selected["time_intervals"][0]["name"], "work");
+    let general = get("/api/v2/status?team=shared").await;
+    let yaml = general["config"]["original"].as_str().unwrap();
+    assert!(yaml.contains("shared/other") && yaml.contains("shared/log"));
+    assert!(!yaml.contains("payments") && !yaml.contains("ops/local"));
+    expect_status(
+        server.get("/api/v2/status?team=missing"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    for path in ["/api/v2/status", "/api/v2/alerts/groups"] {
+        expect_status(
+            server.get(&format!("{path}?team=bad.name")),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
 async fn reload_publishes_only_usable_edits_and_reports_active_versions() {
     let mut server = Harness::new().await;
     server.write_config(
-        "teams_dir: teams\nroute: {receiver: fallback}\nreceivers: [{name: fallback}]",
+        "teams_dir: teams\nroute: {name: fallback, receiver: fallback}\nreceivers: [{name: fallback}]",
     );
     let local = |name: &str| {
         format!(
-            "route: {{routes: [{{selector: 'true', receiver: {name}}}]}}\nreceivers: [{{name: {name}}}]"
+            "route: {{name: root, routes: [{{name: main, selector: 'true', receiver: {name}}}]}}\nreceivers: [{{name: {name}}}]"
         )
     };
     server.write_team("ops", &local("old"));
@@ -509,7 +591,7 @@ async fn adding_and_removing_a_team_keeps_sibling_history() {
     expect_delivery(&mut server, PRIMARY, "firing", &["first"]).await;
     server.write_team(
         "new",
-        "route: {routes: [{selector: 'true', receiver: shared/primary}]}",
+        "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/primary}]}",
     );
     expect_status(server.post("/-/reload"), StatusCode::OK).await;
     let added = expect_delivery(&mut server, PRIMARY, "firing", &["first"]).await;
@@ -656,7 +738,7 @@ async fn restart_preserves_staggered_resolutions() {
 async fn changing_continue_preserves_an_owed_sibling_resolution() {
     let mut s = Harness::new().await;
     s.configure(PRIMARY, NO_REPEAT, "");
-    let team = "route:\n  routes:\n    - {selector: 'true', receiver: shared/primary, continue: true}\n    - {selector: 'true', receiver: shared/primary, group_interval: 1500ms}";
+    let team = "route:\n  name: root\n  routes:\n    - {name: fast, selector: 'true', receiver: shared/primary, continue: true}\n    - {name: slow, selector: 'true', receiver: shared/primary, group_interval: 1500ms}";
     s.write_team("test", team);
     s.start().await;
     let a = alert("a");
@@ -679,15 +761,15 @@ async fn changing_continue_preserves_an_owed_sibling_resolution() {
 #[tokio::test]
 async fn repaired_team_uses_its_new_directory_during_partial_reload() {
     let mut s = Harness::new().await;
-    let general = "teams_dir: teams\nroute: {receiver: default, group_wait: 0s}\nreceivers: [{name: default}]";
-    let team = "route: {routes: [{selector: 'true', receiver: local}]}\nreceivers: [{name: local, webhook_configs: [{url_file: local.url}]}]";
+    let general = "teams_dir: teams\nroute: {name: fallback, receiver: default, group_wait: 0s}\nreceivers: [{name: default}]";
+    let team = "route: {name: root, routes: [{name: main, selector: 'true', receiver: local}]}\nreceivers: [{name: local, webhook_configs: [{url_file: local.url}]}]";
     s.write_config(general);
     s.write_team("first", team);
     s.write_team_file("first", "local.url", &format!("{}/old", s.webhook_url()));
     for id in ["second", "third"] {
         s.write_team(
             id,
-            "route: {routes: [{selector: 'false', receiver: shared/default}]}",
+            "route: {name: root, routes: [{name: main, selector: 'false', receiver: shared/default}]}",
         );
     }
     s.start().await;
@@ -697,7 +779,7 @@ async fn repaired_team_uses_its_new_directory_during_partial_reload() {
         std::fs::write(
             new.join(id).join("alertmanager.yml"),
             if id == "third" {
-                "route: {routes: [{selector: 'false', receiver: shared/default}]}"
+                "route: {name: root, routes: [{name: main, selector: 'false', receiver: shared/default}]}"
             } else {
                 "route: ["
             },
@@ -738,9 +820,9 @@ async fn restart_preserves_batched_resolutions() {
 #[tokio::test]
 async fn equivalent_url_file_paths_share_notification_history() {
     let mut server = Harness::new().await;
-    let general = "teams_dir: teams\nroute: {receiver: fallback, group_wait: 50ms, group_interval: 200ms}\nreceivers: [{name: fallback}]";
+    let general = "teams_dir: teams\nroute: {name: fallback, receiver: fallback, group_wait: 50ms, group_interval: 200ms}\nreceivers: [{name: fallback}]";
     server.write_config(general);
-    server.write_team("ops","route: {routes: [{selector: 'true', receiver: local}]}\nreceivers: [{name: local, webhook_configs: [{url_file: url}]}]");
+    server.write_team("ops","route: {name: root, routes: [{name: main, selector: 'true', receiver: local}]}\nreceivers: [{name: local, webhook_configs: [{url_file: url}]}]");
     server.write_team_file("ops", "url", &format!("{}/ops", server.webhook_url()));
     server.start().await;
     server.ingest(&[alert("x")]).await;

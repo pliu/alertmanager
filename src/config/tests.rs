@@ -11,7 +11,7 @@ fn parse(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
 }
 use super::*;
 
-const BASIC: &str = "route: {receiver: default}\nreceivers: [{name: default}]\n";
+const BASIC: &str = "route: {name: fallback, receiver: default}\nreceivers: [{name: default}]\n";
 
 fn config(yaml: &str) -> Config {
     parse(yaml, Path::new(".")).unwrap()
@@ -124,7 +124,7 @@ fn defaults_and_warnings() {
 
     let config = config(
         r#"
-route: {receiver: default, repeat_interval: 1m}
+route: {name: fallback, receiver: default, repeat_interval: 1m}
 receivers:
   - name: default
     webhook_configs:
@@ -172,6 +172,7 @@ fn inherits_only_the_route_settings_that_can_be_inherited() {
     let mut config = config(
         r#"
 route:
+  name: fallback
   receiver: default
   group_by: ['...']
   group_wait: 7s
@@ -184,19 +185,23 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
     add_test_team(
         &mut config,
         r#"route:
+  name: root
   routes:
-    - selector: 'true'
+    - name: parent
+      selector: 'true'
       receiver: shared/other
       continue: true
       group_wait: 0
       mute_time_intervals: [weekends]
       active_time_intervals: [weekends]
       routes:
-        - selector: 'true'
+        - name: child
+          selector: 'true'
           group_by: []
           group_interval: 8m
           routes:
-            - selector: 'true'
+            - name: leaf
+              selector: 'true'
 "#,
     )
     .unwrap();
@@ -270,16 +275,20 @@ fn structural_errors_report_one_problem_with_its_path() {
         ("route: {}\n---\nreceivers: []", ""),
         ("route: null\nreceivers: []", "route"),
         (
-            "route: {routes: [{selector: true}]}\nreceivers: [{}]",
+            "route: {name: root, routes: [{name: main, selector: true}]}\nreceivers: [{}]",
             "route.routes[0].selector",
         ),
-        ("route: {routes: [null]}\nreceivers: []", "route.routes[0]"),
+        (
+            "route: {name: root, routes: [null]}\nreceivers: []",
+            "route.routes[0]",
+        ),
         ("route: {}\nreceivers: {name: default}", "receivers"),
         ("global: {max_groups: -1}", "global.max_groups"),
     ] {
         check_paths(&errors(yaml), &[path]);
     }
-    let duplicate = errors("route: {receiver: default, receiver: other}\nreceivers: []");
+    let duplicate =
+        errors("route: {name: fallback, receiver: default, receiver: other}\nreceivers: []");
     check_paths(&duplicate, &["route.receiver"]);
     assert!(duplicate.to_string().contains("duplicate YAML key"));
     let nested = errors("receivers: [{name: r, extra: {duplicate: 1, duplicate: 2}}]");
@@ -290,11 +299,48 @@ fn structural_errors_report_one_problem_with_its_path() {
 fn rejects_removed_webhook_limit() {
     for limit in [0, 1] {
         let error = errors(&format!(
-            "route: {{receiver: r}}\nreceivers: [{{name: r, webhook_configs: [{{url: https://example.org, max_alerts: {limit}}}]}}]"
+            "route: {{name: fallback, receiver: r}}\nreceivers: [{{name: r, webhook_configs: [{{url: https://example.org, max_alerts: {limit}}}]}}]"
         ));
         check_paths(&error, &["receivers[0].webhook_configs[0].max_alerts"]);
         assert!(error.to_string().contains("unknown key"));
     }
+}
+
+#[test]
+fn route_names_are_required_and_unique_throughout_each_tree() {
+    check_paths(
+        &errors("route: {receiver: default}\nreceivers: [{name: default}]"),
+        &["route.name"],
+    );
+    let mut base = config(BASIC);
+    let error = add_test_team(
+        &mut base,
+        r#"
+route:
+  name: root
+  routes:
+    - name: checkout
+      receiver: shared/default
+      selector: 'true'
+      routes:
+        - {name: root, selector: 'true'}
+        - {selector: 'false'}
+    - {name: checkout, receiver: shared/default, selector: 'true'}
+    - {name: ' ', receiver: shared/default, selector: 'true'}
+    - {name: 'bad/name', receiver: shared/default, selector: 'true'}
+"#,
+    )
+    .unwrap_err();
+    check_paths(
+        &error,
+        &[
+            "route.routes[0].routes[0].name",
+            "route.routes[0].routes[1].name",
+            "route.routes[1].name",
+            "route.routes[2].name",
+            "route.routes[3].name",
+        ],
+    );
 }
 
 #[test]
@@ -304,6 +350,7 @@ fn reports_required_and_root_fields() {
         &errors(
             r#"
 route:
+  name: fallback
   selector: 'true'
   continue: false
   mute_time_intervals: []
@@ -333,14 +380,17 @@ fn collects_unrelated_errors_with_indexed_paths() {
         &mut config(BASIC),
         r#"
 route:
+  name: root
   routes:
-    - {selector: 'true', receiver: shared/default}
-    - selector: 'labels.team == "db"'
+    - {name: first, selector: 'true', receiver: shared/default}
+    - name: missing-interval
+      selector: 'labels.team == "db"'
       receiver: shared/default
       mute_time_intervals: [missing]
-    - {selector: 'labels.team ==', receiver: shared/default}
-    - {receiver: shared/default}
-    - selector: 'true'
+    - {name: invalid-selector, selector: 'labels.team ==', receiver: shared/default}
+    - {name: missing-selector, receiver: shared/default}
+    - name: invalid-timing
+      selector: 'true'
       receiver: shared/default
       active_time_intervals: [missing]
       group_wait: wrong
@@ -372,6 +422,7 @@ fn validates_names_references_groups_and_durations() {
             r#"
 global: {resolve_timeout: 0}
 route:
+  name: fallback
   receiver: missing
   group_by: ['...', cluster, cluster, ""]
   group_interval: 0s
@@ -422,7 +473,7 @@ fn reports_legacy_and_unsupported_keys_with_specific_messages() {
         r#"
 templates: [old.tmpl]
 other: value
-route: {receiver: default, match: {}, match_re: {}, matchers: []}
+route: {name: fallback, receiver: default, match: {}, match_re: {}, matchers: []}
 receivers: [{name: default, email_configs: [], pagerduty_configs: []}]
 inhibit_rules:
   - selector: 'true'
@@ -533,7 +584,7 @@ fn loads_combined_certificate_and_key_pem() {
     let key = identity.signing_key.serialize_pem();
     let combined = directory.path().join("combined.pem");
     let yaml = r#"
-route: {receiver: r}
+route: {name: fallback, receiver: r}
 receivers:
   - name: r
     webhook_configs:
@@ -587,7 +638,7 @@ fn validates_webhook_combinations_urls_and_tls_files() {
     )
     .unwrap();
     let yaml = r#"
-route: {receiver: r}
+route: {name: fallback, receiver: r}
 receivers:
   - name: r
     webhook_configs:
@@ -651,7 +702,7 @@ receivers:
 fn reloads_secret_files_on_every_read_and_trims_content() {
     let directory = tempdir().unwrap();
     let yaml = r#"
-route: {receiver: r}
+route: {name: fallback, receiver: r}
 receivers:
   - name: r
     webhook_configs:
@@ -697,7 +748,7 @@ receivers:
 #[test]
 fn redacts_secrets_from_serialization_debug_display_and_errors() {
     let yaml = r#"
-route: {receiver: r}
+route: {name: fallback, receiver: r}
 receivers:
   - name: r
     webhook_configs:
@@ -738,7 +789,7 @@ receivers:
 #[test]
 fn malformed_flow_mapping_keys_do_not_leak_secrets() {
     let yaml = r#"
-route: {receiver: r}
+route: {name: fallback, receiver: r}
 receivers:
   - name: r
     webhook_configs:

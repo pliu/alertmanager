@@ -33,6 +33,7 @@ impl Config {
 }
 
 pub struct RouteConfig {
+    pub name: String,
     pub selector: Option<Selector>,        // None only for the root
     pub continue_matching: bool,
     pub options: RouteOptions,
@@ -71,6 +72,7 @@ global:
   max_concurrent_webhooks: 64 # active attempts across all receivers
 
 route:                         # required
+  name: fallback
   receiver: default            # fallback when no team matches
   group_by: [alertname]        # default: no labels; ["..."] means all labels
   group_wait: 30s              # the values shown are the defaults
@@ -111,8 +113,10 @@ Add `teams/data/alertmanager.yml` with the following tree. See [team routing](..
 ```yaml
 # teams/data/alertmanager.yml
 route:
+  name: data
   routes:
-    - selector: labels.team == "db"     # required in every child route
+    - name: database
+      selector: labels.team == "db"     # required in every child route
       continue: false
       receiver: shared/db
       mute_time_intervals: [weekends]   # not inherited
@@ -159,6 +163,8 @@ Warnings, which do not prevent loading:
 - an unused receiver
 
 ### Inheritance
+
+Every node requires a `name` unique within its tree, including the root. Names cannot be empty or contain slashes, control characters or surrounding whitespace.
 
 A child route inherits `receiver`, `group_by`, `group_wait`, `group_interval` and `repeat_interval` from its parent unless it sets them. An explicit `group_by: []` puts all alerts of the route into one group.
 

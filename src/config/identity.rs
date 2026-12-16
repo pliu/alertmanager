@@ -28,6 +28,33 @@ impl std::fmt::Display for TeamId {
     }
 }
 
+/// Ownership of routing trees and their groups, independent of the receiver.
+#[derive(Default)]
+pub(crate) enum TeamFilter {
+    #[default]
+    All,
+    General,
+    Team(TeamId),
+}
+
+impl TeamFilter {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        match value {
+            "" => Ok(Self::All),
+            "shared" => Ok(Self::General),
+            name => TeamId::parse(name).map(Self::Team),
+        }
+    }
+
+    pub fn matches(&self, owner: Option<&TeamId>) -> bool {
+        match self {
+            Self::All => true,
+            Self::General => owner.is_none(),
+            Self::Team(id) => owner == Some(id),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Scope<'a> {
     Shared,

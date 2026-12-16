@@ -102,7 +102,7 @@ function Group({ group, open, onToggle, onLabel, updatedAt }) {
                   <span class="state severity" key=${level} data-level=${level.toLowerCase()}>${level}</span>`)}
               </button>
             </h3>
-            <p class="group-receiver">${group.team ? `Team ${group.team} · ` : "General fallback · "}Receiver <span>${group.receiver.name}</span>
+            <p class="group-receiver">${group.team ? `Team ${group.team} · ` : "General fallback · "}Node <span>${group.node}</span> · Receiver <span>${group.receiver.name}</span>
               ${elapsed >= 0 && ` · Oldest ${age(elapsed)}`}
               ${suppressed > 0 && ` · ${suppressed} suppressed`}
             </p>
@@ -122,24 +122,45 @@ function Group({ group, open, onToggle, onLabel, updatedAt }) {
   `;
 }
 
+function NodePicker({ team, node, onChange }) {
+  const path = team ? `routes?${new URLSearchParams({ team })}` : "routes";
+  const { data: nodes, error } = useApiResource(path);
+  return html`
+    <label class="node-picker">
+      <span>Routing node</span>
+      <select id="node" aria-label="Routing node" value=${node}
+        onChange=${event => onChange(event.currentTarget.value)}>
+        <option value="">All nodes</option>
+        ${node && !nodes?.includes(node) && html`
+          <option value=${node}>${node}${nodes ? " (unavailable)" : ""}</option>
+        `}
+        ${nodes?.map(id => html`
+          <option key=${id} value=${id}>${team ? id.slice(id.indexOf("/") + 1) : id}</option>
+        `)}
+        ${error && html`<option disabled>Could not refresh nodes</option>`}
+      </select>
+    </label>
+  `;
+}
+
 export function Alerts({ onApply, ...options }) {
-  const { filter, receiver, silenced, inhibited } = options;
+  const { filter, team, node, silenced, inhibited } = options;
   const [draftFilter, setDraftFilter] = useState(filter);
-  const [draftReceiver, setDraftReceiver] = useState(receiver);
   const [opened, setOpened] = useState(() => new Set());
   const path = alertsPath(options);
   const { data, error, loading, updatedAt, loadedPath } = useApiResource(path);
-  const groups = visibleGroups(data, options);
+  // Keep previous results for a CEL error only within the selected node.
+  const loadedNode = new URLSearchParams(loadedPath?.split("?")[1]).get("node") ?? "";
+  const groups = loadedNode === node ? visibleGroups(data, options) : null;
   const stale = groups && (error || loadedPath !== path);
-  const filterCount = [filter, receiver, silenced, inhibited].filter(Boolean).length;
+  const filterCount = [filter, silenced, inhibited].filter(Boolean).length;
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   useLayoutEffect(() => setDraftFilter(filter), [filter]);
-  useLayoutEffect(() => setDraftReceiver(receiver), [receiver]);
 
   function apply(event) {
     event.preventDefault();
-    onApply({ ...options, filter: draftFilter, receiver: draftReceiver });
+    onApply({ ...options, filter: draftFilter });
   }
 
   function addLabel(name, value) {
@@ -158,14 +179,13 @@ export function Alerts({ onApply, ...options }) {
   }
 
   const filterError = error?.status === 400 && error.message.startsWith("filter:");
-  const receiverError = error?.status === 400 && error.message.startsWith("receiver:");
   useLayoutEffect(() => {
-    if (filterError || receiverError) setFiltersOpen(true);
-  }, [filterError, receiverError]);
+    if (filterError) setFiltersOpen(true);
+  }, [filterError]);
   const uniqueAlerts = new Set();
-  const receivers = new Set();
+  const nodes = new Set();
   for (const group of groups ?? []) {
-    receivers.add(group.receiver.name);
+    nodes.add(`${group.team ?? "shared"}/${group.node}`);
     for (const alert of group.alerts) uniqueAlerts.add(alert.fingerprint);
   }
 
@@ -174,7 +194,7 @@ export function Alerts({ onApply, ...options }) {
       <h1>Alerts</h1>
       <a class="button apply" href=${newSilenceAddress()}>New silence</a>
     </div>
-    ${updatedAt && html`
+    ${groups && updatedAt && html`
       <p class="freshness" data-stale=${String(Boolean(stale))} role="status">
         ${stale ? "Showing previous results. Last updated " : "Updated "}
         <${LocalTime} value=${updatedAt} />
@@ -184,15 +204,18 @@ export function Alerts({ onApply, ...options }) {
       <dl class="overview alert-totals" aria-label="Filtered alert totals">
         <div class="panel metric"><dt>Alert groups</dt><dd>${groups.length}</dd></div>
         <div class="panel metric"><dt>Unique alerts</dt><dd>${uniqueAlerts.size}</dd></div>
-        <div class="panel metric"><dt>Receivers</dt><dd>${receivers.size}</dd></div>
+        <div class="panel metric"><dt>Routing nodes</dt><dd>${nodes.size}</dd></div>
       </dl>
     `}
     <div class="panel filter-panel">
-      <button type="button" class="filters-toggle" aria-expanded=${filtersOpen}
-        aria-controls="alert-filters" onClick=${() => setFiltersOpen(!filtersOpen)}>
-        <span class="group-arrow" aria-hidden="true"></span>
-        Filters ${filterCount > 0 && html`<span class="count">${filterCount} applied</span>`}
-      </button>
+      <div class="filter-bar">
+        <${NodePicker} team=${team} node=${node} onChange=${node => onApply({ ...options, node })} />
+        <button type="button" class="filters-toggle" aria-expanded=${filtersOpen}
+          aria-controls="alert-filters" onClick=${() => setFiltersOpen(!filtersOpen)}>
+          <span class="group-arrow" aria-hidden="true"></span>
+          Filters ${filterCount > 0 && html`<span class="count">${filterCount} applied</span>`}
+        </button>
+      </div>
       <form id="alert-filters" hidden=${!filtersOpen} class="filters" autocomplete="off" onSubmit=${apply}>
         <div class="field">
           <label for="filter">CEL filter</label>
@@ -207,14 +230,6 @@ export function Alerts({ onApply, ...options }) {
               }
             }}></textarea>
           <div id="filter-error" role="alert">${filterError && html`<p class="error">${error.message}</p>`}</div>
-        </div>
-        <div class="field">
-          <label for="receiver">Receiver <span class="field-context">(regular expression)</span></label>
-          <input id="receiver" type="text" spellcheck=${false} value=${draftReceiver}
-            placeholder="All receivers"
-            aria-invalid=${receiverError ? "true" : null} aria-describedby=${receiverError ? "receiver-error" : null}
-            onInput=${event => setDraftReceiver(event.currentTarget.value)} />
-          <div id="receiver-error" role="alert">${receiverError && html`<p class="error">${error.message}</p>`}</div>
         </div>
         <div class="filter-actions">
           <label class="checkbox">
@@ -236,7 +251,7 @@ export function Alerts({ onApply, ...options }) {
       ${!loading && !error && groups?.length === 0 && html`<p class="panel empty">No alerts match the current filters.</p>`}
     </div>
     <div role="alert">
-      ${error && !filterError && !receiverError && html`<p class="error">${error.message}</p>`}
+      ${error && !filterError && html`<p class="error">${error.message}</p>`}
     </div>
     ${groups?.length > 0 && html`
       <section aria-labelledby="group-heading" class="group-section">

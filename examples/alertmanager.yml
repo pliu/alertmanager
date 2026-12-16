@@ -5,6 +5,7 @@ global:
   max_reload_buffer_alerts: 10000
   max_concurrent_webhooks: 64
 route:
+  name: fallback
   receiver: unmatched
   group_by: [alertname, cluster]
   group_wait: 30s

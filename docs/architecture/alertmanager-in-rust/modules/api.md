@@ -22,6 +22,8 @@ pub fn router(app: Arc<App>) -> axum::Router;
 | `GET /api/v2/silence/{id}` | Get a silence | 200, silence |
 | `DELETE /api/v2/silence/{id}` | End a silence | 200, empty |
 | `GET /api/v2/receivers` | List receivers | 200, `[{"name": "..."}]` |
+| `GET /api/v2/teams` | List active team IDs in sorted order, including retained teams | 200, array of strings |
+| `GET /api/v2/routes` | List qualified names of nodes that can deliver groups, including idle nodes | 200, e.g. `["shared/fallback", "payments/checkout"]` |
 | `GET /api/v2/status` | Version, start time and configuration | 200, status |
 
 The paths and most of the JSON are those of the original API. The differences are:
@@ -77,14 +79,18 @@ The server and CLI share the alert and silence types in `api::model`.
 
 `state` is `suppressed` if any of the three lists is not empty, otherwise `active`. `mutedBy` has names of time intervals. It is filled only in groups, because it depends on the route.
 
-Clients can track group expansion across refreshes using `groupKey`. A group is `{"groupKey": "...", "team": "data", "labels": {...}, "receiver": {"name": "data/db"}, "routeLabels": {}, "alerts": [...]}`. Fallback omits `team`. Alert receiver lists contain each qualified name once even if several teams use it. Groups are ordered by labels, then receiver, then group key. Alerts are ordered by fingerprint.
+Clients can track group expansion across refreshes using `groupKey`. A group is `{"groupKey": "...", "team": "data", "node": "database", "labels": {...}, "receiver": {"name": "data/db"}, "routeLabels": {}, "alerts": [...]}`. Fallback omits `team`. Alert receiver lists contain each qualified name once even if several teams use it. Groups are ordered by labels, then receiver, then group key. Alerts are ordered by fingerprint.
 
 | Parameter | For | Meaning |
 |---|---|---|
 | `filter` | alerts, groups | CEL selector; repeated ones must all match |
+| `node` | groups | Exact node name or qualified `team/name`. Omit or leave empty for all nodes |
+| `team` | groups, routes, status | Exact routing team ID, `shared` for general fallback, omitted or empty for all teams |
 | `receiver` | alerts, groups | Regular expression for the whole receiver name |
 | `active`, `silenced`, `inhibited` | alerts, groups | `false` leaves out alerts in that condition; default `true` |
 | `muted` | groups | `false` leaves out groups whose alerts are all suppressed; default `true` |
+
+For `/alerts/groups`, `team` and `node` must both match when supplied. A bare name matches across teams. A qualified name such as `payments/checkout` selects one node, excluding descendants even if they inherit its receiver. The fallback uses `shared/<name>`. Team roots only provide defaults, so `/routes` omits them.
 
 For `/alerts`, the `receiver` filter keeps an alert if any of its receivers matches. A group query evaluates label filters, silences and inhibition once per fingerprint. Each route then applies its own time windows before the status filters. Groups without remaining alerts are omitted.
 
@@ -121,6 +127,8 @@ A returned silence has the same fields plus `updatedAt` and `"status": {"state":
 ```
 
 `uptime` is the start time, as in the original. `original` is the effective configuration with secrets redacted. This combined view cannot be loaded as an input file.
+
+`GET /status?team=payments` limits `config.original` to that team's effective route tree, its receivers and the shared receivers and time intervals referenced by the tree. `team=shared` returns the general configuration and all shared receivers. The reload report remains global. An unknown team has no groups and returns HTTP 404 on the status endpoint. These filters do not restrict access to other teams.
 
 ## Interactions
 

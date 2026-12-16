@@ -75,6 +75,7 @@ impl Harness {
         self.write_config(&format!(
             r#"teams_dir: teams
 route:
+  name: fallback
   receiver: {receiver}
   group_by: [alertname]
   group_wait: {}ms
@@ -94,7 +95,7 @@ receivers:
         ));
         self.write_team(
             "test",
-            &format!("route: {{routes: [{{selector: 'true', receiver: shared/{receiver}}}]}}"),
+            &format!("route: {{name: root, routes: [{{name: main, selector: 'true', receiver: shared/{receiver}}}]}}"),
         );
     }
 

@@ -271,9 +271,14 @@ impl Dispatcher {
     }
 
     pub fn groups(&self) -> Vec<GroupView> {
+        self.groups_matching(|_| true)
+    }
+
+    pub(crate) fn groups_matching(&self, matches: impl Fn(&Route) -> bool) -> Vec<GroupView> {
         self.state
             .groups()
             .iter()
+            .filter(|(_, group)| matches(&group.route))
             .map(|(key, group)| GroupView {
                 key: key.clone(),
                 labels: group.labels.clone(),

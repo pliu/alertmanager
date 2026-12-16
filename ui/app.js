@@ -1,8 +1,27 @@
 import { html, render, useLayoutEffect, useState } from "./vendor/htm-preact.js";
+import { useApiResource } from "./api.js";
 import { Alerts } from "./views/alerts.js";
 import { SilenceForm } from "./views/silence-form.js";
 import { Silence, Silences, silenceAddress } from "./views/silences.js";
 import { Status } from "./views/status.js";
+
+function TeamPicker({ team, onChange }) {
+  const { data: teams, error } = useApiResource("teams");
+  return html`
+    <label class="team-picker">
+      <span>Team</span>
+      <select aria-label="Team" value=${team} onChange=${event => onChange(event.currentTarget.value)}>
+        <option value="">All teams</option>
+        <option value="shared">General fallback</option>
+        ${team && team !== "shared" && !teams?.includes(team) && html`
+          <option value=${team}>${team}${teams ? " (unavailable)" : ""}</option>
+        `}
+        ${teams?.map(id => html`<option key=${id} value=${id}>${id}</option>`)}
+        ${error && html`<option disabled>Could not refresh teams</option>`}
+      </select>
+    </label>
+  `;
+}
 
 function App() {
   const [address, setAddress] = useState(() => location.hash);
@@ -15,17 +34,28 @@ function App() {
   const fragment = address.slice(1) || "/alerts";
   const [path] = fragment.split("?", 1);
   const query = new URLSearchParams(fragment.slice(path.length + 1));
+  const team = query.get("team") ?? "";
+  const node = query.get("node") ?? "";
+  const teamSearch = team ? `?${new URLSearchParams({ team })}` : "";
   const silenceRoute = /^\/silences\/([^/]+)(\/edit)?$/.exec(path);
+
+  function changeTeam(next) {
+    query.delete("node");
+    if (next) query.set("team", next);
+    else query.delete("team");
+    location.hash = query.size ? `${path}?${query}` : path;
+  }
 
   function showSilence(id) {
     location.hash = silenceAddress(id);
     setAddress(location.hash);
   }
 
-  function showAlerts({ filter, receiver, silenced, inhibited }) {
+  function showAlerts({ filter, node, silenced, inhibited }) {
     const params = new URLSearchParams();
+    if (team) params.set("team", team);
     if (filter.trim()) params.set("filter", filter);
-    if (receiver) params.set("receiver", receiver);
+    if (node) params.set("node", node);
     if (silenced) params.set("silenced", "true");
     if (inhibited) params.set("inhibited", "true");
     const search = params.toString();
@@ -36,16 +66,16 @@ function App() {
   let view;
   switch (path) {
     case "/alerts":
-      view = html`<${Alerts}
+      view = html`<${Alerts} key=${team} team=${team}
         filter=${query.get("filter") ?? ""}
-        receiver=${query.get("receiver") ?? ""}
+        node=${team && node && !node.includes("/") ? team + "/" + node : node}
         silenced=${query.get("silenced") === "true"}
         inhibited=${query.get("inhibited") === "true"}
         onApply=${showAlerts}
       />`;
       break;
     case "/status":
-      view = html`<${Status} />`;
+      view = html`<${Status} key=${team} team=${team} />`;
       break;
     case "/silences":
       view = html`<${Silences} state=${query.get("state")} />`;
@@ -75,10 +105,13 @@ function App() {
           Alertmanager
         </a>
         <nav class="site-nav" aria-label="Main">
-          <a href="#/alerts" aria-current=${path === "/alerts" ? "page" : null}>Alerts</a>
+          <a href=${"#/alerts" + teamSearch} aria-current=${path === "/alerts" ? "page" : null}>Alerts</a>
           <a href="#/silences" aria-current=${path === "/silences" || path.startsWith("/silences/") ? "page" : null}>Silences</a>
-          <a href="#/status" aria-current=${path === "/status" ? "page" : null}>Status</a>
+          <a href=${"#/status" + teamSearch} aria-current=${path === "/status" ? "page" : null}>Status</a>
         </nav>
+        ${(path === "/alerts" || path === "/status") && html`
+          <${TeamPicker} team=${team} onChange=${changeTeam} />
+        `}
       </div>
     </header>
     <main id="main-content" class="shell" tabindex="-1">${view}</main>

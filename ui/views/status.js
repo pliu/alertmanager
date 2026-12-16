@@ -20,8 +20,26 @@ export function LocalTime({ value }) {
   return html`<time dateTime=${value} title=${value}>${label}</time>`;
 }
 
-export function Status() {
-  const { data, error, loading } = useApiResource("status");
+function TeamReport({ report, team }) {
+  if (!report) return null;
+  if (team === "shared") return html`<p>General settings, fallback route and shared receivers</p>`;
+  if (team) {
+    const retained = report.retained.includes(team);
+    return html`
+      <p>${retained ? "Using previous version" : "Loaded team"} · ${team}</p>
+      ${retained && html`<p><a href="#/status">View all reload errors</a></p>`}
+    `;
+  }
+  return html`
+    <p>Loaded teams · ${report.applied.join(", ") || "None"}</p>
+    ${report.retained.length > 0 && html`<p>Using previous version · ${report.retained.join(", ")}</p>`}
+    ${report.skipped.length > 0 && html`<p>Skipped teams · ${report.skipped.join(", ")}</p>`}
+    ${report.errors.map((error,i) => html`<p key=${i} class="error">${error}</p>`)}
+  `;
+}
+
+export function Status({ team }) {
+  const { data, error, loading } = useApiResource(team ? `status?${new URLSearchParams({ team })}` : "status");
   return html`
     <div class="page-heading"><h1>Status</h1></div>
     <div role="status">${loading && html`<p>Loading status…</p>`}</div>
@@ -37,12 +55,7 @@ export function Status() {
       </section>
       <section class="panel configuration" aria-labelledby="configuration-heading">
         <h2 id="configuration-heading">Configuration</h2>
-        ${data.config.teams && html`
-          <p>Loaded teams · ${data.config.teams.applied.join(", ") || "None"}</p>
-          ${data.config.teams.retained.length > 0 && html`<p>Using previous version · ${data.config.teams.retained.join(", ")}</p>`}
-          ${data.config.teams.skipped.length > 0 && html`<p>Skipped teams · ${data.config.teams.skipped.join(", ")}</p>`}
-          ${data.config.teams.errors.map((error,i) => html`<p key=${i} class="error">${error}</p>`)}
-        `}
+        <${TeamReport} report=${data.config.teams} team=${team} />
         <pre><code>${data.config.original}</code></pre>
       </section>
     `}

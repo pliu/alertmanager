@@ -29,6 +29,7 @@ global:
   max_reload_buffer_alerts: 10000
   max_concurrent_webhooks: 64
 route:
+  name: fallback
   receiver: unmatched
   group_by: [alertname, cluster]
   group_wait: 30s
@@ -50,12 +51,15 @@ The general `route` supplies grouping and timing defaults and **one required fal
 ```yaml
 # teams/payments/alertmanager.yml
 route:
+  name: payments
   group_wait: 5s
   routes:
-    - selector: 'labels.service == "checkout"'
+    - name: checkout
+      selector: 'labels.service == "checkout"'
       receiver: on-call
       continue: true
-    - selector: 'labels.service == "checkout" && labels.severity == "critical"'
+    - name: critical-checkout
+      selector: 'labels.service == "checkout" && labels.severity == "critical"'
       receiver: shared/incident-log
 receivers:
   - name: on-call
@@ -69,10 +73,14 @@ receivers:
 ```yaml
 # teams/platform/alertmanager.yml
 route:
+  name: platform
   routes:
-    - selector: 'labels.severity == "critical"'
+    - name: critical
+      selector: 'labels.severity == "critical"'
       receiver: shared/incident-log
 ```
+
+Give each node a `name`, including the general fallback and every team root. Names are unique across all levels of a tree. Different teams may reuse a name. The UI and group API distinguish these with `team/name` or `shared/name` for the fallback. Renaming a node leaves the route ID, group keys and delivery history unchanged.
 
 The team root contains optional overrides of the four grouping and timing fields and a nonempty `routes` list. It has no receiver, selector or `continue`. Each first-level branch must supply a receiver. Deeper branches can inherit it. A team can deliberately subscribe to everything with `selector: 'true'`. Teams using only shared receivers can omit `receivers`.
 

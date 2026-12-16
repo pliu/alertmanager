@@ -312,7 +312,7 @@ fn unreplayed_members_keep_their_original_deadlines_and_destination() {
 
 fn flush(alerts: Vec<Arc<Alert>>, now: DateTime<Utc>) -> Flush {
     let config = config::general_fixture(
-        "route: {receiver: db, group_by: [alertname]}\nreceivers: [{name: db}]",
+        "route: {name: fallback, receiver: db, group_by: [alertname]}\nreceivers: [{name: db}]",
         Path::new(""),
     )
     .unwrap();
@@ -407,6 +407,7 @@ fn time_muting_combines_matching_mute_intervals_with_inactive_schedules() {
     let mut config = config::general_fixture(
         r#"
 route:
+  name: fallback
   receiver: db
 receivers: [{name: db}]
 time_intervals:
@@ -425,8 +426,10 @@ time_intervals:
     config::add_test_team(
         &mut config,
         r#"route:
+  name: root
   routes:
-    - selector: 'labels.alertname == "Down"'
+    - name: down
+      selector: 'labels.alertname == "Down"'
       receiver: shared/db
       mute_time_intervals: [morning, midday]
       active_time_intervals: [afternoon, office]

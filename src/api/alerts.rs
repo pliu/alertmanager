@@ -142,7 +142,7 @@ pub(super) async fn groups(
     let (pipeline, mut groups, routes, now) = app
         .read_pipeline(|pipeline| {
             let now = app.now();
-            let groups = pipeline.groups();
+            let groups = pipeline.groups_matching(|route| query.matches_route(route));
             let routes = pipeline.receivers(groups.iter().flat_map(|group| &group.alerts));
             (Arc::clone(pipeline), groups, routes, now)
         })
@@ -188,6 +188,7 @@ pub(super) async fn groups(
         }
         result.push(GroupView {
             team: group.route.team.clone(),
+            node: group.route.name.clone(),
             group_key: group.key,
             labels: group.labels,
             receiver: Receiver {

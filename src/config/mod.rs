@@ -1,6 +1,7 @@
 mod teams;
 pub use teams::{ReloadReport, Team, load, reload};
 mod identity;
+pub(crate) use identity::TeamFilter;
 pub mod source;
 pub use identity::{Scope, TeamId};
 pub mod interval;
@@ -346,29 +347,77 @@ impl Validation {
 impl Config {
     /// Effective snapshot for operators. Secret fields are always redacted.
     pub fn to_redacted_yaml(&self) -> String {
+        self.redacted_yaml_for(&TeamFilter::All)
+            .expect("full configuration is always available")
+    }
+
+    pub(crate) fn redacted_yaml_for(&self, filter: &TeamFilter) -> Option<String> {
         #[derive(Serialize)]
         struct Document<'a> {
-            global: &'a Global,
-            route: &'a RouteConfig,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            global: Option<&'a Global>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            route: Option<&'a RouteConfig>,
             #[serde(skip_serializing_if = "str::is_empty")]
             teams_dir: &'a str,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             teams: BTreeMap<&'a TeamId, &'a RouteConfig>,
             receivers: Vec<&'a Receiver>,
-            inhibit_rules: &'a [InhibitRule],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            inhibit_rules: Option<&'a [InhibitRule]>,
             time_intervals: Vec<&'a TimeInterval>,
         }
 
-        let document = Document {
-            global: &self.global,
-            route: &self.route,
-            teams_dir: &self.teams_dir,
-            teams: self.teams.iter().map(|(id, t)| (id, &t.root)).collect(),
-            receivers: self.receivers.values().map(Arc::as_ref).collect(),
-            inhibit_rules: &self.inhibit_rules,
-            time_intervals: self.time_intervals.values().collect(),
+        let document = if let TeamFilter::Team(id) = filter {
+            let team = self.teams.get(id)?;
+            // Include unused local receivers, plus shared dependencies of the selected tree.
+            let mut receivers: BTreeMap<_, _> = team.receivers.iter().collect();
+            let mut intervals = BTreeMap::new();
+            team.root.visit(&mut |route| {
+                if let Some(receiver) = self.receivers.get(&route.receiver) {
+                    receivers.insert(&route.receiver, receiver);
+                }
+                for interval in route
+                    .active_time_intervals
+                    .iter()
+                    .chain(&route.mute_time_intervals)
+                {
+                    intervals.insert(interval.name(), interval);
+                }
+            });
+            Document {
+                global: None,
+                route: None,
+                teams_dir: "",
+                teams: BTreeMap::from([(id, &team.root)]),
+                receivers: receivers.into_values().map(Arc::as_ref).collect(),
+                inhibit_rules: None,
+                time_intervals: intervals.into_values().collect(),
+            }
+        } else {
+            Document {
+                global: Some(&self.global),
+                route: Some(&self.route),
+                teams_dir: &self.teams_dir,
+                teams: self
+                    .teams
+                    .iter()
+                    .filter(|(id, _)| filter.matches(Some(id)))
+                    .map(|(id, t)| (id, &t.root))
+                    .collect(),
+                receivers: self
+                    .receivers
+                    .values()
+                    .map(Arc::as_ref)
+                    .filter(|receiver| {
+                        matches!(filter, TeamFilter::All) || receiver.name.starts_with("shared/")
+                    })
+                    .collect(),
+                inhibit_rules: Some(&self.inhibit_rules),
+                time_intervals: self.time_intervals.values().collect(),
+            }
         };
-        serde_yaml_ng::to_string(&document).expect("effective configuration is serializable")
+        Some(serde_yaml_ng::to_string(&document).expect("effective configuration is serializable"))
     }
 }
 

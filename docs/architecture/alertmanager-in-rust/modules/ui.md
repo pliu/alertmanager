@@ -10,12 +10,12 @@ The server serves the UI at `/` and its files under `/ui/`. Views are addressed 
 
 | Address | View |
 |---|---|
-| `#/alerts?filter=...&receiver=...&silenced=...&inhibited=...` | Alert groups |
+| `#/alerts?team=...&filter=...&node=...&silenced=...&inhibited=...` | Alert groups |
 | `#/silences?state=...` | Silences with the state `active` (default), `pending` or `expired` |
 | `#/silences/new?selector=...` | New silence, optionally with a selector |
 | `#/silences/<id>` | One silence |
 | `#/silences/<id>/edit` | Change a silence |
-| `#/status` | Version, start time, redacted configuration and team reload outcomes |
+| `#/status?team=...` | Version, start time, redacted configuration and team reload outcomes |
 
 An empty fragment opens `#/alerts`. An unknown one shows "Not found" with a link to the alerts.
 
@@ -32,9 +32,17 @@ Plain HTML, CSS and JavaScript modules, with Preact and HTM from one file that i
 
 Files: `index.html`, `style.css`, `app.js` (navigation), `api.js` (requests), `views/*.js`, `vendor/htm-preact.js`.
 
+### Team selection
+
+Alerts and Status share a team selector in the header. The selection travels in the URL and stays active when moving directly between those views. All teams is the default. General fallback selects unmatched groups on Alerts and the general configuration on Status. The picker lists every active team, including retained teams and teams with no firing alerts.
+
+The Routing node picker uses `GET /api/v2/routes` with the selected team. All nodes shows groups from the whole team and is restored whenever the team changes. A single node shows only direct groups, excluding descendants. The URL stores the qualified node name. All teams shows qualified names in the picker to distinguish identically named nodes.
+
+A team selection limits the alert groups and their totals to that routing tree. Status shows the effective tree, local receivers and referenced shared receivers and time intervals. All teams shows the complete reload report. Silences remain global.
+
 ### Alerts
 
-- Groups show team ownership or general fallback, labels, qualified receiver, alert count, severity, age and suppression. Narrow screens use collapsible filters. Opening one shows its alerts with labels, annotations, start time, source link and state. Suppressed alerts name their silences as links, the inhibiting alert, or the time interval.
+- Groups show team ownership or general fallback, labels, routing node, qualified receiver, alert count, severity, age and suppression. Narrow screens use collapsible filters. Opening one shows its alerts with labels, annotations, start time, source link and state. Suppressed alerts name their silences as links, the inhibiting alert, or the time interval.
 - A text field has the CEL filter. It is applied with Enter or a button and kept in the address. An error from the server appears under the field, and the previous results stay visible.
 - Clicking a label adds a condition to the filter: `labels.name == "value"`, joined with `&&`. An existing filter is put in parentheses if it contains `||` or `?`. Names that are not plain identifiers, or are reserved in CEL, use `labels["name"]`. Values are quoted with `JSON.stringify`.
 - Silenced and inhibited alerts are hidden at first and can be shown with two checkboxes.

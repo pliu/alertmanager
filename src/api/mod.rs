@@ -7,7 +7,7 @@ mod silences;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Query, Request, State};
 use axum::http::{StatusCode, header::CONTENT_TYPE};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -29,6 +29,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/silences", get(silences::list).post(silences::set))
         .route("/silence/{id}", get(silences::get).delete(silences::expire))
         .route("/receivers", get(receivers))
+        .route("/teams", get(teams))
+        .route("/routes", get(routes))
         .route("/status", get(status))
         .fallback(error::not_found)
         .method_not_allowed_fallback(error::method_not_allowed)
@@ -78,13 +80,58 @@ async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
     )
 }
 
-async fn status(State(app): State<Arc<App>>) -> Json<Value> {
+async fn teams(State(app): State<Arc<App>>) -> Json<Vec<crate::config::TeamId>> {
+    Json(
+        app.read_pipeline(|pipeline| pipeline.config.teams.keys().cloned().collect())
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct TeamQuery {
+    #[serde(default)]
+    team: String,
+}
+
+/// List every destination node, even if it currently has no alert groups.
+async fn routes(
+    State(app): State<Arc<App>>,
+    Query(params): Query<TeamQuery>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let filter = query::parse_team(&params.team)?;
+    let config = app.read_pipeline(|pipeline| pipeline.config.clone()).await;
+    let mut nodes = Vec::new();
+    if filter.matches(None) {
+        nodes.push(format!("shared/{}", config.route.name));
+    }
+    for (id, team) in &config.teams {
+        if filter.matches(Some(id)) {
+            // Team roots provide defaults and cannot receive groups directly.
+            for branch in &team.root.routes {
+                branch.visit(&mut |route| nodes.push(format!("{id}/{}", route.name)));
+            }
+        }
+    }
+    Ok(Json(nodes))
+}
+
+async fn status(
+    State(app): State<Arc<App>>,
+    Query(params): Query<TeamQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let filter = query::parse_team(&params.team)?;
     let (active, rejection) = app.config_status().await;
-    let mut config = json!({"original":active.to_redacted_yaml(), "teams":active.report});
+    let yaml = active.redacted_yaml_for(&filter).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "This team has no active configuration.",
+        )
+    })?;
+    let mut config = json!({"original":yaml, "teams":active.report});
     if let Some(errors) = rejection {
         config["rejectedReloadErrors"] = json!(errors);
     }
-    Json(json!({
+    Ok(Json(json!({
         "cluster": { "status": "disabled" },
         "versionInfo": {
             "version": env!("CARGO_PKG_VERSION"),
@@ -92,5 +139,5 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
         },
         "config": config,
         "uptime": rfc3339_millis::format(&app.started_at),
-    }))
+    })))
 }

@@ -5,7 +5,7 @@ use serde_yaml_ng::Value;
 use super::*;
 use crate::config::{self, Config};
 
-const BASIC: &str = "route: {receiver: test}\nreceivers: [{name: test}]\n";
+const BASIC: &str = "route: {name: fallback, receiver: test}\nreceivers: [{name: test}]\n";
 
 fn interval_yaml(entries: &str) -> String {
     let entries = entries.replace('\n', "\n  ");

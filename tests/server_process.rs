@@ -12,8 +12,10 @@ use alertmanager::store::Store;
 use tempfile::TempDir;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_alertmanager");
-const CONFIG: &str = "teams_dir: teams\nroute: {receiver: db}\nreceivers: [{name: db}]\n";
-const INVALID_CONFIG: &str = "route: {receiver: missing, group_interval: 0s}\nreceivers: []\n";
+const CONFIG: &str =
+    "teams_dir: teams\nroute: {name: fallback, receiver: db}\nreceivers: [{name: db}]\n";
+const INVALID_CONFIG: &str =
+    "route: {name: fallback, receiver: missing, group_interval: 0s}\nreceivers: []\n";
 
 struct ProcessFiles {
     _dir: TempDir,
@@ -30,7 +32,7 @@ impl ProcessFiles {
         fs::create_dir_all(&team).unwrap();
         fs::write(
             team.join("alertmanager.yml"),
-            "route: {routes: [{selector: 'true', receiver: shared/db}]}",
+            "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/db}]}",
         )
         .unwrap();
         let data = dir.path().join("data");
@@ -66,7 +68,7 @@ fn assert_failed(output: Output, messages: &[&str]) {
 
 #[test]
 fn standalone_configuration_requires_teams_dir() {
-    let files = ProcessFiles::new("route: {receiver: db}\nreceivers: [{name: db}]");
+    let files = ProcessFiles::new("route: {name: fallback, receiver: db}\nreceivers: [{name: db}]");
     let output = files.command("127.0.0.1:0").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("teams_dir"));

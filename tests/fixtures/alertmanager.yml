@@ -1,5 +1,6 @@
 teams_dir: teams
 route:
+  name: fallback
   receiver: fallback
   group_wait: 50ms
   group_interval: 200ms

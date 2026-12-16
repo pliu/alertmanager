@@ -205,6 +205,7 @@ async fn metrics_report_current_state_and_lifecycle_events() {
 teams_dir: teams
 global: {{max_groups: 10}}
 route:
+  name: fallback
   receiver: test
   group_by: [alertname]
   group_wait: 1h
@@ -226,10 +227,13 @@ receivers:
     fs::write(
         team.join("alertmanager.yml"),
         r#"route:
+  name: root
   routes:
-    - receiver: shared/test
+    - name: port
+      receiver: shared/test
       selector: 'has(labels.port) && int(labels.port) > 80'
-    - receiver: shared/test
+    - name: scheduled
+      receiver: shared/test
       selector: 'labels.alertname == "scheduled"'
       mute_time_intervals: [always]
 "#,
@@ -373,7 +377,7 @@ receivers:
     assert_eq!(attempts.load(Ordering::Relaxed), 5);
 
     clock.0.store(10, Ordering::Relaxed);
-    fs::write(&config_file, "route: {receiver: missing}").unwrap();
+    fs::write(&config_file, "route: {name: fallback, receiver: missing}").unwrap();
     let reload = request(&router, Method::POST, "/-/reload", None, "").await;
     assert_eq!(reload.status(), StatusCode::BAD_REQUEST);
     let failed_reload = Scrape::get(&router).await;
@@ -419,8 +423,8 @@ receivers:
 async fn application_registries_do_not_share_alert_counters() {
     let build = || {
         common::app_and_router(
-            "route: {receiver: test}\nreceivers: [{name: test}]",
-            "route: {routes: [{selector: 'true', receiver: shared/test}]}",
+            "route: {name: fallback, receiver: test}\nreceivers: [{name: test}]",
+            "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/test}]}",
             Arc::new(Store::in_memory()),
         )
     };
@@ -446,13 +450,13 @@ async fn application_registries_do_not_share_alert_counters() {
 async fn staged_multi_team_match_consumes_one_buffer_slot() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("alertmanager.yml");
-    fs::write(&path, "teams_dir: teams\nglobal: {max_reload_buffer_alerts: 1}\nroute: {receiver: local}\nreceivers: [{name: local}]\ninhibit_rules:\n- selector: 'int(source.labels.port) > 0 && target.labels.alertname == \"unused\"'").unwrap();
+    fs::write(&path, "teams_dir: teams\nglobal: {max_reload_buffer_alerts: 1}\nroute: {name: fallback, receiver: local}\nreceivers: [{name: local}]\ninhibit_rules:\n- selector: 'int(source.labels.port) > 0 && target.labels.alertname == \"unused\"'").unwrap();
     for id in ["one", "two"] {
         let folder = dir.path().join("teams").join(id);
         fs::create_dir_all(&folder).unwrap();
         fs::write(
             folder.join("alertmanager.yml"),
-            "route: {routes: [{selector: 'true', receiver: shared/local}]}",
+            "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/local}]}",
         )
         .unwrap();
     }

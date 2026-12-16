@@ -4,12 +4,13 @@ const refreshInterval = 30_000;
 const requestDeadline = 20_000;
 const connectionError = { message: "Cannot reach the server. Retrying automatically." };
 
-export function alertsPath({ filter, receiver, silenced, inhibited }) {
+export function alertsPath({ filter, node, silenced, inhibited, team }) {
   // Fetch both suppression causes so a dual-suppressed alert matches either checkbox.
   const suppressed = silenced || inhibited;
   const query = new URLSearchParams({ silenced: suppressed, inhibited: suppressed });
+  if (team) query.set("team", team);
   if (filter.trim()) query.set("filter", filter);
-  if (receiver) query.set("receiver", receiver);
+  if (node) query.set("node", node);
   return `alerts/groups?${query}`;
 }
 

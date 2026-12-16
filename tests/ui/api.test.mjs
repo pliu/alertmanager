@@ -127,6 +127,18 @@ test("failed filters keep the last successful path and time until recovery", asy
   });
 });
 
+test("node selection combines with team, CEL and suppression filters", () => {
+  const options = { team: "payments", node: "payments/checkout", filter: "true", silenced: true, inhibited: false };
+  const params = new URLSearchParams(alertsPath(options).split("?")[1]);
+  assert.deepEqual(Object.fromEntries(params), {
+    team: "payments", node: "payments/checkout", filter: "true", silenced: "true", inhibited: "true",
+  });
+  const allNodes = new URLSearchParams(alertsPath({ ...options, node: "" }).split("?")[1]);
+  assert.equal(allNodes.get("team"), "payments");
+  assert.equal(allNodes.has("node"), false);
+  assert.equal(alertsPath({ ...options, team: "" }).includes("team="), false);
+});
+
 test("either suppression filter includes dual-suppressed alerts", () => {
   const alerts = [0, 1, 2, 3].map(id => ({
     id, status: { silencedBy: id & 1 ? ["s"] : [], inhibitedBy: id & 2 ? ["i"] : [] },

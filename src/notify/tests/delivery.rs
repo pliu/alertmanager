@@ -57,7 +57,7 @@ impl Fixture {
     ) -> Self {
         let mut config = config::general_fixture(
             &format!(
-                "route:\n  receiver: db\n  group_by: [alertname]\n  repeat_interval: {repeat_interval}\n{extra}\nreceivers:\n- name: db\n  webhook_configs:\n{webhooks}"
+                "route:\n  name: fallback\n  receiver: db\n  group_by: [alertname]\n  repeat_interval: {repeat_interval}\n{extra}\nreceivers:\n- name: db\n  webhook_configs:\n{webhooks}"
             ),
             base,
         )
@@ -433,7 +433,7 @@ fn client_initialization_identifies_the_receiver_and_webhook() {
         other.signing_key.serialize_pem(),
     )
     .unwrap();
-    let error = config::general_fixture("route: {receiver: db}\nreceivers:\n- name: db\n  webhook_configs:\n  - url: https://localhost/first\n  - url: https://localhost/second\n    http_config:\n      tls_config: {cert_file: client.pem, key_file: other.key}",dir.path()).unwrap_err();
+    let error = config::general_fixture("route: {name: fallback, receiver: db}\nreceivers:\n- name: db\n  webhook_configs:\n  - url: https://localhost/first\n  - url: https://localhost/second\n    http_config:\n      tls_config: {cert_file: client.pem, key_file: other.key}",dir.path()).unwrap_err();
     assert_eq!(
         error.problems[0].path,
         "receivers[0].webhook_configs[1].http_config.tls_config.key_file"
@@ -622,8 +622,10 @@ time_intervals:
     config::add_test_team(
         Arc::get_mut(&mut fixture.config).unwrap(),
         r#"route:
+  name: root
   routes:
-    - selector: 'labels.node == "scheduled"'
+    - name: scheduled
+      selector: 'labels.node == "scheduled"'
       receiver: shared/db
       mute_time_intervals: [always]
 "#,
@@ -931,7 +933,9 @@ async fn record_only_resolution_does_not_need_a_readable_destination() {
 fn validate_inline_headers_without_reading_rotating_secrets() {
     let parse = |hook: &str| {
         config::general_fixture(
-            &format!("route: {{receiver: db}}\nreceivers:\n- name: db\n  webhook_configs:\n{hook}"),
+            &format!(
+                "route: {{name: fallback, receiver: db}}\nreceivers:\n- name: db\n  webhook_configs:\n{hook}"
+            ),
             Path::new(""),
         )
     };
