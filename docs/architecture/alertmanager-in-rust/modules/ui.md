@@ -38,10 +38,11 @@ Alerts and Status share a team selector in the header. The selection travels in 
 
 The Routing node picker uses `GET /api/v2/routes` with the selected team. All nodes shows groups from the whole team and is restored whenever the team changes. A single node shows only direct groups, excluding descendants. The URL stores the qualified node name. All teams shows qualified names in the picker to distinguish identically named nodes.
 
-A team selection limits the alert groups and their totals to that routing tree. Status shows the effective tree, local receivers and referenced shared receivers and time intervals. All teams shows the complete reload report. Silences remain global.
+A team selection limits the alert groups and their totals to that routing tree. Status shows the effective tree, local receivers and referenced shared receivers and time intervals. All teams lists applied, retained, skipped and removed teams. A rejected reload shows a separate warning above the active configuration. The latest errors replace older diagnostics on screen. A filtered view links to the full error list. The next accepted reload clears the warning. Silences remain global.
 
 ### Alerts
 
+- Severity badges use distinct nonempty `severity` values from the displayed alerts. `critical` is red, `warning` is amber and other values use the accent color. An alert without the label adds no badge.
 - Groups show team ownership or general fallback, labels, routing node, qualified receiver, alert count, severity, age and suppression. Narrow screens use collapsible filters. Opening one shows its alerts with labels, annotations, start time, source link and state. Suppressed alerts name their silences as links, the inhibiting alert, or the time interval.
 - A text field has the CEL filter. It is applied with Enter or a button and kept in the address. An error from the server appears under the field, and the previous results stay visible.
 - Clicking a label adds a condition to the filter: `labels.name == "value"`, joined with `&&`. An existing filter is put in parentheses if it contains `||` or `?`. Names that are not plain identifiers, or are reserved in CEL, use `labels["name"]`. Values are quoted with `JSON.stringify`.

@@ -294,3 +294,28 @@ fn indexed_inhibition_respects_the_entire_expression_budget() {
         );
     }
 }
+
+#[test]
+fn source_replacement_is_atomic_and_pinned_readers_keep_their_snapshot() {
+    let inhibitor = Inhibitor::new(vec![rule(
+        "primary",
+        r#"source.labels.role == "primary" && target.labels.role == "replica""#,
+    )]);
+    let first = alert(&[("role", "primary"), ("id", "a")], 1, 30);
+    let resolved = alert(&[("role", "primary"), ("id", "a")], 2, 0);
+    let next = alert(&[("role", "primary"), ("id", "b")], 3, 30);
+    let target = labels(&[("role", "replica")]);
+    inhibitor.observe(&first);
+    let before = inhibitor.snapshot();
+    let initial = Some(first.labels.fingerprint());
+    let updates = std::iter::once(&resolved).chain(std::iter::once_with(|| {
+        assert_eq!(inhibitor.inhibited_by(&target, NOW), initial);
+        &next
+    }));
+    inhibitor.publish(updates, NOW);
+    assert_eq!(
+        inhibitor.inhibited_by(&target, NOW),
+        Some(next.labels.fingerprint())
+    );
+    assert_eq!(before.inhibited_by(&target, NOW), initial);
+}

@@ -23,7 +23,7 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 | `/api/v2/*` | [API](api.md) |
 | `GET /-/healthy` | 200 while the process runs |
 | `GET /-/ready` | 200 after startup, 503 during shutdown |
-| `POST /-/reload` | 200 on success, 400 for configuration errors, 403 for cross-origin browser requests |
+| `POST /-/reload` | 200 on success, 400 for configuration errors, 403 for cross-origin browser requests, 503 during shutdown |
 | `GET /metrics` | Metrics in Prometheus text format |
 
 ```rust
@@ -49,14 +49,14 @@ impl App {
     pub async fn pipeline(&self) -> Arc<Pipeline>;
     /// Alerts as received. The API has validated them and applied the default times.
     pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), IngestError>;
-    pub async fn reload(&self) -> Result<ReloadReport, ConfigError>;
+    pub async fn reload(&self) -> Result<ReloadReport, ReloadError>;
     pub async fn shutdown(&self);
 }
 ```
 
 ## Interactions
 
-`pipeline` owns `App` and the live configuration. `server` mounts the HTTP handlers and supplies scrape counts to `metrics`. The handlers use read-only group snapshots. Only the runtime can stop a live dispatcher.
+Import `App`, `Pipeline`, `IngestError` and `ReloadError` from `alertmanager::pipeline`. This module owns the live configuration. `server` mounts the HTTP handlers and supplies scrape counts to `metrics`. The handlers use read-only group snapshots. Only the runtime can stop a live dispatcher.
 
 ## Behavior
 
@@ -69,7 +69,7 @@ impl App {
 
 ### Ingestion
 
-The lifecycle lock serializes reload and shutdown. Each ingestion request registers in FIFO order and pins the incoming pipeline with a shared generation lock. Registration ends as soon as the request has queued for admission. Up to eight batches can prepare routing plans concurrently, including batches waiting to publish. A later batch can finish evaluating its selectors first, but it must wait its turn to publish. Cancelling a request releases its place.
+The lifecycle lock serializes reload and shutdown. `pipeline/ingestion.rs` registers requests in FIFO order. Each request pins the incoming pipeline with a shared generation lock and records the batch time before releasing registration. Timestamp defaults, firing and resolved counters, and merges all use this time. Registration ends as soon as the request has queued for admission. Up to eight batches can prepare routing plans concurrently, including batches waiting to publish. A later batch can finish evaluating its selectors first, but it must wait its turn to publish. Cancelling a request releases its place.
 
 Only the request at the head of the admission queue checks group capacity, reserves reload buffer slots and publishes to the live indexes. At capacity it can discard an already settled resolution before retrying admission. Unknown resolutions still require capacity. The publication lock keeps snapshots consistent while the pipeline stores the latest revision per fingerprint, observes inhibition sources, updates the route cache and dispatches the batch.
 
@@ -77,7 +77,7 @@ Reload takes the generation lock exclusively for staging and activation. This ke
 
 ### Reload
 
-A clean reload returns an empty HTTP 200. A partial reload returns HTTP 200 with the activated [team report](../team-routing.md#reload-and-recovery). Only a fully clean load sets the success gauge and advances the success timestamp. A rejected reload returns HTTP 400 and keeps the old pipeline.
+A clean reload returns an empty HTTP 200. A partial reload returns HTTP 200 with the activated [team report](../team-routing.md#reload-and-recovery). Only a fully clean load sets the success gauge and advances the success timestamp. `ReloadError::Invalid` returns HTTP 400 and keeps the old pipeline. `ReloadError::ShuttingDown` returns HTTP 503. Shutdown leaves both validation gauges and the previous rejection report unchanged.
 
 A reload is started by `SIGHUP` or `POST /-/reload`. Reloads run one at a time. Command-line requests need no body or Origin. Browser requests must have a matching Origin authority when supplied, and fetch metadata must indicate same-origin or direct navigation. Restrict access at a trusted proxy.
 

@@ -84,13 +84,10 @@ impl Update {
             missing.remove(&alert.labels.fingerprint());
         }
         for fp in missing {
-            let until = old
-                .unseen_until_ms
-                .get(&fp)
-                .copied()
-                .unwrap_or_else(|| old.expires_at.timestamp_millis());
-            if until > flush.now.timestamp_millis() {
-                self.unseen_until_ms.insert(fp, until);
+            if old.knows(fp, flush.now) {
+                let expiry = old.expires_at.timestamp_millis();
+                let until = old.unseen_until_ms.get(&fp).copied().unwrap_or(expiry);
+                self.unseen_until_ms.insert(fp, until.min(expiry));
                 self.firing.insert(fp);
             } else {
                 self.firing.remove(&fp);
@@ -100,20 +97,24 @@ impl Update {
 }
 
 impl Notifier {
+    // Keep the latest version for monotonic writes even if membership expired.
+    fn latest(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
+        self.pending
+            .get(key)
+            .or_else(|| self.store.notification(key))
+    }
+
     pub(super) fn history(
         &self,
         key: &NotificationKey,
         previous: Option<&str>,
     ) -> Option<Arc<NotificationEntry>> {
-        self.pending
-            .get(key)
-            .or_else(|| self.store.notification(key))
-            .or_else(|| {
-                self.store.notification(&NotificationKey {
-                    integration: previous?.to_owned(),
-                    ..key.clone()
-                })
+        self.latest(key).or_else(|| {
+            self.store.notification(&NotificationKey {
+                integration: previous?.to_owned(),
+                ..key.clone()
             })
+        })
     }
 
     pub(super) async fn record(
@@ -124,10 +125,7 @@ impl Notifier {
         retention: Duration,
     ) -> Result<Arc<NotificationEntry>, String> {
         let now = self.clock.now();
-        let old = self
-            .pending
-            .get(key)
-            .or_else(|| self.store.notification(key));
+        let old = self.latest(key);
         let expires_at = TimeDelta::from_std(retention)
             .ok()
             .and_then(|duration| now.max(flush_now).checked_add_signed(duration))

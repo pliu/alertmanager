@@ -21,11 +21,11 @@ fn seconds(s: u64) -> Duration {
     Duration::from_secs(s)
 }
 
-fn at(s: i64) -> DateTime<Utc> {
+pub(super) fn at(s: i64) -> DateTime<Utc> {
     EPOCH + TimeDelta::seconds(s)
 }
 
-fn route(wait: u64, interval: u64) -> RouteConfig {
+pub(super) fn route(wait: u64, interval: u64) -> RouteConfig {
     RouteConfig {
         options: crate::config::RouteOptions {
             receiver: "test".into(),
@@ -37,7 +37,7 @@ fn route(wait: u64, interval: u64) -> RouteConfig {
     }
 }
 
-fn alert(name: &str, revision: u64, start: i64, end: i64) -> Arc<Alert> {
+pub(super) fn alert(name: &str, revision: u64, start: i64, end: i64) -> Arc<Alert> {
     Arc::new(Alert {
         labels: Arc::new(labels(&[("alertname", name)])),
         annotations: BTreeMap::new(),
@@ -449,7 +449,7 @@ async fn repeated_reloads_cannot_postpone_first_notification() {
         assert!(flushes.try_recv().is_err());
         let (alerts, deadlines) = dispatcher.drain(Duration::ZERO).await;
         (dispatcher, _, flushes) = scripted(route(10, 20), []);
-        dispatcher.stage(dispatcher.route(alerts));
+        dispatcher.stage(dispatcher.planner.route(alerts));
         dispatcher.activate(&deadlines);
     }
     let flush = flushes.recv().await.unwrap();
@@ -463,7 +463,7 @@ async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
     let start = Instant::now();
     let (dispatcher, _, mut flushes) = scripted(route(5, 20), []);
     let alerts = vec![alert("fresh", 1, 0, 100), alert("old", 2, -60, 1)];
-    dispatcher.publish(dispatcher.route(alerts));
+    dispatcher.publish(dispatcher.planner.route(alerts));
     let initial = flushes.recv().await.unwrap();
     assert_eq!(initial.now, at(0));
     assert_eq!(initial.alerts.len(), 2);
@@ -471,7 +471,7 @@ async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
     tick(2).await;
     let (pending, deadlines) = dispatcher.drain(seconds(1)).await;
     let (next, _, mut flushes) = scripted(route(5, 20), []);
-    next.stage(next.route(pending));
+    next.stage(next.planner.route(pending));
     next.activate(&deadlines);
     let _ = flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(20));
@@ -500,7 +500,7 @@ async fn reload_retries_an_interrupted_flush_immediately() {
     flushes.recv().await.unwrap();
     let (pending, deadlines) = dispatcher.drain(seconds(5)).await;
     let (next, _, mut flushes) = scripted(route(0, 300), []);
-    next.stage(next.route(pending));
+    next.stage(next.planner.route(pending));
     next.activate(&deadlines);
     flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(5));
@@ -510,11 +510,14 @@ async fn reload_retries_an_interrupted_flush_immediately() {
 #[tokio::test(start_paused = true)]
 async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
     let (old, _, mut sent) = scripted(route(0, 30), [Step::SuccessAfter(3)]);
-    old.publish(old.route([alert("done", 1, -5, 0), alert("updated", 2, -5, 0)]));
+    old.publish(
+        old.planner
+            .route([alert("done", 1, -5, 0), alert("updated", 2, -5, 0)]),
+    );
     sent.recv().await.unwrap();
     let (held, _) = old.snapshot();
     let (next, _, mut flushes) = scripted(route(0, 30), []);
-    next.stage(next.route(held));
+    next.stage(next.planner.route(held.into_values()));
     next.insert(alert("updated", 3, -5, 0));
     next.insert(alert("new", 4, -5, 0));
     let (_, after) = old.drain(seconds(5)).await;
@@ -530,7 +533,7 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
 #[tokio::test(start_paused = true)]
 async fn buffered_group_wait_starts_at_ingestion_and_elapsed_wait_fires_on_activation() {
     let (next, _, mut flushes) = scripted(route(3, 30), []);
-    next.stage(next.route(Vec::<Arc<Alert>>::new()));
+    next.stage(next.planner.route(Vec::<Arc<Alert>>::new()));
     tick(1).await;
     next.insert(alert("fresh", 1, 1, 90));
     tick(5).await;
@@ -564,15 +567,15 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
     let ids: Vec<_> = (0..16)
         .map(|n| crate::config::TeamId::parse(&format!("t{n}")).unwrap())
         .collect();
-    dispatcher.router = Arc::new(Router::from_roots(
+    dispatcher.planner.router = Arc::new(Router::from_roots(
         &root,
         ids.iter().map(|id| (id, &team)),
         Default::default(),
     ));
 
     let cached = alert("match-cached", 0, 0, 60);
-    let seeded = dispatcher.route([cached.clone()]);
-    dispatcher.cache_routes(&seeded, EPOCH);
+    let seeded = dispatcher.planner.route([cached.clone()]);
+    dispatcher.planner.cache_routes(&seeded, EPOCH);
     let mut inputs = vec![(*cached).clone()];
     // Enough distinct labels to split the uncached work across workers.
     for n in 1..=513 {
@@ -582,7 +585,7 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
     let mut duplicate = inputs[2].clone();
     duplicate.revision = 514;
     inputs.push(duplicate);
-    let batch = dispatcher.plan(inputs).await.unwrap();
+    let batch = dispatcher.planner.plan(inputs).await.unwrap();
     assert_eq!(batch.0.len(), 515);
     assert!(Arc::ptr_eq(&batch.0[0].1, &seeded.0[0].1));
     assert!(Arc::ptr_eq(&batch.0[2].1, &batch.0[514].1));
@@ -599,5 +602,5 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
             assert!(matches.targets[0].route.team.is_none());
         }
     }
-    assert_eq!(dispatcher.routes.read().unwrap().len(), 1);
+    assert_eq!(dispatcher.planner.cached_count(), 1);
 }

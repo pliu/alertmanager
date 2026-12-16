@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use crate::config;
 use crate::dispatch::{Flush, Flusher};
-use crate::server::{self, App};
 use crate::silences::SilenceInput;
 use crate::store::Store;
 use crate::time::Clock;
+use crate::{pipeline::App, server};
 use axum::Router;
 use axum::body::to_bytes;
 use axum::http::{Method, StatusCode, header::CONTENT_TYPE};
@@ -416,6 +416,13 @@ receivers:
     );
 
     app.shutdown().await;
+    let response = request(&router, Method::POST, "/-/reload", None, "").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(app.config_status().await.1.is_none());
+    let stopped = Scrape::get(&router).await;
+    for key in [success, timestamp] {
+        assert_eq!(stopped.samples[key], successful_reload.samples[key]);
+    }
     webhook.abort();
 }
 
@@ -532,8 +539,8 @@ async fn concurrent_plans_publish_in_order_and_compete_for_the_last_group_slot()
                 .to_string(),
         ))
     };
-    let handoff = app.runtime.generation.write().await;
-    let gate = app.runtime.admission.lock().await;
+    let handoff = app.runtime.ingestion.exclusive().await;
+    let gate = app.runtime.ingestion.pause_publication().await;
     let mut cancelled = post("cancelled", "0");
     let mut first = post("one", "1");
     let mut second = post("one", "2");
@@ -556,7 +563,7 @@ async fn concurrent_plans_publish_in_order_and_compete_for_the_last_group_slot()
         4.0
     );
     assert!(app.alerts().fingerprints().is_empty());
-    assert!(app.runtime.generation.try_write().is_err());
+    assert!(futures_util::poll!(Box::pin(app.runtime.ingestion.exclusive())).is_pending());
 
     drop(cancelled);
     drop(gate);
@@ -581,7 +588,7 @@ async fn shutdown_rejects_a_planned_batch_before_publication() {
         "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/test}]}",
         Arc::new(Store::in_memory()),
     );
-    let gate = app.runtime.admission.lock().await;
+    let gate = app.runtime.ingestion.pause_publication().await;
     let mut post = Box::pin(request(
         &router,
         Method::POST,
@@ -595,4 +602,63 @@ async fn shutdown_rejects_a_planned_batch_before_publication() {
     assert_eq!(post.await.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(app.alerts().fingerprints().is_empty());
     app.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_refresh_preserves_explicit_deadline() {
+    let (app, router) = common::app_and_router(
+        "global: {resolve_timeout: 1s}\nroute: {name: fallback, receiver: test, group_wait: 1h}\nreceivers: [{name: test}]",
+        "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/test}]}",
+        Arc::new(Store::in_memory()),
+    );
+    let post = |body| {
+        Box::pin(request(
+            &router,
+            Method::POST,
+            "/api/v2/alerts",
+            Some("application/json"),
+            body,
+        ))
+    };
+    empty_ok(
+        post(
+            r#"[
+        {"labels":{"alertname":"A"},"endsAt":"2026-01-01T11:00:00.000Z"},
+        {"labels":{"alertname":"B"},"endsAt":"2026-01-01T11:00:00.000Z"},
+        {"labels":{"alertname":"C"},"endsAt":"2026-01-01T11:00:00.000Z"}
+    ]"#,
+        )
+        .await,
+    )
+    .await;
+    let gate = app.runtime.ingestion.pause_publication().await;
+    let mut refresh = post(
+        r#"[
+        {"labels":{"alertname":"A"}},
+        {"labels":{"alertname":"B"},"endsAt":"2026-01-01T10:00:01.000Z"},
+        {"labels":{"alertname":"C"},"endsAt":"2026-01-01T09:59:59.000Z"}
+    ]"#,
+    );
+    assert!(futures_util::poll!(&mut refresh).is_pending());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    drop(gate);
+    empty_ok(refresh.await).await;
+    let groups = app.pipeline().await.groups();
+    let ends: BTreeMap<_, _> = groups
+        .iter()
+        .flat_map(|group| &group.alerts)
+        .map(|a| (a.labels.get("alertname"), a.ends_at))
+        .collect();
+    assert_eq!(ends["A"], now() + TimeDelta::hours(1));
+    assert_eq!(ends["B"], now() + TimeDelta::hours(1));
+    assert_eq!(ends["C"], now() - TimeDelta::seconds(1));
+    let metrics = Scrape::get(&router).await;
+    assert_eq!(
+        metrics.samples[r#"alerts_received_total{status="firing"}"#],
+        5.0
+    );
+    assert_eq!(
+        metrics.samples[r#"alerts_received_total{status="resolved"}"#],
+        1.0
+    );
 }

@@ -64,7 +64,6 @@ pub struct Store;
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Store, StoreError>;
     pub fn in_memory() -> Store;
-    pub fn new() -> Store; // compatibility alias
 }
 
 pub enum StoreError { Locked, UnsupportedVersion(u32), Corrupt(String), Io(String) }
@@ -86,7 +85,7 @@ Expiration by silence ID recovers any ambiguous write and checks the latest end 
 
 A record whose `expires_at` has passed is ignored, so that an old copy cannot bring back a purged record.
 
-Nothing is deleted except by `purge`. Ending a silence is an update of `ends_at`.
+Notification decisions check both the record deadline and each unseen member’s recovery deadline, including pending writes and legacy records. An expired version may still supply the previous `updated_at` for monotonic writes. Only `purge` physically deletes records. Ending a silence is an update of `ends_at`.
 
 Local writers must set `updated_at` to the later of the current time and the stored `updated_at` plus one millisecond. This keeps updates effective if the system clock goes back.
 
@@ -105,4 +104,4 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 - `replace_silence` checks both records, commits them in one transaction and publishes the pair under one cache write lock. A failed comparison changes neither record.
 - `merge` is serialized by one async lock. It compares, commits a durable transaction on a blocking thread, then updates memory. When it returns, the change survives a crash.
 - If the commit fails, memory stays unchanged and the caller gets the error.
-- If another process has the file open, `open` returns `Locked`. An unknown version or unreadable record also prevents startup. The server never discards state by itself.
+- If another process has the file open, `open` returns `Locked`. Ordinary file access and read failures return `Io`. Malformed headers, truncated files and invalid records return `Corrupt`. An unknown version or unreadable record also prevents startup. The server never discards state by itself.

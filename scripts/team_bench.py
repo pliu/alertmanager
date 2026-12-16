@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
 import json
+import sys
 from pathlib import Path
 from statistics import median
 from threading import Event
@@ -51,8 +52,9 @@ def sample_reload(port, conn, path, pid, gate):
 def measure(binary, teams, dense):
     matches = teams if dense else 1
     gate = Event()
+    memory = {} if sys.platform in ("darwin", "linux") else None
     with server(binary, False, gate=gate, benchmark=True, teams=teams, dense=dense,
-                group_wait="200ms") as (port, deliveries, pid, path), \
+                group_wait="200ms", memory=memory) as (port, deliveries, pid, path), \
             closing(HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)) as conn:
         instances = {f"node-{i}" for i in range(25)}
         end = timestamp(180)
@@ -96,10 +98,12 @@ def measure(binary, teams, dense):
         wait_ms = metric("notification_queue_seconds_sum", optional=not queue_count) * 1000 / matches
         before, during, stage_ms = sample_reload(port, conn, path, pid, gate)
         quiet(deliveries, 0.25)
-        return dict(teams=teams, match="all" if dense else "one", cold_ms=round(cold, 3),
-                    refresh_median_ms=round(refresh, 3), groups=int(groups), calls=len(events),
-                    queued=int(queue_count), queue_mean_ms=round(wait_ms, 4), before_mib=before, drain_mib=during,
-                    stage_ms=stage_ms)
+    # The server context collects the process high-water mark at exit.
+    return dict(teams=teams, match="all" if dense else "one", cold_ms=round(cold, 3),
+                refresh_median_ms=round(refresh, 3), groups=int(groups), calls=len(events),
+                queued=int(queue_count), queue_mean_ms=round(wait_ms, 4), before_mib=before,
+                drain_mib=during, stage_ms=stage_ms,
+                peak_rss_mib=memory["peak_rss_mib"] if memory is not None else None)
 
 
 if __name__ == "__main__":

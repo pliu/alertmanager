@@ -77,11 +77,29 @@ pub struct NotificationEntry {
 
 impl NotificationEntry {
     pub(crate) fn knows(&self, fp: Fingerprint, now: DateTime<Utc>) -> bool {
-        self.firing.contains(&fp)
+        self.firing.contains(&fp) && self.valid_member(fp, now)
+    }
+
+    fn valid_member(&self, fp: Fingerprint, now: DateTime<Utc>) -> bool {
+        self.expires_at > now
             && self
                 .unseen_until_ms
                 .get(&fp)
                 .is_none_or(|until| *until > now.timestamp_millis())
+    }
+
+    pub(crate) fn valid_members(&self, now: DateTime<Utc>) -> BTreeSet<Fingerprint> {
+        if self.expires_at <= now {
+            return BTreeSet::new();
+        }
+        let mut members = self.firing.clone();
+        // Only members missing after a restart can have earlier deadlines.
+        for &fp in self.unseen_until_ms.keys() {
+            if !self.valid_member(fp, now) {
+                members.remove(&fp);
+            }
+        }
+        members
     }
 }
 
@@ -209,15 +227,7 @@ pub struct Store {
     inner: Arc<StoreInner>,
 }
 
-#[deprecated(note = "use Store::in_memory()")]
-pub type MemoryStore = Store;
-#[deprecated(note = "use Store::open(path)")]
-pub type RedbStore = Store;
-
 impl Store {
-    pub fn new() -> Self {
-        Self::in_memory()
-    }
     pub fn in_memory() -> Self {
         Self::default()
     }

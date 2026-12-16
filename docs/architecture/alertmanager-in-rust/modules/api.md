@@ -85,7 +85,7 @@ Clients can track group expansion across refreshes using `groupKey`. A group is 
 |---|---|---|
 | `filter` | alerts, groups | CEL selector; repeated ones must all match |
 | `node` | groups | Exact node name or qualified `team/name`. Omit or leave empty for all nodes |
-| `team` | groups, routes, status | Exact routing team ID, `shared` for general fallback, omitted or empty for all teams |
+| `team` | groups, routes, status | Exact routing team ID, `shared` for general fallback, omitted or empty for all teams. Repeating `team` returns HTTP 400 with the JSON string `"team: expected a single value"` |
 | `receiver` | alerts, groups | Regular expression for the whole receiver name |
 | `active`, `silenced`, `inhibited` | alerts, groups | `false` leaves out alerts in that condition; default `true` |
 | `muted` | groups | `false` leaves out groups whose alerts are all suppressed; default `true` |
@@ -128,11 +128,11 @@ A returned silence has the same fields plus `updatedAt` and `"status": {"state":
 
 `uptime` is the start time, as in the original. `original` is the effective configuration with secrets redacted. This combined view cannot be loaded as an input file.
 
-`GET /status?team=payments` limits `config.original` to that team's effective route tree, its receivers and the shared receivers and time intervals referenced by the tree. `team=shared` returns the general configuration and all shared receivers. The reload report remains global. An unknown team has no groups and returns HTTP 404 on the status endpoint. These filters do not restrict access to other teams.
+`GET /status?team=payments` limits `config.original` to that team's effective route tree, its receivers and the shared receivers and time intervals referenced by the tree. `team=shared` returns the general configuration and all shared receivers. The reload report remains global. `config.teams` describes the configuration in use, including any retained, skipped or removed teams. If a later reload failed, `config.rejectedReloadErrors` contains that attempt’s diagnostics. These supersede `config.teams.errors` when displaying current failures and disappear after an accepted reload. An unknown team has no groups and returns HTTP 404 on the status endpoint. These filters do not restrict access to other teams.
 
 ## Interactions
 
-- Alerts go to `App::ingest`. Everything else reads the current pipeline, [silences](silences.md) and the alert store.
+- Alert POSTs use `App::ingest_with` so timestamps and merge decisions share one reference time. Everything else reads the current pipeline, [silences](silences.md) and the alert store.
 - Used by Prometheus, [ui](ui.md) and [cli](cli.md).
 
 ## Behavior

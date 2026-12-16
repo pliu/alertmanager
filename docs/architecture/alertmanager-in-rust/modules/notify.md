@@ -114,7 +114,7 @@ The webhooks of a receiver are handled concurrently and independently. The flush
 
 Each successful delivery records a SHA-256 digest of the URL used by that attempt. The notifier checks the current destination, including changes to `url_file`, before using history from the same receiver and integration. For a firing group, the notifier can skip an unchanged file-backed destination using a separately bounded lookup. When a delivery is needed, it reads the file again after obtaining a send permit. The same URL is used for the final decision and request. Retries reread rotating files and recalculate the payload. A different destination starts with empty history for delivery. When only resolutions remain, remove the ended fingerprints from the old entry without notifying the new endpoint. Disabled or muted resolutions need no URL read. A legacy record without a digest still counts for resolutions and triggers an early refresh for firing alerts.
 
-`known` contains members of `entry.firing` whose individual recovery deadlines have yet to pass. It is empty without an entry. `ended` is the set of alerts in `known` that are now resolved, muted or not. The first matching row applies:
+`known` contains members of `entry.firing` whose individual recovery deadlines have yet to pass. It is empty when there is no entry or `now >= entry.expires_at`, even if physical cleanup is pending. Retirement uses the same membership rule so it cannot revive an expired sibling. `ended` is the set of alerts in `known` that are now resolved, muted or not. The first matching row applies:
 
 | Condition | Decision |
 |---|---|

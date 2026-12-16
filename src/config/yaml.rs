@@ -4,7 +4,7 @@ use serde_yaml_ng::{Deserializer, Value};
 use super::{ConfigError, Problem};
 
 #[derive(Clone, Copy)]
-enum Shape {
+pub(super) enum Shape {
     Map(&'static [(&'static str, Shape)]),
     List(&'static Shape),
     Route,
@@ -19,8 +19,10 @@ enum Shape {
 
 use Shape::*;
 
-const TEAM: Shape = Map(&[("route", Route), ("receivers", List(&Receiver))]);
-const DOCUMENT: Shape = Map(&[
+const ROUTING: (&str, Shape) = ("route", Route);
+const RECEIVERS: (&str, Shape) = ("receivers", List(&Receiver));
+pub(super) const TEAM: Shape = Map(&[ROUTING, RECEIVERS]);
+pub(super) const GENERAL: Shape = Map(&[
     ("teams_dir", Text),
     (
         "global",
@@ -31,8 +33,8 @@ const DOCUMENT: Shape = Map(&[
             ("max_concurrent_webhooks", Unsigned),
         ]),
     ),
-    ("route", Route),
-    ("receivers", List(&Receiver)),
+    ROUTING,
+    RECEIVERS,
     ("inhibit_rules", List(&InhibitRule)),
     ("time_intervals", List(&INTERVAL)),
 ]);
@@ -112,42 +114,53 @@ impl Shape {
             .iter()
             .find_map(|(name, shape)| (*name == key).then_some(*shape))
     }
-}
 
-pub(super) fn read(source: &str) -> Result<Value, ConfigError> {
-    let mut documents = Deserializer::from_str(source);
-    let Some(document) = documents.next() else {
-        return Err(Problem::new("", "expected a YAML mapping").into());
-    };
-    let value = serde_path_to_error::deserialize(document).map_err(|error| {
-        let inner = error.inner();
-        // Keep the diagnostic category and position. YAML errors can echo input values.
-        let diagnostic = inner.to_string();
-        let detail = if diagnostic.contains("duplicate entry ") {
-            "duplicate YAML key"
-        } else {
-            "invalid YAML"
+    pub(super) fn read(self, source: &str) -> Result<Value, ConfigError> {
+        let mut documents = Deserializer::from_str(source);
+        let Some(document) = documents.next() else {
+            return Err(Problem::new("", "expected a YAML mapping").into());
         };
-        let duplicate = diagnostic
-            .split_once("duplicate entry with key \"")
-            .and_then(|(_, tail)| tail.split_once('"'))
-            .map(|(key, _)| key);
-        let path = error_path(error.path(), duplicate);
-        let message = inner.location().map_or_else(
-            || detail.to_owned(),
-            |at| format!("{detail} at line {}, column {}", at.line(), at.column()),
-        );
-        Problem::new(path, message)
-    })?;
-    if documents.next().is_some() {
-        return Err(Problem::new("", "expected a single YAML document").into());
+        let value = serde_path_to_error::deserialize(document).map_err(|error| {
+            let inner = error.inner();
+            // Keep the diagnostic category and position. YAML errors can echo input values.
+            let diagnostic = inner.to_string();
+            let detail = if diagnostic.contains("duplicate entry ") {
+                "duplicate YAML key"
+            } else {
+                "invalid YAML"
+            };
+            let duplicate = diagnostic
+                .split_once("duplicate entry with key \"")
+                .and_then(|(_, tail)| tail.split_once('"'))
+                .map(|(key, _)| key);
+            let path = error_path(self, error.path(), duplicate);
+            let message = inner.location().map_or_else(
+                || detail.to_owned(),
+                |at| format!("{detail} at line {}, column {}", at.line(), at.column()),
+            );
+            Problem::new(path, message)
+        })?;
+        if documents.next().is_some() {
+            return Err(Problem::new("", "expected a single YAML document").into());
+        }
+        Ok(value)
     }
-    Ok(value)
+
+    // Keep collecting errors in independent branches. Only run semantic
+    // compilation when the values have the types expected by the compiler.
+    pub(super) fn check(self, value: &Value) -> Result<Vec<Problem>, ConfigError> {
+        let mut problems = Vec::new();
+        if check_value(&Node::root(value), self, &mut problems) {
+            Ok(problems)
+        } else {
+            Err(ConfigError { problems })
+        }
+    }
 }
 
-fn error_path(segments: &Path, duplicate: Option<&str>) -> String {
+fn error_path(root: Shape, segments: &Path, duplicate: Option<&str>) -> String {
     let mut path = String::new();
-    let mut shape = Some(DOCUMENT);
+    let mut shape = Some(root);
     for segment in segments {
         match (segment, shape) {
             (Segment::Map { key }, current)
@@ -189,34 +202,28 @@ fn field_path(path: &str, key: &str) -> String {
     }
 }
 
-pub(super) fn check_team(value: &Value) -> Result<Vec<Problem>, Problem> {
-    let mut problems = Vec::new();
-    check_value(&Node::root(value), TEAM, &mut problems)?;
-    Ok(problems)
-}
-
-pub(super) fn check(value: &Value) -> Result<Vec<Problem>, Problem> {
-    let mut problems = Vec::new();
-    check_value(&Node::root(value), DOCUMENT, &mut problems)?;
-    Ok(problems)
-}
-
-fn check_value(node: &Node<'_>, shape: Shape, problems: &mut Vec<Problem>) -> Result<(), Problem> {
-    let invalid = |expected| Problem::new(&node.path, format!("expected {expected}"));
+fn check_value(node: &Node<'_>, shape: Shape, problems: &mut Vec<Problem>) -> bool {
+    let invalid = |problems: &mut Vec<Problem>, expected: &str| {
+        problems.push(Problem::new(&node.path, format!("expected {expected}")));
+        false
+    };
+    let mut valid = true;
     match shape {
         Map(_) | Route | Receiver | InhibitRule => {
-            let map = node
-                .value
-                .as_mapping()
-                .ok_or_else(|| invalid("a mapping"))?;
+            let Some(map) = node.value.as_mapping() else {
+                return invalid(problems, "a mapping");
+            };
             for (key, value) in map {
-                let key = key.as_str().ok_or_else(|| invalid("string mapping keys"))?;
+                let Some(key) = key.as_str() else {
+                    valid = invalid(problems, "string mapping keys");
+                    continue;
+                };
                 if let Some(field_shape) = shape.field(key) {
                     let child = Node {
                         path: node.field(key),
                         value,
                     };
-                    check_value(&child, field_shape, problems)?;
+                    valid &= check_value(&child, field_shape, problems);
                 } else {
                     let message = unknown_field(shape, node.path.is_empty(), key);
                     // With no space after a colon, YAML can read a field and its value as one key.
@@ -231,24 +238,26 @@ fn check_value(node: &Node<'_>, shape: Shape, problems: &mut Vec<Problem>) -> Re
         }
         List(item) => {
             if !node.value.is_sequence() {
-                return Err(invalid("a sequence"));
+                return invalid(problems, "a sequence");
             }
             for child in node.items() {
-                check_value(&child, *item, problems)?;
+                valid &= check_value(&child, *item, problems);
             }
         }
-        Text if !node.value.is_string() => return Err(invalid("a string")),
+        Text if !node.value.is_string() => return invalid(problems, "a string"),
         Duration if !node.value.is_string() && node.value.as_u64() != Some(0) => {
-            return Err(invalid("a duration string or 0"));
+            return invalid(problems, "a duration string or 0");
         }
-        Bool if !node.value.is_bool() => return Err(invalid("a boolean")),
-        Unsigned if node.value.as_u64().is_none() => return Err(invalid("a non-negative integer")),
+        Bool if !node.value.is_bool() => return invalid(problems, "a boolean"),
+        Unsigned if node.value.as_u64().is_none() => {
+            return invalid(problems, "a non-negative integer");
+        }
         Range if !node.value.is_string() && node.value.as_i64().is_none() => {
-            return Err(invalid("an integer or range string"));
+            return invalid(problems, "an integer or range string");
         }
         _ => {}
     }
-    Ok(())
+    valid
 }
 
 fn unknown_field(shape: Shape, root: bool, key: &str) -> &'static str {

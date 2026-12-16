@@ -7,7 +7,7 @@ mod silences;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequest, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, RawQuery, Request, State};
 use axum::http::{StatusCode, header::CONTENT_TYPE};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -87,39 +87,25 @@ async fn teams(State(app): State<Arc<App>>) -> Json<Vec<crate::config::TeamId>> 
     )
 }
 
-#[derive(Deserialize)]
-struct TeamQuery {
-    #[serde(default)]
-    team: String,
-}
-
 /// List every destination node, even if it currently has no alert groups.
 async fn routes(
     State(app): State<Arc<App>>,
-    Query(params): Query<TeamQuery>,
+    RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<String>>, ApiError> {
-    let filter = query::parse_team(&params.team)?;
+    let filter = query::team_filter(query.as_deref())?;
     let config = app.read_pipeline(|pipeline| pipeline.config.clone()).await;
     let mut nodes = Vec::new();
-    if filter.matches(None) {
-        nodes.push(format!("shared/{}", config.route.name));
-    }
-    for (id, team) in &config.teams {
-        if filter.matches(Some(id)) {
-            // Team roots provide defaults and cannot receive groups directly.
-            for branch in &team.root.routes {
-                branch.visit(&mut |route| nodes.push(format!("{id}/{}", route.name)));
-            }
-        }
-    }
+    config.visit_routes(&filter, |scope, route| {
+        nodes.push(scope.qualify(&route.name))
+    });
     Ok(Json(nodes))
 }
 
 async fn status(
     State(app): State<Arc<App>>,
-    Query(params): Query<TeamQuery>,
+    RawQuery(query): RawQuery,
 ) -> Result<Json<Value>, ApiError> {
-    let filter = query::parse_team(&params.team)?;
+    let filter = query::team_filter(query.as_deref())?;
     let (active, rejection) = app.config_status().await;
     let yaml = active.redacted_yaml_for(&filter).ok_or_else(|| {
         ApiError::new(

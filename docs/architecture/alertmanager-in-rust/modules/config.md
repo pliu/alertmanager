@@ -28,6 +28,8 @@ pub struct Config {
     pub warnings: Vec<String>,
 }
 impl Config {
+    /// Count the general fallback and every team branch, including idle nodes.
+    pub fn route_count(&self) -> usize;
     /// The effective configuration as YAML, with secrets replaced by "<secret>".
     pub fn to_redacted_yaml(&self) -> String;
 }
@@ -135,7 +137,7 @@ route:
 
 ### Validation
 
-Unknown keys and duplicate YAML keys are errors. After the file has the right structure, all remaining problems are collected and reported together. Errors are:
+General and team files use separate schemas for field validation and YAML error paths. Both share the route and receiver definitions. Validation collects type errors across sibling fields and list items in one pass. Unknown keys and duplicate YAML keys are errors. After the file has the right structure, all remaining problems are collected and reported together. Errors are:
 
 - a child route without `selector`; or the root with `selector`, `continue`, or time intervals
 - a selector that does not compile; the message includes the selector's own position

@@ -483,3 +483,30 @@ fn external_url_normalizes_the_path_only() {
         "https://example.org/am?q=/"
     );
 }
+
+#[test]
+fn history_expires_before_purge_and_retirement_cannot_revive_a_member() {
+    let a = alert("a", 0, 1);
+    let b = alert("b", 0, 100);
+    let mut old = entry(fingerprints(&[a.clone(), b.clone()]), at(40));
+    old.expires_at = at(90);
+    old.unseen_until_ms
+        .insert(b.labels.fingerprint(), at(50).timestamp_millis());
+    let muted = [a.clone()];
+    let firing = [b];
+    let input = DecideInput {
+        entry: Some(&old),
+        firing: &firing,
+        resolved: &[],
+        muted_resolved: &muted,
+        send_resolved: false,
+        repeat_interval: REPEAT,
+        now: at(51),
+    };
+    assert!(input.retirement().unwrap().is_empty());
+    sent(decide(input), &firing, &firing);
+    assert!(matches!(
+        run(Some(&old), &[], &[a], &[], true, 90),
+        Decision::Skip
+    ));
+}

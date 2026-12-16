@@ -33,9 +33,9 @@ pub(super) fn compile_team(
     yaml: &str,
     base: &Config,
 ) -> Result<(Team, Vec<String>), ConfigError> {
-    let value = yaml::read(yaml)?;
+    let value = yaml::TEAM.read(yaml)?;
     let mut check = Validation {
-        problems: yaml::check_team(&value)?,
+        problems: yaml::TEAM.check(&value)?,
         warnings: Vec::new(),
     };
     let node = yaml::Node::root(&value);

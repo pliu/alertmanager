@@ -200,11 +200,11 @@ fn initialize(database: &Database) -> Result<(), StoreError> {
 }
 
 fn load(database: &Database) -> Result<State, StoreError> {
-    let tx = database.begin_read().map_err(corrupt)?;
-    let meta = tx.open_table(META).map_err(corrupt)?;
+    let tx = database.begin_read().map_err(read_error)?;
+    let meta = tx.open_table(META).map_err(read_error)?;
     let version = meta
         .get("version")
-        .map_err(corrupt)?
+        .map_err(read_error)?
         .ok_or_else(|| corrupt("missing state format version"))?
         .value();
     if version != VERSION {
@@ -212,9 +212,9 @@ fn load(database: &Database) -> Result<State, StoreError> {
     }
 
     let mut state = State::default();
-    let silences = tx.open_table(SILENCES).map_err(corrupt)?;
-    for entry in silences.iter().map_err(corrupt)? {
-        let (key, value) = entry.map_err(corrupt)?;
+    let silences = tx.open_table(SILENCES).map_err(read_error)?;
+    for entry in silences.iter().map_err(read_error)? {
+        let (key, value) = entry.map_err(read_error)?;
         let record: Silence = decode(value.value(), "silences")?;
         if key.value() != record.id.to_string() {
             return Err(corrupt("silence ID does not match its table key"));
@@ -222,9 +222,9 @@ fn load(database: &Database) -> Result<State, StoreError> {
         state.silences.insert(record.id, Arc::new(record));
     }
 
-    let notifications = tx.open_table(NOTIFICATIONS).map_err(corrupt)?;
-    for entry in notifications.iter().map_err(corrupt)? {
-        let (key, value) = entry.map_err(corrupt)?;
+    let notifications = tx.open_table(NOTIFICATIONS).map_err(read_error)?;
+    for entry in notifications.iter().map_err(read_error)? {
+        let (key, value) = entry.map_err(read_error)?;
         let record: NotificationEntry = decode(value.value(), "notifications")?;
         if key.value() != notification_key(&record.key)? {
             return Err(corrupt("notification key does not match its table key"));
@@ -294,7 +294,23 @@ fn open_error(error: DatabaseError) -> StoreError {
         DatabaseError::DatabaseAlreadyOpen | DatabaseError::LockProtocolMismatch => {
             StoreError::Locked
         }
-        error => corrupt(error),
+        error => read_error(error),
+    }
+}
+
+fn read_error(error: impl Into<redb::Error>) -> StoreError {
+    match error.into() {
+        // redb uses I/O errors for malformed headers and truncated files.
+        redb::Error::Io(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            ) =>
+        {
+            corrupt(error)
+        }
+        redb::Error::Io(error) => io_error(error),
+        other => corrupt(other),
     }
 }
 
@@ -311,6 +327,19 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn open_and_load_distinguish_io_from_corruption() {
+        let io = || StorageError::Io(std::io::ErrorKind::PermissionDenied.into());
+        assert!(matches!(
+            open_error(DatabaseError::Storage(io())),
+            StoreError::Io(_)
+        ));
+        assert!(matches!(
+            read_error(redb::TableError::Storage(io())),
+            StoreError::Io(_)
+        ));
+    }
 
     #[test]
     fn startup_syncs_the_published_path_and_retries_an_interrupted_sync() {

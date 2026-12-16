@@ -17,7 +17,8 @@ pub struct PairSelector {
     joins: Vec<(String, String)>,
     source_filter: Option<IdedExpr>,
     target_filter: Option<IdedExpr>,
-    residual: std::sync::OnceLock<Option<Box<IdedExpr>>>,
+    #[cfg(test)]
+    residual: Option<IdedExpr>,
 }
 
 impl PairSelector {
@@ -26,11 +27,23 @@ impl PairSelector {
         let mut joins = Vec::new();
         // A rule whose root is a disjunction stays in the residual class.
         let mut parts = if binary_args(&expression, operators::LOGICAL_OR).is_some() {
-            PartialExpressions::default()
+            PartialExpressions {
+                #[cfg(test)]
+                residual: Some(expression.clone()),
+                ..Default::default()
+            }
         } else {
-            split(&expression, Some(&mut joins))
+            split(&expression, &mut joins)
         };
-        for part in [&mut parts.source, &mut parts.target].into_iter().flatten() {
+        for part in [
+            &mut parts.source,
+            &mut parts.target,
+            #[cfg(test)]
+            &mut parts.residual,
+        ]
+        .into_iter()
+        .flatten()
+        {
             guard_value(part);
         }
         guard_value(&mut expression);
@@ -45,7 +58,8 @@ impl PairSelector {
             joins,
             source_filter: parts.source,
             target_filter: parts.target,
-            residual: Default::default(),
+            #[cfg(test)]
+            residual: parts.residual,
         })
     }
 
@@ -79,26 +93,13 @@ impl PairSelector {
     }
 
     /// Conjuncts that are neither joins nor exclusive to one alert.
-    pub fn residual_matches(
+    #[cfg(test)]
+    pub(super) fn residual_matches(
         &self,
         source: &LabelSet,
         target: &LabelSet,
     ) -> Result<bool, EvalError> {
-        // Inhibition always evaluates the full expression. Build the standalone
-        // residual only for callers explicitly asking to evaluate it.
-        let residual = self.residual.get_or_init(|| {
-            let Expr::Call(guard) = &self.expression.expr else {
-                unreachable!("guard_value wraps the root")
-            };
-            let root = &guard.args[0];
-            if binary_args(root, operators::LOGICAL_OR).is_some() {
-                return Some(Box::new(self.expression.clone()));
-            }
-            let mut part = split(root, None).residual?;
-            guard_value(&mut part);
-            Some(Box::new(part))
-        });
-        self.part_matches(residual.as_deref(), &PairLabels::new(source, target))
+        self.part_matches(self.residual.as_ref(), &PairLabels::new(source, target))
     }
 
     /// Evaluate the full expression with CEL's conjunction and error semantics.
@@ -150,35 +151,35 @@ impl VariableResolver for PairLabels<'_> {
 struct PartialExpressions {
     source: Option<IdedExpr>,
     target: Option<IdedExpr>,
+    #[cfg(test)]
     residual: Option<IdedExpr>,
 }
 
-// With a join collector, extract only the two candidate filters and joins.
-// Without one, extract the complementary expression.
-fn split(node: &IdedExpr, mut joins: Option<&mut Vec<(String, String)>>) -> PartialExpressions {
+fn split(node: &IdedExpr, joins: &mut Vec<(String, String)>) -> PartialExpressions {
     if let Some([left, right]) = binary_args(node, operators::LOGICAL_AND) {
-        let left = split(left, joins.as_deref_mut());
+        let left = split(left, joins);
         let right = split(right, joins);
         return PartialExpressions {
             source: conjunction(node.id, left.source, right.source),
             target: conjunction(node.id, left.target, right.target),
+            #[cfg(test)]
             residual: conjunction(node.id, left.residual, right.residual),
         };
     }
 
     let mut parts = PartialExpressions::default();
     if let Some((source, target)) = join_labels(node) {
-        if let Some(joins) = joins {
-            joins.push((source.to_owned(), target.to_owned()));
-        }
+        joins.push((source.to_owned(), target.to_owned()));
     } else {
         let part = match (
             references(node, SOURCE_LABELS),
             references(node, TARGET_LABELS),
         ) {
-            (true, false) if joins.is_some() => &mut parts.source,
-            (false, true) if joins.is_some() => &mut parts.target,
-            (true, true) | (false, false) if joins.is_none() => &mut parts.residual,
+            (true, false) => &mut parts.source,
+            (false, true) => &mut parts.target,
+            #[cfg(test)]
+            _ => &mut parts.residual,
+            #[cfg(not(test))]
             _ => return parts,
         };
         *part = Some(node.clone());

@@ -34,7 +34,7 @@ impl Router {
     pub fn root_id(team: Option<&crate::config::TeamId>) -> String {
         match team {
             Some(team) => format!("team/{team}/{{}}"),
-            None => "shared/{}".into(),
+            None => crate::config::Scope::Shared.qualify("{}"),
         }
     }
 

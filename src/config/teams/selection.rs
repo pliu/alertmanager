@@ -19,7 +19,7 @@ fn select(path: &Path, previous: Option<&Config>) -> Result<Config, ConfigError>
     let source = Source::read(path.to_owned());
     let base = source.base().to_owned();
     let general = source.yaml?;
-    let value = yaml::read(&general).map_err(|e| at(path, e))?;
+    let value = yaml::GENERAL.read(&general).map_err(|e| at(path, e))?;
     let mut config = compile_general(&value, &base).map_err(|e| at(path, e))?;
     let scan = discover(&base, &config.teams_dir).map_err(|e| at(path, e))?;
     let problems = select_teams(&mut config, scan, previous)?;

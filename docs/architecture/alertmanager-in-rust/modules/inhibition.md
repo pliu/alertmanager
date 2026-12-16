@@ -21,9 +21,9 @@ impl Inhibitor {
 
 ## Interactions
 
-- `server::ingest` calls `observe` for every alert before it reaches `dispatch`. A source in the same request therefore already counts when a new group is flushed.
-- `notify` and `api` call `inhibited_by`.
-- On reload, `pipeline` builds a new `Inhibitor` and calls `observe` for all firing alerts.
+- `pipeline` publishes the latest revision of each fingerprint in a single batch before dispatching it. Replacing one source with another in that batch leaves no gap in inhibition.
+- Each alert query, metrics scrape and notification flush uses one snapshot of all source indexes for the entire suppression evaluation.
+- Reload builds a new `Inhibitor` and seeds it with inherited firing alerts.
 
 ## Behavior
 
@@ -51,4 +51,4 @@ Each rule has an index of its possible sources: a map from the values of the joi
 
 A rule without join labels has a single entry list and compares the target with every possible source. At about half a microsecond per comparison, 1000 sources cost about half a millisecond per target. `config` warns about such rules.
 
-Each rule's index has its own read-write lock, which is not held across an `await`. A runtime error in any part counts as false, except in condition 4: if the swapped expression fails, the source does not inhibit.
+The inhibitor evaluates source filters before taking a single write lock to apply all edits. A reader briefly holds the read lock to clone the snapshot handle. When an older snapshot is still in use, updates copy only affected indexes and buckets. Readers release the lock before evaluating targets or awaiting silence data. A runtime error in any part counts as false, except in condition 4: if the swapped expression fails, the source does not inhibit.

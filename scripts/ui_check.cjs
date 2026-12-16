@@ -115,6 +115,7 @@ async function check(page, base, root) {
   assert.equal(await owners.count(), 1);
   await fs.writeFile(path.join(root, "teams/payments/alertmanager.yml"), "route: [");
   await fs.mkdir(path.join(root, "teams/broken"));
+  await fs.mkdir(path.join(root, "teams/stray.bak"));
   await fs.appendFile(path.join(root, "teams/platform/alertmanager.yml"), "receivers: [{name: alerts}]\n");
   const reload = await page.request.post(base + "/-/reload");
   assert.equal(reload.status(), 200);
@@ -126,6 +127,7 @@ async function check(page, base, root) {
   await page.goto(base + "/#/status");
   await page.getByText(/Using previous version .*payments/).waitFor();
   await page.getByText(/Skipped teams .*broken/).waitFor();
+  await page.getByText(/stray\.bak/).waitFor();
   await picker.selectOption("payments");
   await page.getByText(/Using previous version .*payments/).waitFor();
   await config.filter({ hasText: "payments:" }).waitFor();
@@ -143,6 +145,23 @@ async function check(page, base, root) {
   await groups.nth(1).waitFor();
   assert.equal(await picker.inputValue(), "payments");
   assert.equal(await owners.filter({ hasText: "Team payments" }).count(), 2);
+  // A failed retry has different diagnostics from the last applied partial reload.
+  await fs.rmdir(path.join(root, "teams/stray.bak"));
+  assert.equal((await page.request.post(base + "/-/reload")).status(), 400);
+  await page.goto(base + "/#/status");
+  const rejected = page.getByRole("heading", { name: "Reload rejected" });
+  await rejected.waitFor();
+  await page.locator('[role="alert"] .error').filter({ hasText: "payments" }).waitFor();
+  assert.doesNotMatch(await page.locator("main").innerText(), /stray\.bak/);
+  await picker.selectOption("payments");
+  await page.getByRole("link", { name: "View all reload errors" }).waitFor();
+  await rejected.waitFor();
+  await fs.rmdir(path.join(root, "teams/broken"));
+  await fs.rename(path.join(root, "teams/payments"), path.join(root, "removed-payments"));
+  assert.equal((await page.request.post(base + "/-/reload")).status(), 200);
+  await page.goto(base + "/#/status");
+  await page.getByText(/Removed teams .*payments/).waitFor();
+  assert.equal(await rejected.count(), 0);
   assert.deepEqual(errors, []);
 }
 

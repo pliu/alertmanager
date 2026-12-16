@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use alertmanager::alerts::LabelSet;
 use alertmanager::api::model::{AlertRequest, AlertView};
-use alertmanager::config::{self, Config as LoadedConfig, RouteConfig};
+use alertmanager::config::{self, Config as LoadedConfig};
 use alertmanager::dispatch::Router;
 use clap::Parser;
 use serde_json::Value;
@@ -88,13 +88,7 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
                                 out,
                                 "{}: {} route(s), {} receiver(s), {} inhibition rule(s)",
                                 file.display(),
-                                route_count(&config.route)
-                                    + config
-                                        .teams
-                                        .values()
-                                        .flat_map(|team| &team.root.routes)
-                                        .map(route_count)
-                                        .sum::<usize>(),
+                                config.route_count(),
                                 config.receivers.len(),
                                 config.inhibit_rules.len()
                             )
@@ -250,10 +244,6 @@ fn report_config_error(error: config::ConfigError) {
     for problem in error.problems {
         diagnostic(format_args!("{problem}"));
     }
-}
-
-fn route_count(route: &RouteConfig) -> usize {
-    1 + route.routes.iter().map(route_count).sum::<usize>()
 }
 
 fn diagnostic(message: std::fmt::Arguments<'_>) {

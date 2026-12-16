@@ -1,6 +1,8 @@
 //! Names are qualified once at the configuration boundary.
 use std::collections::BTreeSet;
 
+const SHARED: &str = "shared";
+
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, serde::Serialize)]
 #[serde(transparent)]
 pub struct TeamId(String);
@@ -8,7 +10,7 @@ pub struct TeamId(String);
 impl TeamId {
     pub fn parse(name: &str) -> Result<Self, &'static str> {
         let mut bytes = name.bytes();
-        if name == "shared"
+        if name == SHARED
             || !bytes.next().is_some_and(|c| c.is_ascii_lowercase())
             || !bytes
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
@@ -41,7 +43,7 @@ impl TeamFilter {
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
             "" => Ok(Self::All),
-            "shared" => Ok(Self::General),
+            SHARED => Ok(Self::General),
             name => TeamId::parse(name).map(Self::Team),
         }
     }
@@ -61,7 +63,26 @@ pub enum Scope<'a> {
     Team(&'a TeamId),
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
+    pub(crate) fn for_team(team: Option<&'a TeamId>) -> Self {
+        team.map_or(Self::Shared, Self::Team)
+    }
+
+    pub(crate) fn name(self) -> &'a str {
+        match self {
+            Self::Team(id) => id.as_str(),
+            Self::Shared => SHARED,
+        }
+    }
+
+    pub(crate) fn qualify(self, name: &str) -> String {
+        format!("{}/{name}", self.name())
+    }
+
+    pub(crate) fn local_name(self, name: &str) -> Option<&str> {
+        name.strip_prefix(self.name())?.strip_prefix('/')
+    }
+
     pub fn definition(self, name: &str) -> Result<String, &'static str> {
         if name.is_empty()
             || name.trim() != name
@@ -70,15 +91,11 @@ impl Scope<'_> {
         {
             return Err("expected a nonempty bare receiver name");
         }
-        let owner = match self {
-            Self::Team(id) => id.as_str(),
-            Self::Shared => "shared",
-        };
-        Ok(format!("{owner}/{name}"))
+        Ok(self.qualify(name))
     }
 
     pub fn resolve(self, name: &str, available: &BTreeSet<String>) -> Result<String, &'static str> {
-        let key = match (self, name.strip_prefix("shared/")) {
+        let key = match (self, Self::Shared.local_name(name)) {
             (Self::Team(_), Some(bare)) => Self::Shared.definition(bare)?,
             _ => self.definition(name)?,
         };

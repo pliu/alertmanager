@@ -4,6 +4,10 @@
 
 Finds the routes of an alert, collects alerts into groups and decides when a group is flushed. It does not decide what is sent.
 
+`planning.rs` owns the routing cache and builds ordered batches. `admission.rs` checks capacity and filters settled resolution replays. `mod.rs` maintains group membership and `scheduler.rs` runs timers and flushes.
+
+`handoff.rs` takes a consistent snapshot of schedules and the latest revision per fingerprint for reload preflight. The pipeline merges firing alerts into that map directly. During drain the replacement accepts updates with its timers stopped. Once the old timers exit, only membership and scheduling information need to be collected again. Reconciliation drops inherited resolutions that the old dispatcher has finished processing and preserves newer submissions before timers start.
+
 ## Interface
 
 ```rust

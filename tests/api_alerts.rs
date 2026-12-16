@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alertmanager::alerts::LabelSet;
-use alertmanager::server::App;
+use alertmanager::pipeline::App;
 use alertmanager::silences::SilenceInput;
 use alertmanager::store::Store;
 use axum::Router;
@@ -50,6 +50,21 @@ async fn get(router: &Router, path: &str, params: &[(&str, &str)], status: Statu
         status,
     )
     .await
+}
+
+#[tokio::test]
+async fn repeated_team_filters_return_json_errors() {
+    let (_app, router) = setup(BASIC);
+    for endpoint in ["/api/v2/status", "/api/v2/routes", GROUPS] {
+        let error = get(
+            &router,
+            endpoint,
+            &[("team", "data"), ("team", "other")],
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error, "team: expected a single value");
+    }
 }
 
 fn fingerprint(labels: &Value) -> String {

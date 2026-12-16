@@ -1,6 +1,4 @@
-pub use crate::pipeline::{
-    App, IngestError, Pipeline, SHUTDOWN_GRACE, log_config_error, log_config_warnings,
-};
+use crate::pipeline::{App, ReloadError};
 use crate::silences::{SilenceState, state};
 use axum::Router as HttpRouter;
 use axum::extract::State;
@@ -64,7 +62,10 @@ async fn reload(State(app): State<Arc<App>>, headers: HeaderMap) -> impl IntoRes
     match app.reload().await {
         Ok(report) if report.is_partial() => axum::Json(report).into_response(),
         Ok(_) => StatusCode::OK.into_response(),
-        Err(error) => {
+        Err(ReloadError::ShuttingDown) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "server is shutting down").into_response()
+        }
+        Err(ReloadError::Invalid(error)) => {
             let body = error
                 .problems
                 .iter()
@@ -81,11 +82,12 @@ fn single_line(text: &str) -> String {
 }
 
 async fn scrape(State(app): State<Arc<App>>) -> Response {
-    let (pipeline, firing, groups, now) = app
+    let (pipeline, sources, firing, groups, now) = app
         .read_pipeline(|pipeline| {
             let now = app.now();
             (
                 Arc::clone(pipeline),
+                pipeline.suppression.inhibitor.snapshot(),
                 app.alerts().firing(now),
                 pipeline.group_count(),
                 now,
@@ -93,7 +95,7 @@ async fn scrape(State(app): State<Arc<App>>) -> Response {
         })
         .await;
     let mut alerts = [0; 2];
-    let evaluation = pipeline.suppression.at(now).await;
+    let evaluation = pipeline.suppression.with_sources(now, sources).await;
     for (i, alert) in firing.into_iter().enumerate() {
         if i > 0 && i % 64 == 0 {
             tokio::task::yield_now().await;

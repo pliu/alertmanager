@@ -80,15 +80,15 @@ fn loads_both_approved_examples() {
         directory.path(),
         include_str!("../../docs/architecture/alertmanager-in-rust/modules/config.md"),
     );
-    let mut effective = yaml::read(&config.to_redacted_yaml()).unwrap();
+    let mut effective = yaml::GENERAL.read(&config.to_redacted_yaml()).unwrap();
     let teams = effective.as_mapping_mut().unwrap().remove("teams").unwrap();
     assert!(teams["data"].is_mapping());
     for route in teams.as_mapping().unwrap().values() {
         let mut team = Value::Mapping(Default::default());
         team["route"] = route.clone();
-        assert_eq!(yaml::check_team(&team).unwrap(), vec![]);
+        assert_eq!(yaml::TEAM.check(&team).unwrap(), vec![]);
     }
-    assert_eq!(yaml::check(&effective).unwrap(), vec![]);
+    assert_eq!(yaml::GENERAL.check(&effective).unwrap(), vec![]);
     let webhook = &config.receivers["shared/db"].webhooks[0];
     let tls = &webhook.http_config.tls_config;
     assert_eq!(tls.ca_certificates[0].as_ref(), ca.cert.der().as_ref());
@@ -257,6 +257,30 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
             .is_empty()
     );
     assert!(yaml["route"].get("continue").is_none());
+}
+
+#[test]
+fn structural_errors_collect_siblings_and_respect_the_document_schema() {
+    let error = errors(
+        "global: {resolve_timeout: 5, max_groups: -1}\nroute: {name: 1}\nreceivers: [null, {name: false}]",
+    );
+    check_paths(
+        &error,
+        &[
+            "global.resolve_timeout",
+            "global.max_groups",
+            "route.name",
+            "receivers[0]",
+            "receivers[1].name",
+        ],
+    );
+    let duplicate = yaml::TEAM
+        .read("route: {routes: [{selector: true, selector: false}]}")
+        .unwrap_err();
+    check_paths(&duplicate, &["route.routes[0].selector"]);
+    let general_only = "global: {}\nglobal: {}";
+    check_paths(&yaml::TEAM.read(general_only).unwrap_err(), &[""]);
+    check_paths(&yaml::GENERAL.read(general_only).unwrap_err(), &["global"]);
 }
 
 #[test]
@@ -839,7 +863,7 @@ fn capacity_limits_validate_and_serialize() {
     let limits = config(&format!(
         "global: {{max_groups: 24, max_reload_buffer_alerts: 250, max_concurrent_webhooks: 3}}\n{BASIC}"
     ));
-    let output = yaml::read(&limits.to_redacted_yaml()).unwrap();
+    let output = yaml::GENERAL.read(&limits.to_redacted_yaml()).unwrap();
     assert_eq!(output["global"]["max_groups"], 24);
     assert_eq!(output["global"]["max_reload_buffer_alerts"], 250);
     assert_eq!(output["global"]["max_concurrent_webhooks"], 3);

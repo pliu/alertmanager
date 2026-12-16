@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use alertmanager::alerts::{Alert, LabelSet};
 use alertmanager::config;
-use alertmanager::server::{self, App};
 use alertmanager::store::{
     NotificationEntry, NotificationKey, NotificationLog, Record, StateStore, Store,
 };
 use alertmanager::time::{SystemClock, TokioClock};
+use alertmanager::{pipeline::App, server};
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -281,7 +281,7 @@ receivers: []
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         client.post(&reload).send().await.unwrap().status(),
-        StatusCode::BAD_REQUEST
+        StatusCode::SERVICE_UNAVAILABLE
     );
 }
 
@@ -623,7 +623,11 @@ async fn lowering_group_capacity_preserves_the_live_pipeline_on_rejection() {
         format!("global: {{max_groups: 1}}\n{}", yaml(&server.webhook.url)),
     )
     .unwrap();
-    let error = server.app.reload().await.unwrap_err();
+    let alertmanager::pipeline::ReloadError::Invalid(error) =
+        server.app.reload().await.unwrap_err()
+    else {
+        panic!("unexpected shutdown")
+    };
     assert_eq!(error.problems[0].path, "global.max_groups");
     assert!(Arc::ptr_eq(&live, &server.app.pipeline().await));
     assert_eq!(live.groups().len(), 2);
@@ -686,7 +690,10 @@ async fn shutdown_during_drain_never_installs_replacement() {
     .unwrap();
     server.app.begin_shutdown();
     gate.notify_one();
-    assert!(reload.await.unwrap().is_err());
+    assert!(matches!(
+        reload.await.unwrap(),
+        Err(alertmanager::pipeline::ReloadError::ShuttingDown)
+    ));
     assert!(Arc::ptr_eq(&original, &server.app.pipeline().await));
     server.app.shutdown().await;
 }

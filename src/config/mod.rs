@@ -134,7 +134,7 @@ impl fmt::Display for ConfigError {
 
 #[cfg(test)]
 pub(crate) fn general_fixture(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
-    let mut value = yaml::read(yaml)?;
+    let mut value = yaml::GENERAL.read(yaml)?;
     if value.is_mapping() && value.get("teams_dir").is_none() {
         value["teams_dir"] = "teams".into();
     }
@@ -153,7 +153,7 @@ pub(crate) fn add_test_team(config: &mut Config, yaml: &str) -> Result<(), Confi
 
 fn compile_general(value: &serde_yaml_ng::Value, base: &Path) -> Result<Config, ConfigError> {
     let mut validation = Validation {
-        problems: yaml::check(value)?,
+        problems: yaml::GENERAL.check(value)?,
         warnings: Vec::new(),
     };
     let root = Node::root(value);
@@ -345,6 +345,30 @@ impl Validation {
 }
 
 impl Config {
+    /// Count nodes that can deliver alerts. A team root only supplies defaults.
+    pub fn route_count(&self) -> usize {
+        let mut count = 0;
+        self.visit_routes(&TeamFilter::All, |_, _| count += 1);
+        count
+    }
+
+    pub(crate) fn visit_routes(
+        &self,
+        filter: &TeamFilter,
+        mut visit: impl FnMut(Scope<'_>, &RouteConfig),
+    ) {
+        if filter.matches(None) {
+            visit(Scope::Shared, &self.route);
+        }
+        for (id, team) in &self.teams {
+            if filter.matches(Some(id)) {
+                for branch in &team.root.routes {
+                    branch.visit(&mut |route| visit(Scope::Team(id), route));
+                }
+            }
+        }
+    }
+
     /// Effective snapshot for operators. Secret fields are always redacted.
     pub fn to_redacted_yaml(&self) -> String {
         self.redacted_yaml_for(&TeamFilter::All)
@@ -410,7 +434,8 @@ impl Config {
                     .values()
                     .map(Arc::as_ref)
                     .filter(|receiver| {
-                        matches!(filter, TeamFilter::All) || receiver.name.starts_with("shared/")
+                        matches!(filter, TeamFilter::All)
+                            || Scope::Shared.local_name(&receiver.name).is_some()
                     })
                     .collect(),
                 inhibit_rules: Some(&self.inhibit_rules),

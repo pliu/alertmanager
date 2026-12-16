@@ -2,9 +2,9 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alertmanager::server::{self, App};
 use alertmanager::store::StateStore;
 use alertmanager::time::TokioClock;
+use alertmanager::{pipeline::App, server};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header::CONTENT_TYPE};

@@ -4,7 +4,7 @@ use regex::Regex;
 use regex_syntax::hir::{Hir, Look};
 
 use crate::alerts::LabelSet;
-use crate::config::TeamFilter;
+use crate::config::{Scope, TeamFilter};
 use crate::selector::{Selector, SelectorCache};
 
 use super::error::ApiError;
@@ -47,6 +47,7 @@ impl AlertQuery {
         groups: bool,
         cache: &SelectorCache,
     ) -> Result<Self, ApiError> {
+        let mut team = None;
         let mut params = Self {
             team: TeamFilter::All,
             node: None,
@@ -65,11 +66,12 @@ impl AlertQuery {
                 "silenced" => params.silenced = parse_bool(&name, &value)?,
                 "inhibited" => params.inhibited = parse_bool(&name, &value)?,
                 "muted" if groups => params.muted = parse_bool(&name, &value)?,
-                "team" if groups => params.team = parse_team(&value)?,
+                "team" if groups => set_team(&mut team, &value)?,
                 "node" if groups => params.node = (!value.is_empty()).then(|| value.into_owned()),
                 _ => {}
             }
         }
+        params.team = team.unwrap_or_default();
         Ok(params)
     }
 
@@ -80,8 +82,7 @@ impl AlertQuery {
                 // A qualified name distinguishes same-named nodes in the all-teams view.
                 match node.split_once('/') {
                     Some((owner, name)) => {
-                        owner == team.map_or("shared", crate::config::TeamId::as_str)
-                            && name == route.name
+                        owner == Scope::for_team(team).name() && name == route.name
                     }
                     None => node == route.name,
                 }
@@ -101,8 +102,25 @@ impl AlertQuery {
     }
 }
 
-pub(super) fn parse_team(value: &str) -> Result<TeamFilter, ApiError> {
-    TeamFilter::parse(value).map_err(|error| ApiError::bad_request(format!("team: {error}")))
+fn set_team(team: &mut Option<TeamFilter>, value: &str) -> Result<(), ApiError> {
+    if team.is_some() {
+        return Err(ApiError::bad_request("team: expected a single value"));
+    }
+    *team = Some(
+        TeamFilter::parse(value)
+            .map_err(|error| ApiError::bad_request(format!("team: {error}")))?,
+    );
+    Ok(())
+}
+
+pub(super) fn team_filter(query: Option<&str>) -> Result<TeamFilter, ApiError> {
+    let mut team = None;
+    for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        if name == "team" {
+            set_team(&mut team, &value)?;
+        }
+    }
+    Ok(team.unwrap_or_default())
 }
 
 pub(super) fn parse_bool(name: &str, value: &str) -> Result<bool, ApiError> {

@@ -48,9 +48,9 @@ impl DecideInput<'_> {
         let mut remaining = None;
         for alert in ended {
             let fp = alert.labels.fingerprint();
-            if old.firing.contains(&fp) {
+            if old.knows(fp, self.now) {
                 remaining
-                    .get_or_insert_with(|| old.firing.clone())
+                    .get_or_insert_with(|| old.valid_members(self.now))
                     .remove(&fp);
             }
         }

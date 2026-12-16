@@ -96,3 +96,23 @@ status. It excludes the rest of the drain. RSS samples are snapshots. The
 single cold observations, synthetic predicates, loopback receiver and small
 group counts make this a scaling check only. Avoid extrapolating to a memory
 limit for production.
+
+### Reload after the dispatch refactor
+
+The same six cases ran against the macOS arm64 release build with separate
+planning, scheduling and reload handoff modules. The benchmark now also
+reports `peak_rss_mib` on macOS and Linux. This is the process high-water
+mark from `wait4` across startup, delivery, reload and shutdown. It can
+exceed the sample taken while the old dispatcher drains.
+
+| Teams | Matches | Stage ms | RSS before MiB | RSS in drain MiB | Peak RSS MiB |
+|---:|:---|---:|---:|---:|---:|
+| 1 | one | 3.03 | 15.47 | 15.75 | 15.94 |
+| 1 | all | 3.00 | 15.36 | 15.58 | 15.81 |
+| 10 | one | 5.53 | 15.34 | 15.72 | 16.03 |
+| 10 | all | 7.30 | 16.42 | 16.89 | 17.00 |
+| 100 | one | 18.46 | 16.14 | 17.48 | 17.70 |
+| 100 | all | 14.80 | 23.64 | 27.05 | 27.80 |
+
+Each row is a single run. Polling and local scheduling contribute to the
+measured staging time. These samples are too small to establish a speedup.

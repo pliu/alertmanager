@@ -2,7 +2,7 @@
 use crate::{
     alerts::{Fingerprint, LabelSet},
     dispatch::Route,
-    inhibition::Inhibitor,
+    inhibition::{Inhibitor, Snapshot},
     silences::{SilenceSnapshot, Silences},
 };
 use chrono::{DateTime, Utc};
@@ -33,10 +33,14 @@ pub(crate) struct Suppression {
 
 impl Suppression {
     pub async fn at(&self, now: DateTime<Utc>) -> Evaluation<'_> {
+        self.with_sources(now, self.inhibitor.snapshot()).await
+    }
+
+    pub async fn with_sources(&self, now: DateTime<Utc>, inhibitor: Snapshot) -> Evaluation<'_> {
         Evaluation {
             now,
             silences: self.silences.snapshot(now).await,
-            inhibitor: &self.inhibitor,
+            inhibitor,
         }
     }
 }
@@ -44,7 +48,7 @@ impl Suppression {
 pub(crate) struct Evaluation<'a> {
     now: DateTime<Utc>,
     silences: SilenceSnapshot<'a>,
-    inhibitor: &'a Inhibitor,
+    inhibitor: Snapshot,
 }
 
 pub(crate) struct Causes {
