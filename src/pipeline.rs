@@ -13,9 +13,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use url::Url;
 
-use crate::alerts::{Alert, AlertStore, Fingerprint};
+use crate::alerts::{Alert, AlertStore, Fingerprint, LabelSet};
 use crate::config::{self, Config, ConfigError, Problem};
-use crate::dispatch::{Batch, Dispatcher, GroupView, Router, keep_latest};
+use crate::dispatch::{Batch, Dispatcher, GroupView, Route, Router, Target, keep_latest};
 use crate::inhibition::Inhibitor;
 use crate::metrics;
 use crate::notify::Notifier;
@@ -323,10 +323,17 @@ impl Pipeline {
     pub fn groups(&self) -> Vec<GroupView> {
         self.dispatcher.groups()
     }
-    pub(crate) fn groups_matching(
+    /// Evaluate the pinned routing tree without consulting or populating the
+    /// live route cache, reserving capacity, or publishing the alert.
+    pub(crate) fn preview_routes(
         &self,
-        matches: impl Fn(&crate::dispatch::Route) -> bool,
-    ) -> Vec<GroupView> {
+        labels: &LabelSet,
+        on_error: impl FnMut(&Route, &crate::selector::EvalError),
+    ) -> Vec<Target> {
+        self.dispatcher.planner.preview(labels, on_error)
+    }
+
+    pub(crate) fn groups_matching(&self, matches: impl Fn(&Route) -> bool) -> Vec<GroupView> {
         self.dispatcher.groups_matching(matches)
     }
     pub fn group_count(&self) -> usize {

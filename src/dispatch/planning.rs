@@ -15,10 +15,21 @@ static MAX_JOBS: LazyLock<usize> = LazyLock::new(|| {
 });
 
 #[derive(Clone)]
-pub(super) struct Target {
-    pub(super) key: String,
-    pub(super) labels: BTreeMap<String, String>,
-    pub(super) route: Arc<Route>,
+pub(crate) struct Target {
+    pub(crate) key: String,
+    pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) route: Arc<Route>,
+}
+
+impl Target {
+    pub(super) fn new(route: Arc<Route>, labels: &LabelSet) -> Self {
+        let labels = route.group_labels(labels);
+        Self {
+            key: route.group_key(&labels),
+            labels,
+            route,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -38,14 +49,7 @@ impl Matches {
             .collect();
         let targets = routes
             .into_iter()
-            .map(|route| {
-                let labels = route.group_labels(labels);
-                Target {
-                    key: route.group_key(&labels),
-                    labels,
-                    route,
-                }
-            })
+            .map(|route| Target::new(route, labels))
             .collect();
         Self { targets, receivers }
     }
@@ -148,6 +152,18 @@ impl Planner {
                 })
                 .collect(),
         )
+    }
+
+    pub(crate) fn preview(
+        &self,
+        labels: &LabelSet,
+        on_error: impl FnMut(&Route, &crate::selector::EvalError),
+    ) -> Vec<Target> {
+        self.router
+            .find_with(labels, on_error)
+            .into_iter()
+            .map(|route| Target::new(route, labels))
+            .collect()
     }
 
     pub(crate) fn route<T: Borrow<Alert>>(&self, alerts: impl IntoIterator<Item = T>) -> Batch<T> {

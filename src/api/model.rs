@@ -65,13 +65,37 @@ pub struct AlertView {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GroupView {
+pub struct GroupMatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team: Option<crate::config::TeamId>,
     pub node: String,
     pub group_key: String,
     pub labels: BTreeMap<String, String>,
     pub receiver: Receiver,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteError {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team: Option<crate::config::TeamId>,
+    pub node: String,
+    pub message: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DryRun {
+    pub fingerprint: String,
+    pub groups: Vec<GroupMatch>,
+    pub selector_errors: Vec<RouteError>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupView {
+    #[serde(flatten)]
+    pub destination: GroupMatch,
     pub route_labels: BTreeMap<String, String>,
     pub alerts: Vec<AlertView>,
 }

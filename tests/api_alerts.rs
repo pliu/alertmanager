@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use common::{NOW, app_and_router, decode, empty_ok, now, request};
 
 const ALERTS: &str = "/api/v2/alerts";
+const DRY_RUN: &str = "/api/v2/alerts/dry-run";
 const GROUPS: &str = "/api/v2/alerts/groups";
 const DEFAULT_END: &str = "2026-01-01T10:07:00.000Z";
 const BASIC: &str = r#"
@@ -38,6 +39,145 @@ fn setup_with_team(yaml: &str, team: &str) -> (Arc<App>, Router) {
 
 async fn post(router: &Router, body: impl Into<Body>) -> Response {
     request(router, Method::POST, ALERTS, Some("application/json"), body).await
+}
+
+async fn dry_run(router: &Router, body: Value, status: StatusCode) -> Value {
+    let response = request(
+        router,
+        Method::POST,
+        DRY_RUN,
+        Some("application/json"),
+        body.to_string(),
+    )
+    .await;
+    decode(response, status).await
+}
+
+#[tokio::test]
+async fn dry_run_predicts_nested_and_continuing_branches_without_publishing() {
+    let (app, router) = setup_with_team(
+        BASIC,
+        r#"
+route:
+  name: root
+  routes:
+    - name: parent
+      selector: 'labels.service == "db"'
+      receiver: local
+      continue: true
+      routes:
+        - name: child
+          selector: 'labels.severity == "critical"'
+          group_by: [cluster, missing]
+    - name: log
+      selector: 'true'
+      receiver: shared/db
+    - name: unreachable
+      selector: 'true'
+      receiver: local
+receivers: [{name: local}]
+"#,
+    );
+    let labels = json!({"alertname":"Down","cluster":"east","service":"db","severity":"critical","empty":""});
+    let input = json!({"labels":labels,"annotations":{"note":"example"}});
+    let preview = dry_run(&router, input.clone(), StatusCode::OK).await;
+    assert_eq!(preview["fingerprint"], fingerprint(&labels));
+    assert_eq!(preview["selectorErrors"], json!([]));
+    let predicted = preview["groups"].as_array().unwrap();
+    assert_eq!(predicted.len(), 2);
+    assert_eq!(predicted[0]["team"], "data");
+    assert_eq!(predicted[0]["node"], "child");
+    assert_eq!(predicted[0]["receiver"]["name"], "data/local");
+    assert_eq!(predicted[0]["labels"], json!({"cluster":"east"}));
+    assert_eq!(predicted[1]["node"], "log");
+    assert_eq!(predicted[1]["labels"], json!({"alertname":"Down"}));
+    assert!(app.alerts().fingerprints().is_empty());
+    assert_eq!(app.pipeline().await.group_count(), 0);
+    assert!(app.store().snapshot().is_empty());
+
+    empty_ok(post(&router, json!([input]).to_string()).await).await;
+    let actual = get(&router, GROUPS, &[], StatusCode::OK).await;
+    assert_eq!(actual.as_array().unwrap().len(), predicted.len());
+    for destination in predicted {
+        let group = actual
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["groupKey"] == destination["groupKey"])
+            .unwrap();
+        for field in ["team", "node", "labels", "receiver"] {
+            assert_eq!(group[field], destination[field]);
+        }
+        assert_eq!(group["alerts"][0]["fingerprint"], preview["fingerprint"]);
+    }
+    let again = dry_run(
+        &router,
+        json!({"labels":labels,"endsAt":NOW}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(again, preview);
+    assert_eq!(get(&router, GROUPS, &[], StatusCode::OK).await, actual);
+}
+
+#[tokio::test]
+async fn dry_run_reports_selector_errors_and_fallback_without_changing_metrics() {
+    let (_, router) = setup_with_team(
+        BASIC,
+        "route: {name: root, routes: [{name: high, selector: 'int(labels.port) > 80', receiver: shared/db}]}",
+    );
+    async fn metrics(router: &Router) -> axum::body::Bytes {
+        let response = request(router, Method::GET, "/metrics", None, "").await;
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+    }
+    let before = metrics(&router).await;
+    let input = json!({"labels":{"port":"bad","alertname":"Down"}});
+    let preview = dry_run(&router, input, StatusCode::OK).await;
+    assert_eq!(
+        preview["groups"],
+        json!([{
+            "node":"fallback","groupKey":r#"shared/{}:{alertname="Down"}"#,
+            "labels":{"alertname":"Down"},"receiver":{"name":"shared/db"}
+        }])
+    );
+    let errors = preview["selectorErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["team"], "data");
+    assert_eq!(errors[0]["node"], "high");
+    assert!(!errors[0]["message"].as_str().unwrap().is_empty());
+    assert_eq!(metrics(&router).await, before);
+}
+
+#[tokio::test]
+async fn dry_run_validates_one_alert_like_ingestion() {
+    let (app, router) = setup(BASIC);
+    for input in [
+        json!([]),
+        json!({}),
+        json!({"labels":{"all":""}}),
+        json!({"labels":{"alertname":1}}),
+        json!({"labels":{"a":"b"},"startsAt":"invalid"}),
+        json!({"labels":{"a":"b"},"startsAt":NOW,"endsAt":"2025-01-01T00:00:00Z"}),
+    ] {
+        let error = dry_run(&router, input, StatusCode::BAD_REQUEST).await;
+        assert!(error.is_string());
+    }
+    for (method, content, body, status) in [
+        (Method::GET, None, "", StatusCode::METHOD_NOT_ALLOWED),
+        (Method::POST, None, "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        (
+            Method::POST,
+            Some("application/json"),
+            "{",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = request(&router, method, DRY_RUN, content, body).await;
+        assert!(decode(response, status).await.is_string());
+    }
+    assert!(app.alerts().fingerprints().is_empty());
 }
 
 async fn get(router: &Router, path: &str, params: &[(&str, &str)], status: StatusCode) -> Value {

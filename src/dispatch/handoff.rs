@@ -116,13 +116,9 @@ impl Dispatcher {
             }
             for fp in &schedule.members {
                 let Some(alert) = ended.get(fp) else { continue };
-                let labels = route.group_labels(&alert.labels);
-                if route.group_key(&labels) == *key {
-                    owed.entry(*fp).or_default().push(Target {
-                        key: key.clone(),
-                        labels,
-                        route: Arc::clone(route),
-                    });
+                let target = Target::new(Arc::clone(route), &alert.labels);
+                if target.key == *key {
+                    owed.entry(*fp).or_default().push(target);
                 }
             }
         }

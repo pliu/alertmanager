@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, RawQuery, Request, State};
 use axum::http::{StatusCode, header::CONTENT_TYPE};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -26,6 +26,7 @@ pub fn router(app: Arc<App>) -> Router {
     let v2 = Router::new()
         .route("/alerts", get(alerts::list).post(alerts::receive))
         .route("/alerts/groups", get(alerts::groups))
+        .route("/alerts/dry-run", post(alerts::dry_run))
         .route("/silences", get(silences::list).post(silences::set))
         .route("/silence/{id}", get(silences::get).delete(silences::expire))
         .route("/receivers", get(receivers))

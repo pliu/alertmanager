@@ -17,7 +17,9 @@ use super::error::ApiError;
 use super::query::AlertQuery;
 use super::{Timestamp, read_json_body};
 
-use super::model::{AlertRequest, AlertStatus, AlertView, GroupView, Receiver};
+use super::model::{
+    AlertRequest, AlertStatus, AlertView, DryRun, GroupMatch, GroupView, Receiver, RouteError,
+};
 
 impl AlertRequest<Timestamp> {
     fn parse(raw: &RawValue) -> Result<Self, String> {
@@ -100,6 +102,60 @@ pub(super) async fn receive(
     } else {
         Err(ApiError::bad_request(errors.join("\n")))
     }
+}
+
+impl GroupMatch {
+    fn new(
+        route: &crate::dispatch::Route,
+        group_key: String,
+        labels: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            team: route.team.clone(),
+            node: route.name.clone(),
+            group_key,
+            labels,
+            receiver: Receiver {
+                name: route.receiver.clone(),
+            },
+        }
+    }
+}
+
+pub(super) async fn dry_run(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Json<DryRun>, ApiError> {
+    let body = read_json_body(request).await?;
+    let raw: &RawValue = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::bad_request(format!("invalid alert: {error}")))?;
+    let input = AlertRequest::parse(raw).map_err(ApiError::bad_request)?;
+    let (pipeline, now) = app.read_pipeline(|p| (Arc::clone(p), app.now())).await;
+    let labels = input
+        .into_alert(&pipeline.config, now)
+        .map_err(ApiError::bad_request)?
+        .labels;
+    crate::blocking::offload(move || {
+        let mut selector_errors = Vec::new();
+        let groups = pipeline
+            .preview_routes(&labels, |route, error| {
+                selector_errors.push(RouteError {
+                    team: route.team.clone(),
+                    node: route.name.clone(),
+                    message: error.to_string(),
+                });
+            })
+            .into_iter()
+            .map(|target| GroupMatch::new(&target.route, target.key, target.labels))
+            .collect();
+        Json(DryRun {
+            fingerprint: labels.fingerprint().to_string(),
+            groups,
+            selector_errors,
+        })
+    })
+    .await
+    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "route evaluation failed"))
 }
 
 pub(super) async fn list(
@@ -199,13 +255,7 @@ pub(super) async fn groups(
             continue;
         }
         result.push(GroupView {
-            team: group.route.team.clone(),
-            node: group.route.name.clone(),
-            group_key: group.key,
-            labels: group.labels,
-            receiver: Receiver {
-                name: group.route.receiver.clone(),
-            },
+            destination: GroupMatch::new(&group.route, group.key, group.labels),
             route_labels: BTreeMap::new(),
             alerts,
         });

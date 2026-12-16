@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::alerts::LabelSet;
 use crate::config::{Config, GroupBy, RouteConfig, RouteOptions, TeamId, TimeInterval};
 use crate::diagnostics::{Reporter, SelectorKind};
-use crate::selector::Selector;
+use crate::selector::{EvalError, Selector};
 
 pub struct Router {
     root: RouteNode,
@@ -86,14 +86,26 @@ impl Router {
 
     /// Matching routes in tree order. Never empty.
     pub fn find(&self, labels: &LabelSet) -> Vec<Arc<Route>> {
+        self.find_with(labels, |route, error| {
+            self.reporter.report(SelectorKind::Route, &route.id, error);
+        })
+    }
+
+    // Previews return selector failures to the caller instead of logging them
+    // and incrementing the production error counter.
+    pub(crate) fn find_with(
+        &self,
+        labels: &LabelSet,
+        mut on_error: impl FnMut(&Route, &EvalError),
+    ) -> Vec<Arc<Route>> {
         let mut matches = Vec::new();
         // Team roots hold defaults only. Their branches carry all selectors.
         for team in &self.teams {
-            team.collect_children(labels, &mut matches, &self.reporter);
+            team.collect_children(labels, &mut matches, &mut on_error);
         }
         if matches.is_empty() {
             self.root
-                .collect_matches(labels, &mut matches, &self.reporter);
+                .collect_matches(labels, &mut matches, &mut on_error);
         }
         matches
     }
@@ -138,10 +150,10 @@ impl RouteNode {
         &self,
         labels: &LabelSet,
         matches: &mut Vec<Arc<Route>>,
-        reporter: &Reporter,
+        on_error: &mut impl FnMut(&Route, &EvalError),
     ) {
         let before = matches.len();
-        self.collect_children(labels, matches, reporter);
+        self.collect_children(labels, matches, on_error);
         if matches.len() == before {
             matches.push(self.route.clone());
         }
@@ -151,11 +163,11 @@ impl RouteNode {
         &self,
         labels: &LabelSet,
         matches: &mut Vec<Arc<Route>>,
-        reporter: &Reporter,
+        on_error: &mut impl FnMut(&Route, &EvalError),
     ) {
         for child in &self.children {
-            if child.matches(labels, reporter) {
-                child.collect_matches(labels, matches, reporter);
+            if child.matches(labels, on_error) {
+                child.collect_matches(labels, matches, on_error);
                 if !child.continue_matching {
                     break;
                 }
@@ -163,13 +175,11 @@ impl RouteNode {
         }
     }
 
-    fn matches(&self, labels: &LabelSet, reporter: &Reporter) -> bool {
+    fn matches(&self, labels: &LabelSet, on_error: &mut impl FnMut(&Route, &EvalError)) -> bool {
         self.selector.as_ref().is_some_and(|selector| {
             selector
                 .matches(labels)
-                .inspect_err(|error| {
-                    reporter.report(SelectorKind::Route, &self.route.id, error);
-                })
+                .inspect_err(|error| on_error(&self.route, error))
                 .unwrap_or(false)
         })
     }

@@ -164,6 +164,8 @@ Only the store would be shared between instances. Its records are whole values w
 
 ### Testing
 
+See [observability and delivery audits](observability.md) for live routing previews, the current metrics and the proposed lifecycle events and end-to-end checks.
+
 Each module has unit tests for the rules and edge cases in its document. End-to-end tests start the real server on a free port with a temporary data folder and a local webhook receiver, and cover:
 
 - firing, grouping, repeat and resolved notifications

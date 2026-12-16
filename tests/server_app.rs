@@ -352,6 +352,10 @@ async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits(
         ),
     )
     .unwrap();
+    write_team(
+        &server.config_file,
+        &DATA.replace("name: main", "name: replacement"),
+    );
     let app = server.app.clone();
     let reload = tokio::spawn(async move { app.reload().await });
     timeout(TEST_TIMEOUT, async {
@@ -375,6 +379,18 @@ async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits(
         })
     };
     let submit = |items: &[Value]| client.post(&url).json(items).send();
+    let preview = client
+        .post(format!("{url}/dry-run"))
+        .json(&input("preview", "only"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(preview["groups"][0]["node"], "replacement");
     let mut extra = input("B", "extra");
     extra["labels"]["instance"] = "another".into();
     // These two fingerprints fit in one group. Reject both without consuming a slot.
@@ -852,6 +868,33 @@ route:
     })
     .await;
     let app = recorder.app.clone();
+    let http = HttpServer::start(server::routes(app.clone())).await;
+    let preview = Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{}/api/v2/alerts/dry-run", http.url))
+        .json(&serde_json::json!({"labels":{"alertname":"A"}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let predicted = preview["groups"].as_array().unwrap();
+    assert_eq!(predicted.len(), 2);
+    assert_eq!(predicted[0]["team"], "db");
+    assert_eq!(predicted[1]["team"], "ops");
+    assert_ne!(predicted[0]["groupKey"], predicted[1]["groupKey"]);
+    assert!(
+        predicted
+            .iter()
+            .all(|g| g["receiver"]["name"] == "shared/log")
+    );
+    assert!(recorder.deliveries.try_recv().is_err());
+    assert!(app.store().snapshot().is_empty());
     let mut a = firing_alert("A");
     assert!(
         app.ingest(vec![a.clone(), firing_alert("B")])
@@ -864,6 +907,9 @@ route:
     assert_eq!(app.alerts().fingerprints().len(), 1);
     let groups = app.pipeline().await.groups();
     assert_eq!(groups.len(), 2);
+    for group in &groups {
+        assert!(predicted.iter().any(|g| g["groupKey"] == group.key));
+    }
     assert!(Arc::ptr_eq(&groups[0].alerts[0], &groups[1].alerts[0]));
     assert_ne!(
         groups[0].route.group_interval,

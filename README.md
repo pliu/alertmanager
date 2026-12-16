@@ -45,6 +45,20 @@ target/release/amtool config routes test --config-file examples/alertmanager.yml
 target/release/amtool config routes test --config-file examples/alertmanager.yml service=search severity=warning
 ```
 
+### Preview an alert against the running server
+
+Send one alert object to `POST /api/v2/alerts/dry-run`. Only `labels` is required.
+
+```sh
+curl -sS -H 'Content-Type: application/json' \
+  -d '{"labels":{"alertname":"ApiDown","cluster":"prod","service":"checkout","severity":"critical"}}' \
+  http://127.0.0.1:9093/api/v2/alerts/dry-run
+```
+
+With the example configuration, this matches `payments/checkout`, `payments/critical-checkout` and `platform/critical`. The last two groups share a receiver but have different `groupKey` values. Compare keys across previews to check whether alerts would group together. Check `selectorErrors` for routes that failed to evaluate.
+
+A preview uses the configuration currently receiving alerts. It creates no alerts or groups and sends no notifications. See the [API contract](docs/architecture/alertmanager-in-rust/modules/api.md#previewing-one-alert) for the response and [observability guide](docs/architecture/alertmanager-in-rust/observability.md) for delivery checks and proposed audit tooling.
+
 ### Switching from a single file
 
 1. Keep the old binary and configuration for rollback. Put grouping defaults and the fallback in the general `route`. Move its child branches into team files under `route.routes`. Give every first-level branch an explicit receiver. Review any former sibling stopping rules across teams, since `continue` only affects siblings in the same tree.

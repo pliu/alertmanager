@@ -6,7 +6,7 @@ mod scheduler;
 
 #[cfg(test)]
 use handoff::Deadlines;
-pub(crate) use planning::Batch;
+pub(crate) use planning::{Batch, Target};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};

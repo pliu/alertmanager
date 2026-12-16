@@ -15,6 +15,7 @@ pub fn router(app: Arc<App>) -> axum::Router;
 | Method and path | Purpose | Success |
 |---|---|---|
 | `POST /api/v2/alerts` | Receive alerts | 200, empty |
+| `POST /api/v2/alerts/dry-run` | Preview the routes and groups for one alert | 200, fingerprint, groups and selector errors |
 | `GET /api/v2/alerts` | List firing alerts | 200, array of alerts |
 | `GET /api/v2/alerts/groups` | List groups with firing alerts | 200, array of groups |
 | `GET /api/v2/silences` | List silences | 200, array of silences |
@@ -58,6 +59,37 @@ Only `labels` is required. Unknown fields are ignored. A time that is absent, `n
 After applying defaults, the server rejects an end before the start. An end time from `resolve_timeout` sets `ends_at_defaulted`. Annotations with empty values are dropped.
 
 An alert is also invalid if it has no non-empty label or an empty label name. If the valid alerts would exceed `global.max_groups`, the entire batch is rejected with HTTP 503. Otherwise valid alerts are stored. If some are invalid, the response is 400 and lists the index and reason of each.
+
+### Previewing one alert
+
+`POST /api/v2/alerts/dry-run` accepts one JSON object. Send the same fields as a single entry in the ingestion array. A bare labels map or an array returns HTTP 400. The usual media type, body size, label and timestamp checks apply. Only labels affect the route selection.
+
+For example, with the bundled configuration this alert reaches the general fallback.
+
+```json
+{"labels":{"alertname":"InstanceDown","cluster":"east","instance":"D","service":"other","severity":"warning"}}
+```
+
+```json
+{
+  "fingerprint": "475b5757a518f2cf",
+  "groups": [
+    {
+      "node": "fallback",
+      "groupKey": "shared/{}:{alertname=\"InstanceDown\", cluster=\"east\"}",
+      "labels": {"alertname":"InstanceDown","cluster":"east"},
+      "receiver": {"name":"shared/unmatched"}
+    }
+  ],
+  "selectorErrors": []
+}
+```
+
+- `fingerprint` identifies the complete normalized label set. Each group's `labels` contains just the effective grouping labels. Equal `groupKey` values identify the same route and group across alerts. The key is opaque to clients.
+- `groups` lists direct matches in team and tree traversal order. A team match includes `team`. Only the single fallback omits it. Multiple nodes can produce distinct groups for the same receiver. A predicted group can be new or already exist.
+- A runtime selector error counts as a failed match. The response still returns HTTP 200 and includes an entry with `team`, `node` and `message` in `selectorErrors` for each failing selector visited. Skipped siblings do not run. Dry runs leave production selector counters and diagnostic rate limits untouched.
+- Each preview uses a single snapshot of the incoming pipeline. During reload drain that is the validated replacement, including retained teams. A later submission can see a different configuration.
+- This operation evaluates routing only. It bypasses the live cache, admission limits, publication, suppression, timers, deduplication and receivers. Even an already ended alert gets a routing prediction. A match makes no promise of delivery.
 
 ### Returned alerts and groups
 
