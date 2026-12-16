@@ -20,21 +20,35 @@ export function LocalTime({ value }) {
   return html`<time dateTime=${value} title=${value}>${label}</time>`;
 }
 
-function TeamReport({ report, team }) {
+function ReloadRejection({ errors, team }) {
+  if (!errors) return null;
+  return html`
+    <section class="panel configuration" role="alert" aria-labelledby="rejection-heading">
+      <h2 id="rejection-heading">Reload rejected</h2>
+      <p>The previous configuration remains active.</p>
+      ${team
+        ? html`<p><a href="#/status">View all reload errors</a></p>`
+        : errors.map((error,i) => html`<p key=${i} class="error">${error}</p>`)}
+    </section>
+  `;
+}
+
+function TeamReport({ report, team, rejected }) {
   if (!report) return null;
   if (team === "shared") return html`<p>General settings, fallback route and shared receivers</p>`;
   if (team) {
     const retained = report.retained.includes(team);
     return html`
       <p>${retained ? "Using previous version" : "Loaded team"} · ${team}</p>
-      ${retained && html`<p><a href="#/status">View all reload errors</a></p>`}
+      ${retained && !rejected && html`<p><a href="#/status">View all reload errors</a></p>`}
     `;
   }
   return html`
     <p>Loaded teams · ${report.applied.join(", ") || "None"}</p>
     ${report.retained.length > 0 && html`<p>Using previous version · ${report.retained.join(", ")}</p>`}
     ${report.skipped.length > 0 && html`<p>Skipped teams · ${report.skipped.join(", ")}</p>`}
-    ${report.errors.map((error,i) => html`<p key=${i} class="error">${error}</p>`)}
+    ${report.removed.length > 0 && html`<p>Removed teams · ${report.removed.join(", ")}</p>`}
+    ${!rejected && report.errors.map((error,i) => html`<p key=${i} class="error">${error}</p>`)}
   `;
 }
 
@@ -53,9 +67,10 @@ export function Status({ team }) {
           <div class="panel metric"><dt>Started</dt><dd><${LocalTime} value=${data.uptime} /></dd></div>
         </dl>
       </section>
+      <${ReloadRejection} errors=${data.config.rejectedReloadErrors} team=${team} />
       <section class="panel configuration" aria-labelledby="configuration-heading">
-        <h2 id="configuration-heading">Configuration</h2>
-        <${TeamReport} report=${data.config.teams} team=${team} />
+        <h2 id="configuration-heading">Active configuration</h2>
+        <${TeamReport} report=${data.config.teams} team=${team} rejected=${data.config.rejectedReloadErrors} />
         <pre><code>${data.config.original}</code></pre>
       </section>
     `}
