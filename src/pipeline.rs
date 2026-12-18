@@ -55,6 +55,8 @@ pub enum IngestError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReloadError {
+    #[error("reload route evaluation failed")]
+    Routing,
     #[error("server is shutting down")]
     ShuttingDown,
     #[error(transparent)]

@@ -76,23 +76,27 @@ impl Group {
 
 impl Dispatcher {
     /// Preflight without starting timers or publishing partial state.
-    pub(crate) fn stage_from(
+    pub(crate) async fn stage_from(
         &self,
         current: &Self,
         firing: Vec<Arc<Alert>>,
         now: DateTime<Utc>,
         limit: usize,
-    ) -> bool {
+    ) -> Result<bool, tokio::task::JoinError> {
         let (mut latest, pending) = current.preflight(now);
         for alert in firing {
             keep_latest(&mut latest, alert);
         }
-        let batch = self.inherited(latest, pending, now);
+        // Preflight has its own empty route cache. Reuse the bounded planner
+        // without holding the old dispatcher's group lock across worker tasks.
+        let live = latest.into_values().filter(|a| a.is_firing(now)).collect();
+        let mut batch = self.planner.plan(live).await?;
+        self.restore_pending(&mut batch, pending);
         if !self.fits_group_limit(&batch, limit) {
-            return false;
+            return Ok(false);
         }
         self.stage(batch, now);
-        true
+        Ok(true)
     }
 
     // Keep the latest revision per fingerprint. Only pending resolutions
@@ -119,18 +123,12 @@ impl Dispatcher {
         (latest, pending)
     }
 
-    /// Route live alerts normally. For ended alerts, retain only the exact
-    /// routes with an outstanding publication, even if a changed sibling now
-    /// prevents the selector from being visited. Removed routes stay removed.
-    fn inherited(
-        &self,
-        alerts: BTreeMap<Fingerprint, Arc<Alert>>,
-        pending: Vec<Pending>,
-        now: DateTime<Utc>,
-    ) -> Batch<Arc<Alert>> {
-        let mut batch = self
-            .planner
-            .route(alerts.into_values().filter(|a| a.is_firing(now)));
+    /// Ended members bypass current sibling matching. Their original
+    /// branch and exact group key must still exist.
+    fn restore_pending(&self, batch: &mut Batch<Arc<Alert>>, pending: Vec<Pending>) {
+        if pending.is_empty() {
+            return;
+        }
         let routes = self.planner.router.routes_by_id();
         // A newer firing on a different branch cannot supersede a pending
         // resolution. Compare revisions only within the same target group.
@@ -156,7 +154,6 @@ impl Dispatcher {
                 }
             }
         }
-        batch
     }
 
     /// Before the replacement is exposed to writers, populate its groups

@@ -62,6 +62,11 @@ async fn reload(State(app): State<Arc<App>>, headers: HeaderMap) -> impl IntoRes
     match app.reload().await {
         Ok(report) if report.is_partial() => axum::Json(report).into_response(),
         Ok(_) => StatusCode::OK.into_response(),
+        Err(ReloadError::Routing) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "reload route evaluation failed",
+        )
+            .into_response(),
         Err(ReloadError::ShuttingDown) => {
             (StatusCode::SERVICE_UNAVAILABLE, "server is shutting down").into_response()
         }

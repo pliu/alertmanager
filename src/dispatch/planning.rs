@@ -141,10 +141,10 @@ impl Planner {
         self.lookups(alerts).finish(&self.router, HashMap::new())
     }
 
-    pub(super) async fn plan(
+    pub(super) async fn plan<T: Borrow<Alert>>(
         &self,
-        alerts: Vec<Alert>,
-    ) -> Result<Batch<Alert>, tokio::task::JoinError> {
+        alerts: Vec<T>,
+    ) -> Result<Batch<T>, tokio::task::JoinError> {
         let teams = self.router.team_count();
         if alerts.len().saturating_mul(teams) < 2 * TEAM_CHECKS_PER_JOB {
             return Ok(self.route(alerts));
@@ -154,8 +154,10 @@ impl Planner {
         let missing: Vec<_> = lookups
             .0
             .iter()
-            .filter(|(alert, hit)| hit.is_none() && seen.insert(alert.labels.fingerprint()))
-            .map(|(alert, _)| alert.labels.clone())
+            .filter(|(alert, hit)| {
+                hit.is_none() && seen.insert(alert.borrow().labels.fingerprint())
+            })
+            .map(|(alert, _)| alert.borrow().labels.clone())
             .collect();
         let work = missing.len().saturating_mul(teams);
         let jobs = (work / TEAM_CHECKS_PER_JOB)

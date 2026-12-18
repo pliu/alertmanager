@@ -183,6 +183,9 @@ impl PipelineRuntime {
     pub(super) async fn reload(&self) -> Result<config::ReloadReport, ReloadError> {
         let _lifecycle = self.lifecycle.lock().await;
         let result = self.try_reload().await;
+        if matches!(result, Err(ReloadError::Routing)) {
+            self.resources.metrics.config_load_failed();
+        }
         if let Err(ReloadError::Invalid(error)) = &result {
             let mut pipelines = self.pipelines.write().await;
             let _running = self.ensure_running()?;
@@ -238,12 +241,20 @@ impl PipelineRuntime {
         self.ensure_running()?;
         let current = self.pipelines.read().await.active();
         let now = self.resources.clock.now();
-        if !replacement.dispatcher.stage_from(
-            &current.dispatcher,
-            self.resources.alerts.firing(now),
-            now,
-            replacement.config.global.max_groups,
-        ) {
+        if !replacement
+            .dispatcher
+            .stage_from(
+                &current.dispatcher,
+                self.resources.alerts.firing(now),
+                now,
+                replacement.config.global.max_groups,
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(%error,"reload routing worker failed");
+                ReloadError::Routing
+            })?
+        {
             return Err(ConfigError::from(Problem {
                 path: "global.max_groups".into(),
                 message: "limit is too small for existing alerts".into(),
