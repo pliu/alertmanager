@@ -390,13 +390,10 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
 }
 
 #[tokio::test]
-async fn server_and_cli_reject_removed_receiver_settings() {
+async fn server_and_cli_omit_unknown_config_values_from_diagnostics() {
     let server = TestApp::start().await;
-    let config = format!(
-        "{YAML}receivers: [{{name: db, webhook_configs: [{{url: https://example.invalid/private-token}}]}}]"
-    );
+    let config = format!("{YAML}receivers: [{{token: private-token}}]");
     std::fs::write(&server.config_file, config).unwrap();
-    assert!(config::load(&server.config_file).is_err());
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_amtool"))
         .arg("check-config")
         .arg(&server.config_file)

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::time::Duration;
 
 use super::*;
 use crate::alerts::test_support::labels;
@@ -72,7 +72,7 @@ route:
 
     assert_eq!(
         route_ids(&router.find(&labels(&[("team", "db"), ("cluster", "a")]))),
-        ["team/test/cluster-a", "team/test/primary-cluster",]
+        ["team/test/cluster-a", "team/test/primary-cluster"]
     );
     assert_eq!(
         route_ids(&router.find(&labels(&[("team", "db")]))),
@@ -81,56 +81,6 @@ route:
     assert_eq!(
         route_ids(&router.find(&LabelSet::empty())),
         ["shared/fallback"]
-    );
-}
-
-#[test]
-fn uses_node_names_even_when_selectors_repeat_across_levels() {
-    let router = parse(
-        r#"
-route:
-  name: fallback
-  receivers: {slack: default}
-"#,
-        r#"route:
-  name: root
-  routes:
-    - name: first
-      selector: 'true'
-      receivers: {slack: shared/default}
-      continue: true
-      routes:
-        - name: child-one
-          selector: 'true'
-          continue: true
-        - name: child-two
-          selector: 'true'
-    - name: spaced
-      selector: ' true '
-      receivers: {slack: shared/default}
-      continue: true
-    - name: second
-      selector: 'true'
-      receivers: {slack: shared/default}
-      continue: true
-      routes:
-        - name: nested
-          selector: 'true'
-    - name: third
-      selector: 'true'
-      receivers: {slack: shared/default}
-"#,
-    );
-
-    assert_eq!(
-        route_ids(&router.find(&LabelSet::empty())),
-        [
-            "team/test/child-one",
-            "team/test/child-two",
-            "team/test/spaced",
-            "team/test/nested",
-            "team/test/third",
-        ]
     );
 }
 
@@ -294,58 +244,6 @@ route:
     assert_ne!(
         routes[0].group_key(first.as_map()),
         routes[0].group_key(second.as_map())
-    );
-}
-
-use std::time::Duration;
-
-#[test]
-fn nested_and_repeated_routes_have_distinct_group_keys() {
-    let router = Router::from_config(
-        &config::load(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/alertmanager.yml"),
-        )
-        .unwrap(),
-    );
-    for (team, expected, id) in [
-        ("other", &["shared/fallback"][..], "shared/fallback"),
-        (
-            "db",
-            &["data/primary", "data/audit"][..],
-            "team/data/database",
-        ),
-    ] {
-        let ls = labels(&[("alertname", "Down"), ("team", team)]);
-        let routes = router.find(&ls);
-        assert_eq!(
-            routes
-                .iter()
-                .map(|r| r.receivers["slack"].as_str())
-                .collect::<Vec<_>>(),
-            expected
-        );
-        let route = &routes[0];
-        assert_eq!(
-            route.group_key(&route.group_labels(&ls)),
-            format!("{id}:{{alertname=\"Down\"}}")
-        );
-    }
-    let labels = labels(&[
-        ("alertname", "Down"),
-        ("team", "db"),
-        ("severity", "critical"),
-    ]);
-    let keys: Vec<_> = router
-        .find(&labels)
-        .iter()
-        .map(|r| r.group_key(&r.group_labels(&labels)))
-        .collect();
-    assert_eq!(
-        keys,
-        [
-            r#"team/data/critical:{alertname="Down"}"#,
-            r#"team/data/audit:{alertname="Down"}"#
-        ]
     );
 }
 

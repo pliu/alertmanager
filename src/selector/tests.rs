@@ -36,7 +36,7 @@ fn supported_language() {
 }
 
 #[test]
-fn old_matcher_translations_and_label_presence() {
+fn label_comparisons_and_presence_with_missing_keys() {
     let db = labels(&[
         ("team", "db"),
         ("service", "api"),

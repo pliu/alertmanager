@@ -40,8 +40,6 @@ jobs:
             (.[0].groups | map([.team, .node, .receivers])) == [
               [null, "fallback", {"slack":"#triage"}]
             ]'
-      - name: Verify queue events through partial reload and restart
-        run: cargo +stable test --locked --test end_to_end example_team_routing_lifecycle -- --exact
       - name: Compare group notifications with Alertmanager v0.28.1
         run: |
           archive=alertmanager-0.28.1.linux-amd64.tar.gz

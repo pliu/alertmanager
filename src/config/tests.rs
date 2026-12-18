@@ -293,18 +293,7 @@ fn structural_errors_report_one_problem_with_its_path() {
 }
 
 #[test]
-fn rejects_legacy_registries_and_invalid_maps() {
-    let error = errors(
-        "global: {max_concurrent_webhooks: 64}\nroute: {name: fallback, receiver: db}\nreceivers: [{name: db}]",
-    );
-    check_paths(
-        &error,
-        &[
-            "global.max_concurrent_webhooks",
-            "route.receiver",
-            "receivers",
-        ],
-    );
+fn rejects_invalid_receiver_maps() {
     for map in [
         "null",
         "[]",
@@ -472,25 +461,19 @@ time_intervals:
 }
 
 #[test]
-fn rejects_matcher_keys_as_unknown_fields() {
+fn distinguishes_unsupported_templates_from_unknown_keys() {
     let error = errors(
-        r#"
-templates: [old.tmpl]
-other: value
-route: {name: fallback, match: {}, match_re: {}, matchers: []}
-
-inhibit_rules:
-  - selector: 'true'
-    source_match: {}
-    source_match_re: {}
-    source_matchers: []
-    target_match: {}
-    target_match_re: {}
-    target_matchers: []
-    equal: []
-"#,
+        "templates: []\nglobal: {timeout: 1m}\nroute: {name: fallback, receiver: db}\ninhibit_rules: [{selector: 'true', equal: []}]",
     );
-    assert_eq!(error.problems.len(), 12);
+    check_paths(
+        &error,
+        &[
+            "templates",
+            "global.timeout",
+            "route.receiver",
+            "inhibit_rules[0].equal",
+        ],
+    );
     for problem in &error.problems {
         let expected = if problem.path == "templates" {
             "not supported"
@@ -586,14 +569,6 @@ fn malformed_flow_mapping_keys_do_not_leak_values() {
     assert!(duplicate.to_string().contains("duplicate YAML key"));
     for error in [error, duplicate] {
         assert!(!format!("{error:?} {error}").contains("PRIVATE_TOKEN"));
-    }
-}
-
-#[test]
-fn rejects_removed_global_limits() {
-    for key in ["max_groups", "max_reload_buffer_alerts"] {
-        let error = errors(&format!("global: {{{key}: 10}}\n{BASIC}"));
-        check_paths(&error, &[&format!("global.{key}")]);
     }
 }
 

@@ -295,6 +295,19 @@ async fn receiver_edits_apply_only_to_future_publications() {
     server.configure(REPLACEMENT, NO_REPEAT, "");
     expect_status(server.post("/-/reload"), StatusCode::OK).await;
     server.expect_quiet().await;
+
+    // A rejected change must leave the last accepted destination and members intact.
+    server.write_config("teams_dir: teams\nroute: {name: fallback, receivers: {slack: []}}\n");
+    let error = expect_status(server.post("/-/reload"), StatusCode::BAD_REQUEST)
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        error.contains("route.receivers.slack") && error.contains("expected a string"),
+        "{error}"
+    );
+
     server.ingest(&[alert("node-2")]).await;
     expect_delivery(&mut server, REPLACEMENT, "firing", &["node-1", "node-2"]).await;
 
@@ -309,28 +322,6 @@ async fn receiver_edits_apply_only_to_future_publications() {
         ])
         .await;
     expect_delivery(&mut server, "final", "resolved", &["node-1", "node-2"]).await;
-}
-
-#[tokio::test]
-async fn invalid_reload_keeps_the_original_receiver() {
-    let mut server = start().await;
-    server.ingest(&[alert("node-1")]).await;
-    expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
-
-    server.write_config("route: {name: fallback, receivers: {slack: []}}\n");
-    let error = expect_status(server.post("/-/reload"), StatusCode::BAD_REQUEST)
-        .await
-        .text()
-        .await
-        .unwrap();
-    assert!(
-        error.contains("route.receivers.slack") && error.contains("expected a string"),
-        "{error}"
-    );
-
-    server.ingest(&[alert("node-2")]).await;
-    expect_delivery(&mut server, PRIMARY, "firing", &["node-1", "node-2"]).await;
-    server.expect_quiet().await;
 }
 
 #[tokio::test]

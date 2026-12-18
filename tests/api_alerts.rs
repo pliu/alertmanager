@@ -635,6 +635,7 @@ async fn rejects_bad_elements_individually_and_never_stores_a_malformed_document
         {"labels":{"":"bad","another":"good"}},
         {"labels":{"alertname":"BadTime"},"startsAt":"not a date"},
         {"labels":{"alertname":"Reverse"},"startsAt":"2026-01-01T10:01:00Z","endsAt":"2026-01-01T10:00:00Z"},
+        {"labels":{"alertname":"Future"},"startsAt":"2026-01-01T11:00:00Z"},
         {"generatorURL":"https://example.com/"},
         null,
         [{"alertname":"Array"}],
@@ -647,7 +648,8 @@ async fn rejects_bad_elements_individually_and_never_stores_a_malformed_document
         "empty",
         "name",
         "startsAt",
-        "before startsAt",
+        "before startsAt", // explicit end
+        "before startsAt", // default end
         "labels",
         "object",
         "object",
@@ -661,7 +663,7 @@ async fn rejects_bad_elements_individually_and_never_stores_a_malformed_document
         );
         assert!(lines[index].contains(reason), "{lines:?}");
     }
-    assert_eq!(lines.len(), 8);
+    assert_eq!(lines.len(), 9);
 
     for invalid in [
         r#"[{"labels":{"alertname":"NeverStored"}},]"#,
@@ -991,18 +993,6 @@ async fn invalid_queries_and_http_errors_use_json_strings() {
         .is_string()
     );
     assert!(app.alerts().fingerprints().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn rejects_starts_after_the_default_end() {
-    let (app, router) = setup(BASIC);
-    let response = post(
-        &router,
-        r#"[{"labels":{"alertname":"Future"},"startsAt":"2026-01-01T11:00:00Z"}]"#,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert!(app.alerts().firing(now()).is_empty());
 }
 
 #[tokio::test(start_paused = true)]

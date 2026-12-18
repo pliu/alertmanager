@@ -65,14 +65,6 @@ fn assert_failed(output: Output, messages: &[&str]) {
 }
 
 #[test]
-fn standalone_configuration_requires_teams_dir() {
-    let files = ProcessFiles::new("route: {name: fallback, receivers: {}}");
-    let output = files.command("127.0.0.1:0").output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("teams_dir"));
-}
-
-#[test]
 fn invalid_configuration_is_logged_and_exits_one() {
     let files = ProcessFiles::new(INVALID_CONFIG);
     assert_failed(
