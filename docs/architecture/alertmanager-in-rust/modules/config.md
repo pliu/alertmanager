@@ -33,6 +33,11 @@ impl Config {
     pub fn to_redacted_yaml(&self) -> String;
 }
 
+pub struct TeamRoot {
+    pub name: String,
+    pub options: RouteOptions,
+    pub routes: Vec<Arc<RouteConfig>>,
+}
 pub struct RouteConfig {
     pub team: Option<TeamId>,
     pub id: String,

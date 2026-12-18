@@ -1,4 +1,4 @@
-use super::{Config, ConfigError, RouteConfig, TeamId, Validation, route, yaml};
+use super::{Config, ConfigError, TeamId, TeamRoot, Validation, route, yaml};
 use serde_yaml_ng::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct Team {
-    pub root: Arc<RouteConfig>,
+    pub root: Arc<TeamRoot>,
     pub path: PathBuf,
     declaration: Arc<Value>,
     version: [u8; 32],
@@ -86,7 +86,7 @@ fn bind(
     }
     Ok((
         Team {
-            root: root.into_tree(Some(id)),
+            root: root.into_team(id),
             path: path.to_owned(),
             version,
             declaration,

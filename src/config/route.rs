@@ -7,7 +7,7 @@ use std::{
 use serde::{Serialize, Serializer};
 
 use super::{TeamId, TimeInterval, Validation, serialize_duration, yaml::Node};
-use crate::selector::Selector;
+use crate::{alerts::LabelSet, selector::Selector};
 
 /// Grouping and timing settings that child routes can inherit.
 #[derive(Clone, Debug, Serialize)]
@@ -21,7 +21,31 @@ pub struct RouteOptions {
     pub repeat_interval: Duration,
 }
 
-/// One compiled node, shared by config views, routing and active groups.
+/// A team root supplies inherited defaults and cannot be a group destination.
+#[derive(Debug, Serialize)]
+pub struct TeamRoot {
+    pub name: String,
+    #[serde(flatten)]
+    pub options: RouteOptions,
+    pub routes: Vec<Arc<RouteConfig>>,
+}
+
+impl std::ops::Deref for TeamRoot {
+    type Target = RouteOptions;
+    fn deref(&self) -> &Self::Target {
+        &self.options
+    }
+}
+
+impl TeamRoot {
+    pub(crate) fn visit<'a>(&'a self, visit: &mut impl FnMut(&'a Arc<RouteConfig>)) {
+        for branch in &self.routes {
+            branch.visit(visit);
+        }
+    }
+}
+
+/// A deliverable branch or the general fallback, shared across all consumers.
 #[derive(Clone, Debug, Default)]
 pub struct RouteConfig {
     pub team: Option<TeamId>,
@@ -44,9 +68,18 @@ impl RouteConfig {
         }
     }
 
-    pub(crate) fn into_tree(mut self, team: Option<&TeamId>) -> Arc<Self> {
-        self.assign_ids(Self::root_id(team), team);
+    pub(crate) fn into_fallback(mut self) -> Arc<Self> {
+        self.assign_ids(Self::root_id(None), None);
         Arc::new(self)
+    }
+
+    pub(crate) fn into_team(mut self, team: &TeamId) -> Arc<TeamRoot> {
+        self.assign_ids(Self::root_id(Some(team)), Some(team));
+        Arc::new(TeamRoot {
+            name: self.name,
+            options: self.options,
+            routes: self.routes,
+        })
     }
 
     fn assign_ids(&mut self, id: String, team: Option<&TeamId>) {
@@ -89,7 +122,36 @@ impl RouteConfig {
         muted
     }
 
-    pub(crate) fn visit<'a>(&'a self, visit: &mut impl FnMut(&'a Self)) {
+    pub fn group_labels(&self, labels: &LabelSet) -> BTreeMap<String, String> {
+        let labels = labels.as_map();
+        match &self.group_by {
+            GroupBy::All => labels.clone(),
+            GroupBy::Labels(names) => names
+                .iter()
+                .filter_map(|name| labels.get(name).map(|value| (name.clone(), value.clone())))
+                .collect(),
+        }
+    }
+
+    pub fn group_key(&self, group_labels: &BTreeMap<String, String>) -> String {
+        let mut key = format!("{}:{{", self.id);
+        for (index, (name, value)) in group_labels.iter().enumerate() {
+            if index > 0 {
+                key.push_str(", ");
+            }
+            if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                key.push_str(name);
+            } else {
+                key.push_str(&serde_json::to_string(name).expect("a string serializes as JSON"));
+            }
+            key.push('=');
+            key.push_str(&serde_json::to_string(value).expect("a string serializes as JSON"));
+        }
+        key.push('}');
+        key
+    }
+
+    pub(crate) fn visit<'a>(self: &'a Arc<Self>, visit: &mut impl FnMut(&'a Arc<Self>)) {
         visit(self);
         for child in &self.routes {
             child.visit(visit);
@@ -304,8 +366,7 @@ impl Serialize for RouteConfig {
         #[derive(Serialize)]
         struct View<'a> {
             name: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            receivers: Option<&'a BTreeMap<String, String>>,
+            receivers: &'a BTreeMap<String, String>,
             #[serde(flatten)]
             options: &'a RouteOptions,
             #[serde(flatten)]
@@ -322,8 +383,7 @@ impl Serialize for RouteConfig {
         }
         View {
             name: &self.name,
-            receivers: (self.selector.is_some() || self.routes.is_empty())
-                .then_some(&self.receivers),
+            receivers: &self.receivers,
             options: &self.options,
             routes: &self.routes,
             child: self.selector.as_ref().map(|s| Child {

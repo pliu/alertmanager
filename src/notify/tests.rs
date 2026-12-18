@@ -394,7 +394,7 @@ time_intervals:
         mute_time_intervals: vec![config.time_intervals["morning"].clone()],
         ..RouteConfig::default()
     };
-    config.route = mute_only.into_tree(None);
+    config.route = mute_only.into_fallback();
     let route = Router::from_config(&config)
         .find(&labels(&[("alertname", "Up")]))
         .remove(0);

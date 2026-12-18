@@ -9,7 +9,7 @@ mod route;
 mod yaml;
 
 pub use interval::TimeInterval;
-pub use route::{GroupBy, RouteConfig, RouteOptions};
+pub use route::{GroupBy, RouteConfig, RouteOptions, TeamRoot};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -215,7 +215,7 @@ fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> 
         },
         route: route
             .expect("validated configuration has a root route")
-            .into_tree(None),
+            .into_fallback(),
         teams: BTreeMap::new(),
         teams_dir: root
             .text("teams_dir")
@@ -313,9 +313,7 @@ impl Config {
         }
         for (id, team) in &self.teams {
             if filter.matches(Some(id)) {
-                for branch in &team.root.routes {
-                    branch.visit(&mut |route| visit(Scope::Team(id), route));
-                }
+                team.root.visit(&mut |route| visit(Scope::Team(id), route));
             }
         }
     }
@@ -336,7 +334,7 @@ impl Config {
             #[serde(skip_serializing_if = "str::is_empty")]
             teams_dir: &'a str,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            teams: BTreeMap<&'a TeamId, &'a RouteConfig>,
+            teams: BTreeMap<&'a TeamId, &'a TeamRoot>,
             #[serde(skip_serializing_if = "Option::is_none")]
             inhibit_rules: Option<&'a [InhibitRule]>,
             time_intervals: Vec<&'a TimeInterval>,

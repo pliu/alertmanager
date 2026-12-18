@@ -214,7 +214,12 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
             .is_empty()
     );
     assert_eq!(child.receivers.len(), 2);
-    assert!(root.receivers.is_empty());
+    assert!(
+        serde_yaml_ng::to_value(root)
+            .unwrap()
+            .get("receivers")
+            .is_none()
+    );
 
     assert_eq!(effective_grandchild["group_wait"].as_str(), Some("0s"));
     assert_eq!(effective_grandchild["group_interval"].as_str(), Some("8m"));

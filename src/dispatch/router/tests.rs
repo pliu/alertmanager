@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::*;
@@ -26,6 +27,10 @@ fn router_shares_the_compiled_nodes() {
     let router = Router::from_config(&config);
     let team = config.teams.values().next().unwrap();
     assert!(Arc::ptr_eq(&config.route, &router.root));
+    let lookup = router.routes_by_id();
+    assert_eq!(lookup.len(), config.route_count());
+    assert!(!lookup.contains_key("team/test/{}"));
+    assert!(lookup.contains_key("shared/{}"));
     assert!(Arc::ptr_eq(
         &team.root.routes[0],
         &router.find(&LabelSet::empty())[0]
