@@ -616,3 +616,27 @@ fn group_limit_validates_and_serializes() {
         &["global.max_reload_buffer_alerts"],
     );
 }
+
+#[test]
+fn rejects_duplicate_interval_references_in_each_list() {
+    let mut base =
+        config("route: {name: fallback}\ntime_intervals: [{name: weekends, time_intervals: [{}]}]");
+    let err = add_test_team(
+        &mut base,
+        r#"route:
+  name: root
+  routes:
+    - name: oncall
+      selector: 'true'
+      active_time_intervals: [weekends, weekends]
+      mute_time_intervals: [weekends, weekends]"#,
+    )
+    .unwrap_err();
+    check_paths(
+        &err,
+        &[
+            "route.routes[0].active_time_intervals[1]",
+            "route.routes[0].mute_time_intervals[1]",
+        ],
+    );
+}

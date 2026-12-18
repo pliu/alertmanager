@@ -32,7 +32,7 @@ fn select(path: &Path, previous: Option<&Config>) -> Result<Config, ConfigError>
         }
         error
     })?;
-    let scan = discover(&base, &config.teams_dir).map_err(|e| at(path, e))?;
+    let scan = discover_teams(path, &base, &config.teams_dir)?;
     let problems = select_teams(&mut config, scan, previous)?;
     config.version = candidate_version(&config, &general);
     if !problems.is_empty()
@@ -46,10 +46,22 @@ fn select(path: &Path, previous: Option<&Config>) -> Result<Config, ConfigError>
     Ok(config)
 }
 
+fn discover_teams(path: &Path, base: &Path, dir: &str) -> Result<Discovery, ConfigError> {
+    let mut scan = discover(base, dir).map_err(|error| at(path, error))?;
+    scan.invalid_names = at(
+        path,
+        ConfigError {
+            problems: scan.invalid_names,
+        },
+    )
+    .problems;
+    Ok(scan)
+}
+
 fn check_schemas(path: &Path, base: &Path, dir: &str) -> Vec<Problem> {
-    let scan = match discover(base, dir) {
+    let scan = match discover_teams(path, base, dir) {
         Ok(scan) => scan,
-        Err(error) => return at(path, error).problems,
+        Err(error) => return error.problems,
     };
     let mut problems = scan.invalid_names;
     for source in scan.teams.into_values() {

@@ -154,6 +154,21 @@ route:
         (tmp, path)
     }
     #[test]
+    fn invalid_team_names_always_identify_the_general_file() {
+        let (tmp, path) = example();
+        fs::create_dir(tmp.path().join("teams/invalid.name")).unwrap();
+        for general in [GENERAL.to_owned(), GENERAL.replace("5s", "invalid")] {
+            fs::write(&path, general).unwrap();
+            assert!(
+                load(&path)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("alertmanager.yml:teams_dir")
+            );
+        }
+    }
+
+    #[test]
     fn team_root_receivers_are_invalid_and_independent_errors_are_collected() {
         let (tmp, path) = example();
         let root = tmp.path().join("teams");

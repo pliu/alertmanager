@@ -1,4 +1,4 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,24 +47,22 @@ impl Reporter {
         if let Some(errors) = &self.errors {
             errors.with_label_values(&[kind.as_str()]).inc();
         }
-        let should_log = {
-            let mut reports = self
-                .reports
-                .lock()
-                .expect("selector diagnostics lock poisoned");
-            let now = Instant::now();
-            reports.retain(|_, reported| now.duration_since(*reported) < REPORT_INTERVAL);
-
-            if let Entry::Vacant(report) = reports.entry((kind, id.to_owned())) {
-                report.insert(now);
-                true
-            } else {
-                false
-            }
-        };
-        if should_log {
-            tracing::warn!(kind = kind.as_str(), id, error = %error, "selector evaluation failed");
+        let key = (kind, id.to_owned());
+        let mut reports = self
+            .reports
+            .lock()
+            .expect("selector diagnostics lock poisoned");
+        let now = Instant::now();
+        if reports
+            .get(&key)
+            .is_some_and(|last| now.duration_since(*last) < REPORT_INTERVAL)
+        {
+            return;
         }
+        reports.retain(|_, reported| now.duration_since(*reported) < REPORT_INTERVAL);
+        reports.insert(key, now);
+        drop(reports);
+        tracing::warn!(kind = kind.as_str(), id, error = %error, "selector evaluation failed");
     }
 }
 

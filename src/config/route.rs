@@ -338,10 +338,16 @@ impl Compiler<'_> {
     }
 
     fn interval_refs(&mut self, node: &Node<'_>, key: &str) -> Vec<TimeInterval> {
+        let mut seen = BTreeSet::new();
         node.list(key)
             .into_iter()
             .filter_map(|entry| {
                 let name = entry.string()?;
+                if !seen.insert(name) {
+                    self.validation
+                        .problem(entry.path, "duplicate time interval reference");
+                    return None;
+                }
                 self.intervals.get(name).cloned().or_else(|| {
                     self.validation
                         .problem(entry.path, "undefined time interval");

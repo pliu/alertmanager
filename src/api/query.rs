@@ -26,27 +26,7 @@ impl AlertQuery {
         groups: bool,
         cache: Arc<SelectorCache>,
     ) -> Result<Self, ApiError> {
-        let expensive =
-            url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
-                .any(|(name, _)| matches!(name.as_ref(), "filter" | "receiver"));
-        if !expensive {
-            return Self::parse_params(query, groups, &cache);
-        }
-        crate::blocking::offload(move || Self::parse_params(query, groups, &cache))
-            .await
-            .map_err(|_| {
-                ApiError::new(
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "query parser failed",
-                )
-            })?
-    }
-
-    fn parse_params(
-        query: Option<String>,
-        groups: bool,
-        cache: &SelectorCache,
-    ) -> Result<Self, ApiError> {
+        let query = query.unwrap_or_default();
         let mut team = None;
         let mut params = Self {
             team: TeamFilter::All,
@@ -58,13 +38,26 @@ impl AlertQuery {
             inhibited: true,
             muted: true,
         };
-        for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
             match name.as_ref() {
-                "filter" => params.filters.push(compile_filter(&value, cache)?),
+                "filter" => {
+                    let selector = match cache.get(&value) {
+                        Some(hit) => hit,
+                        None => {
+                            let cache = cache.clone();
+                            let source = value.into_owned();
+                            offload(move || compile_filter(&source, &cache)).await?
+                        }
+                    };
+                    params.filters.push(selector);
+                }
                 "receiver" => {
-                    params.receiver = (!value.is_empty())
-                        .then(|| compile_receiver(&value))
-                        .transpose()?
+                    params.receiver = if value.is_empty() {
+                        None
+                    } else {
+                        let source = value.into_owned();
+                        Some(offload(move || compile_receiver(&source)).await?)
+                    };
                 }
                 "active" => params.active = parse_bool(&name, &value)?,
                 "silenced" => params.silenced = parse_bool(&name, &value)?,
@@ -134,6 +127,17 @@ pub(super) fn parse_bool(name: &str, value: &str) -> Result<bool, ApiError> {
     value
         .parse()
         .map_err(|_| ApiError::bad_request(format!("{name}: expected true or false")))
+}
+
+async fn offload<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    crate::blocking::offload(work).await.map_err(|_| {
+        ApiError::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "query parser failed",
+        )
+    })?
 }
 
 fn compile_receiver(source: &str) -> Result<Regex, ApiError> {

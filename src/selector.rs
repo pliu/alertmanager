@@ -311,9 +311,13 @@ impl Default for SelectorCache {
 }
 
 impl SelectorCache {
+    pub(crate) fn get(&self, source: &str) -> Option<Arc<Selector>> {
+        self.0.lock().unwrap().get(source).cloned()
+    }
+
     pub(crate) fn compile(&self, source: &str) -> Result<Arc<Selector>, SelectorError> {
-        if let Some(hit) = self.0.lock().unwrap().get(source) {
-            return Ok(hit.clone());
+        if let Some(hit) = self.get(source) {
+            return Ok(hit);
         }
         let compiled = Arc::new(Selector::compile(source)?);
         self.0
