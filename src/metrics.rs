@@ -8,9 +8,10 @@ use prometheus::{
     register_int_counter_vec_with_registry, register_int_counter_with_registry,
     register_int_gauge_vec_with_registry, register_int_gauge_with_registry,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use crate::config::Config;
+use crate::config::{Config, Scope};
 use crate::silences::SilenceState;
 use crate::suppression::AlertState;
 
@@ -22,11 +23,12 @@ pub(crate) struct Metrics {
     registry: prometheus::Registry,
     // Serialize updates of scrape-time gauges and the reload status/timestamp pair
     // with collection so concurrent requests get their own snapshot.
-    snapshot: Mutex<()>,
+    snapshot: Mutex<BTreeSet<Scope>>,
     alerts: IntGaugeVec,
     alerts_received: IntCounterVec,
     pub(crate) alerts_invalid: IntCounter,
     silences: IntGaugeVec,
+    team_silences: IntGaugeVec,
     groups: IntGauge,
     pub(crate) rejected: IntCounterVec,
     pub(crate) flushes: FlushMetrics,
@@ -147,11 +149,17 @@ impl Metrics {
         }
 
         Self {
-            snapshot: Mutex::new(()),
+            snapshot: Mutex::default(),
             alerts,
             alerts_received,
             alerts_invalid,
             silences,
+            team_silences: register_int_gauge_vec_with_registry!(
+                "alertmanager_team_silences",
+                "Stored silences for each configured team and the shared fallback.",
+                &["team", "state"],
+                registry
+            ).unwrap(),
             groups,
             rejected,
             flushes: FlushMetrics {
@@ -196,7 +204,15 @@ impl Metrics {
     }
 
     pub(crate) fn config_loaded(&self, config: &Config, now: DateTime<Utc>) {
-        let _snapshot = self.snapshot.lock().unwrap();
+        let mut teams = self.snapshot.lock().unwrap();
+        *teams = config
+            .teams
+            .keys()
+            .cloned()
+            .map(Scope::Team)
+            .chain([Scope::Shared])
+            .collect();
+        self.team_silences.reset();
         self.publications.configure(config);
         // A partial activation has new routes, but preserves the last clean timestamp.
         if config.report.is_partial() {
@@ -218,20 +234,30 @@ impl Metrics {
     pub(crate) fn encode(
         &self,
         alerts: [i64; 2],
-        silences: [i64; 3],
+        silences: BTreeMap<Scope, [i64; 3]>,
         groups: usize,
         outbox: crate::store::OutboxStats,
         now: DateTime<Utc>,
     ) -> prometheus::Result<Vec<u8>> {
         let families = {
-            let _snapshot = self.snapshot.lock().unwrap();
+            let teams = self.snapshot.lock().unwrap();
             for (state, count) in ALERT_STATES.into_iter().zip(alerts) {
                 self.alerts.with_label_values(&[state]).set(count);
             }
-            for (state, count) in SilenceState::ALL.into_iter().zip(silences) {
+            // Removed owners remain in the overall count until retention expires.
+            for state in SilenceState::ALL {
+                let total = silences.values().map(|counts| counts[state as usize]).sum();
                 self.silences
                     .with_label_values(&[state.as_str()])
-                    .set(count);
+                    .set(total);
+                for team in teams.iter() {
+                    let count = silences
+                        .get(team)
+                        .map_or(0, |counts| counts[state as usize]);
+                    self.team_silences
+                        .with_label_values(&[team.name(), state.as_str()])
+                        .set(count);
+                }
             }
             self.groups.set(groups as i64);
             self.pending.set(outbox.pending as i64);

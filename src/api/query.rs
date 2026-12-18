@@ -63,7 +63,7 @@ impl AlertQuery {
                 "silenced" => params.silenced = parse_bool(&name, &value)?,
                 "inhibited" => params.inhibited = parse_bool(&name, &value)?,
                 "muted" if groups => params.muted = parse_bool(&name, &value)?,
-                "team" if groups => set_team(&mut team, &value)?,
+                "team" => set_team(&mut team, &value)?,
                 "node" if groups => params.node = (!value.is_empty()).then(|| value.into_owned()),
                 _ => {}
             }

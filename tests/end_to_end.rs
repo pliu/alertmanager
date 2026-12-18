@@ -134,6 +134,103 @@ async fn a_silence_only_blocks_its_team_even_with_identical_destinations() {
 }
 
 #[tokio::test]
+async fn alert_status_and_metrics_require_every_selected_team_to_be_silenced() {
+    let mut server = Harness::new().await;
+    server.configure(PRIMARY, NO_REPEAT, "");
+    for team in ["test", "other"] {
+        server.write_team(
+            team,
+            &format!(
+                r#"route:
+  name: root
+  routes:
+    - name: main
+      selector: 'labels.instance == "muted"'
+      receivers: {{{team}: channel}}
+"#
+            ),
+        );
+    }
+    server.start().await;
+    server.ingest(&[alert("muted"), alert("fallback")]).await;
+    let get = async |path: &str| {
+        expect_status(server.get(path), StatusCode::OK)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let active_count = async |count| {
+        let body = expect_status(server.get("/metrics"), StatusCode::OK)
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            body.lines()
+                .any(|line| line == format!(r#"alertmanager_alerts{{state="active"}} {count}"#)),
+            "{body}"
+        );
+    };
+    let first = silence(&server).await;
+    active_count(2).await;
+    let groups = get("/api/v2/alerts/groups?team=test").await;
+    assert_eq!(
+        groups[0]["alerts"][0]["status"]["silencedBy"],
+        json!([first])
+    );
+    assert_eq!(
+        get("/api/v2/alerts/groups?team=other").await[0]["alerts"][0]["status"]["state"],
+        "active"
+    );
+    let filtered = get("/api/v2/alerts?team=test").await;
+    assert_eq!(filtered[0]["status"]["silencedBy"], json!([first]));
+    assert_eq!(filtered[0]["receivers"], json!([{"name":"test"}]));
+    assert_eq!(
+        get("/api/v2/alerts?team=test&receiver=other").await,
+        json!([])
+    );
+    assert_eq!(
+        get("/api/v2/alerts?team=test&silenced=false").await,
+        json!([])
+    );
+    assert_eq!(
+        get("/api/v2/alerts?silenced=false")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    for (team, expected) in [("other", 1), ("shared", 0)] {
+        expect_status(
+            server.post(SILENCES).json(&json!({
+                "team": team, "selector": "has(labels.instance)",
+                "endsAt": (Utc::now() + TimeDelta::minutes(5)).to_rfc3339(),
+                "createdBy": "operator", "comment": "work"
+            })),
+            StatusCode::OK,
+        )
+        .await;
+        active_count(expected).await;
+    }
+    assert_eq!(
+        get("/api/v2/alerts?team=shared").await[0]["labels"]["instance"],
+        "fallback"
+    );
+    assert_eq!(get("/api/v2/alerts?silenced=false").await, json!([]));
+    let all = get(ALERTS).await;
+    let matched = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["labels"]["instance"] == "muted")
+        .unwrap();
+    assert_eq!(matched["status"]["silencedBy"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn inhibition_compares_source_and_target_labels() {
     let mut server = Harness::new().await;
     server.configure(

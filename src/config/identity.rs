@@ -34,24 +34,21 @@ impl std::fmt::Display for TeamId {
 pub(crate) enum TeamFilter {
     #[default]
     All,
-    General,
-    Team(TeamId),
+    Only(Scope),
 }
 
 impl TeamFilter {
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
             "" => Ok(Self::All),
-            SHARED => Ok(Self::General),
-            name => TeamId::parse(name).map(Self::Team),
+            name => name.parse().map(Self::Only),
         }
     }
 
     pub fn matches(&self, owner: Option<&TeamId>) -> bool {
         match self {
             Self::All => true,
-            Self::General => owner.is_none(),
-            Self::Team(id) => owner == Some(id),
+            Self::Only(scope) => scope.team() == owner,
         }
     }
 }
@@ -66,6 +63,13 @@ pub enum Scope {
 impl Scope {
     pub(crate) fn for_team(team: Option<&TeamId>) -> Self {
         team.cloned().map_or(Self::Shared, Self::Team)
+    }
+
+    pub(crate) fn team(&self) -> Option<&TeamId> {
+        match self {
+            Self::Shared => None,
+            Self::Team(id) => Some(id),
+        }
     }
 
     pub fn name(&self) -> &str {

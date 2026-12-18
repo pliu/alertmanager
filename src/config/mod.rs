@@ -309,7 +309,7 @@ impl Config {
             time_intervals: Vec<&'a TimeInterval>,
         }
 
-        let document = if let TeamFilter::Team(id) = filter {
+        let document = if let TeamFilter::Only(Scope::Team(id)) = filter {
             let team = self.teams.get(id)?;
             let mut intervals = BTreeMap::new();
             team.root.visit(&mut |route| {

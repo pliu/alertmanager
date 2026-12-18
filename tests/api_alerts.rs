@@ -243,7 +243,13 @@ async fn get(router: &Router, path: &str, params: &[(&str, &str)], status: Statu
 #[tokio::test]
 async fn repeated_team_filters_return_json_errors() {
     let (_app, router) = setup(BASIC);
-    for endpoint in ["/api/v2/status", "/api/v2/routes", GROUPS] {
+    for endpoint in [
+        "/api/v2/status",
+        "/api/v2/routes",
+        ALERTS,
+        GROUPS,
+        "/api/v2/silences",
+    ] {
         let error = get(
             &router,
             endpoint,

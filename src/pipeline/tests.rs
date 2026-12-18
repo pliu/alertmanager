@@ -101,7 +101,7 @@ fn assert_initial_metrics(scrape: &Scrape) {
         r#"{node="port",team="data"}"#,
         r#"{node="scheduled",team="data"}"#,
     ];
-    let specs: [(&str, &str, &[&str]); 21] = [
+    let specs: [(&str, &str, &[&str]); 22] = [
         (
             "alerts",
             "gauge",
@@ -120,6 +120,18 @@ fn assert_initial_metrics(scrape: &Scrape) {
                 r#"{state="active"}"#,
                 r#"{state="expired"}"#,
                 r#"{state="pending"}"#,
+            ],
+        ),
+        (
+            "team_silences",
+            "gauge",
+            &[
+                r#"{state="active",team="data"}"#,
+                r#"{state="expired",team="data"}"#,
+                r#"{state="pending",team="data"}"#,
+                r#"{state="active",team="shared"}"#,
+                r#"{state="expired",team="shared"}"#,
+                r#"{state="pending",team="shared"}"#,
             ],
         ),
         ("dispatcher_aggregation_groups", "gauge", &[""]),
@@ -333,6 +345,8 @@ time_intervals:
         ("dispatcher_aggregation_groups", 8.0),
         (r#"silences{state="active"}"#, 1.0),
         (r#"silences{state="pending"}"#, 1.0),
+        (r#"team_silences{state="active",team="shared"}"#, 1.0),
+        (r#"team_silences{state="active",team="data"}"#, 0.0),
         // Both alerts hit the same failing route, including the rate-limited report.
         (r#"selector_errors_total{kind="route"}"#, 2.0),
     ] {

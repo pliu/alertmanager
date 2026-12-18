@@ -369,7 +369,7 @@ fn retired_routes_do_not_reappear_on_completion_or_retry() {
     let scrape = || {
         String::from_utf8(
             metrics
-                .encode([0; 2], [0; 3], 0, Default::default(), at(0))
+                .encode([0; 2], Default::default(), 0, Default::default(), at(0))
                 .unwrap(),
         )
         .unwrap()

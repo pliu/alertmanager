@@ -102,9 +102,12 @@ async fn scrape(State(app): State<Arc<App>>) -> Response {
             .all(|(team, _)| evaluation.suppressed(&alert.labels, &team));
         alerts[usize::from(suppressed)] += 1;
     }
-    let mut silences = [0; SilenceState::ALL.len()];
+    let mut silences = std::collections::BTreeMap::new();
     for silence in app.silences().list() {
-        silences[state(&silence, now) as usize] += 1;
+        let counts = silences
+            .entry(silence.team.clone())
+            .or_insert([0; SilenceState::ALL.len()]);
+        counts[state(&silence, now) as usize] += 1;
     }
 
     match app

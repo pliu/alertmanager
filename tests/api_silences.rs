@@ -99,6 +99,14 @@ async fn edits_preserve_identity_and_cannot_revive_an_expired_silence() {
     let id = set(&router, &body).await;
     let path = format!("{SILENCE}/{id}");
     let initial = returned(id, &body, NOW, NOW, "active");
+    assert_eq!(
+        get(&router, "/api/v2/silences?team=shared", StatusCode::OK).await,
+        json!([])
+    );
+    assert_eq!(
+        get(&router, "/api/v2/silences?team=data", StatusCode::OK).await,
+        json!([initial])
+    );
     assert_eq!(get(&router, &path, StatusCode::OK).await, initial);
     assert_eq!(
         get(&router, SILENCES, StatusCode::OK).await,

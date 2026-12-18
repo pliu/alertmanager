@@ -14,7 +14,7 @@ use crate::store::Silence;
 use crate::time::rfc3339_millis;
 
 use super::error::ApiError;
-use super::query::parse_bool;
+use super::query::{parse_bool, team_filter};
 use super::{Timestamp, read_json_body};
 
 use super::model::{SilenceRequest, SilenceResult, SilenceStatus, SilenceView};
@@ -99,6 +99,7 @@ pub(super) async fn list(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<SilenceView>>, ApiError> {
+    let team = team_filter(query.as_deref())?;
     let (mut active, mut pending, mut expired) = (true, true, true);
     for (name, value) in url::form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes()) {
         match name.as_ref() {
@@ -117,6 +118,7 @@ pub(super) async fn list(
         .silences()
         .list()
         .into_iter()
+        .filter(|silence| team.matches(silence.team.team()))
         .filter_map(|silence| {
             let order = match state(&silence, now) {
                 SilenceState::Active if active => ListOrder::Active(silence.ends_at),
