@@ -7,7 +7,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 
 use cel::common::ast::{CallExpr, Expr, IdedExpr, LiteralValue, SourceInfo, operators};
-use cel::common::types::{CelBool, CelList, CelMap, CelString, DYN_TYPE, MAP_TYPE, STRING_TYPE};
+use cel::common::types::{
+    CelBool, CelList, CelMap, CelString, DYN_TYPE, LIST_TYPE, MAP_TYPE, STRING_TYPE,
+};
 use cel::common::value::{CowVal, Val};
 use cel::context::VariableResolver;
 use cel::{Context, Env, ExecutionError, ParseError, ParseErrors, RuntimeOptions, Value};
@@ -69,6 +71,14 @@ fn environment() -> Arc<Env> {
         label_lookup,
     )
     .expect("unique label lookup overload");
+    // Indexing a computed value can select either a label or a list item.
+    env.add_overload(
+        LABEL_LOOKUP,
+        "list_index",
+        vec![LIST_TYPE, DYN_TYPE],
+        label_lookup,
+    )
+    .expect("unique list lookup overload");
     env.add_member_overload(
         "matches",
         "cached_string_matches",
@@ -115,14 +125,18 @@ fn regex_matches<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, Ex
 }
 
 fn label_lookup<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
-    let CowVal::Borrowed(map) = args[0] else {
-        unreachable!("label lookup only receives maps borrowed from the resolver");
+    let mut args = args.into_iter();
+    let collection = args.next().unwrap();
+    let key = args.next().unwrap();
+    let result = match collection {
+        CowVal::Borrowed(value) => value.as_indexer().expect("map or list").get(key.as_ref()),
+        CowVal::Owned(value) => value
+            .into_indexer()
+            .expect("map or list")
+            .steal(key.as_ref())
+            .map(CowVal::Owned),
     };
-    match map
-        .as_indexer()
-        .expect("indexable label map")
-        .get(args[1].as_ref())
-    {
+    match result {
         Err(ExecutionError::NoSuchKey(_)) => Ok(CowVal::Borrowed(&*EMPTY_LABEL)),
         result => result,
     }
@@ -619,9 +633,8 @@ fn rewrite(node: &mut IdedExpr, scope: LabelScope) {
     }
     match &mut node.expr {
         Expr::Select(select) => {
-            let read = !select.test && label_variable(&select.operand.expr, scope).is_some();
             rewrite(&mut select.operand, scope);
-            if read {
+            if !select.test {
                 node.expr = Expr::Call(CallExpr {
                     func_name: LABEL_LOOKUP.into(),
                     target: None,
@@ -645,10 +658,7 @@ fn rewrite(node: &mut IdedExpr, scope: LabelScope) {
                     if matches!(&accumulator.expr, Expr::Ident(name) if name.starts_with('@'))
                     && matches!(list.expr, Expr::List(_)));
             let charge_operands = call.func_name == operators::ADD && !macro_append;
-            if call.func_name == operators::INDEX
-                && let [map, _] = &call.args[..]
-                && label_variable(&map.expr, scope).is_some()
-            {
+            if call.func_name == operators::INDEX {
                 call.func_name = LABEL_LOOKUP.into();
             }
             if let Some(target) = &mut call.target {

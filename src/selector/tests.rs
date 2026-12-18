@@ -653,3 +653,26 @@ fn comprehensions_use_sorted_map_keys_and_preserve_list_order() {
         }
     }
 }
+
+#[test]
+fn computed_label_maps_keep_missing_key_and_presence_semantics() {
+    let data = labels(&[("team", "db")]);
+    for source in [
+        r#"(true ? labels : labels).missing == """#,
+        r#"[labels][0]["missing"] == """#,
+        r#"[labels][0].team == "db" && !has([labels][0].missing)"#,
+        r#"[labels].all(m, m.missing == "" && m["team"] == "db")"#,
+        r#"["db"][0u] == labels.team && ["db"][0.0] == "db""#,
+    ] {
+        assert_matches(source, &data, true);
+    }
+    let out_of_bounds = Selector::compile(r#"["db"][1] == """#).unwrap();
+    assert!(out_of_bounds.matches(&data).is_err());
+    let pair = PairSelector::compile(
+        r#"(source.labels.team == "db" ? target.labels : source.labels).team == """#,
+    )
+    .unwrap();
+    assert_eq!(pair.matches(&data, &LabelSet::empty()), Ok(true));
+    assert_eq!(pair.matches(&data, &data), Ok(false));
+    assert!(pair.join_labels().is_empty());
+}
