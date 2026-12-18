@@ -278,3 +278,26 @@ async fn flush_uses_the_sources_pinned_with_its_members() {
     assert_eq!(events[0].alerts.len(), 1);
     assert_eq!(events[0].alerts[0].labels["node"], "critical");
 }
+
+#[tokio::test]
+async fn refire_waits_for_cancelled_resolution_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let n = notifier(store.clone());
+    let member = alert("n", -1, 1);
+    n.flush(flush(vec![member.clone()], at(0))).await.unwrap();
+    let tx = crate::store::tests::pause_disk_writes(&store).await;
+    let mut resolution = n.flush(flush(vec![member], at(2)));
+    assert!(futures_util::poll!(&mut resolution).is_pending());
+    drop(resolution);
+    let mut refire = n.flush(flush(vec![alert("n", 3, 60)], at(14)));
+    assert!(futures_util::poll!(&mut refire).is_pending());
+    tx.abort().unwrap();
+    refire.await.unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = store.heads(&Default::default(), 1).await.unwrap().0.pop() {
+        events.push(event.status);
+        store.acknowledge(&event).await.unwrap();
+    }
+    assert_eq!(events, [Status::Firing, Status::Resolved, Status::Firing]);
+}

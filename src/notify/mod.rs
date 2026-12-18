@@ -10,7 +10,7 @@ use crate::{
     dispatch::{Flush, Flusher},
     notification::Notification,
     silences::Silences,
-    store::{NotificationKey, NotificationLog},
+    store::{NotificationEntry, NotificationKey, NotificationLog},
     suppression::Evaluation,
     time::Clock,
 };
@@ -97,38 +97,57 @@ impl Notifier {
     async fn commit(&self, flush: &Flush) -> Result<(), String> {
         let alerts = self.classify(flush).await;
         let key = NotificationKey::for_group(flush.group_key.clone());
-        let retention = self
-            .retention
-            .max(flush.route.repeat_interval.saturating_mul(2));
-        // A cancelled firing can still commit on the blocking worker. A
-        // skipped resolution has no compare-and-swap to detect a stale read.
-        if !alerts.resolved.is_empty() || !alerts.muted_resolved.is_empty() {
+        let retention = self.retention.max(
+            flush
+                .route
+                .repeat_interval
+                .max(flush.route.group_interval)
+                .saturating_mul(2),
+        );
+        if alerts.firing.is_empty()
+            && alerts.resolved.is_empty()
+            && alerts.muted_resolved.is_empty()
+        {
+            return Ok(());
+        }
+        let decision = |entry: Option<&NotificationEntry>| {
+            decide(DecideInput {
+                entry,
+                firing: &alerts.firing,
+                resolved: &alerts.resolved,
+                muted_resolved: &alerts.muted_resolved,
+                repeat_interval: flush.route.repeat_interval,
+                now: flush.now,
+            })
+        };
+        let mut entry = self.store.notification(&key);
+        let mut action = decision(entry.as_deref());
+        // Writes compare history during commit. A skip needs its own check:
+        // a cancelled flush may still be committing a firing or resolution.
+        if matches!(action, Decision::Skip) {
             self.store.settle_notifications().await.map_err(|err| {
                 self.metrics.commit_failed.inc();
                 format!("notification recovery failed: {err}")
             })?;
+            let settled = self.store.notification(&key);
+            if matches!((&entry, &settled), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) {
+                return Ok(());
+            }
+            entry = settled;
+            action = decision(entry.as_deref());
         }
-        let entry = self.store.notification(&key);
-        let input = DecideInput {
-            entry: entry.as_deref(),
-            firing: &alerts.firing,
-            resolved: &alerts.resolved,
-            muted_resolved: &alerts.muted_resolved,
-            repeat_interval: flush.route.repeat_interval,
-            now: flush.now,
-        };
-        let (update, event) = match decide(input) {
+        let (update, event) = match action {
             Decision::Skip => return Ok(()),
             Decision::RecordOnly { firing } => (
                 Update::retire(
                     flush,
-                    input.entry.expect("retirement requires history"),
+                    entry.as_deref().expect("retirement requires history"),
                     firing,
                 ),
                 None,
             ),
             Decision::Send { alerts, firing } => (
-                Update::sent(flush, input.entry, firing),
+                Update::sent(flush, entry.as_deref(), firing),
                 Some(Notification::snapshot(flush, &alerts, &self.external_url)),
             ),
         };

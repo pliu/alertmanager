@@ -1176,3 +1176,21 @@ async fn a_replayed_resolution_cannot_close_a_new_incident() {
     assert_eq!(app.alerts().firing(app.now()).len(), 1);
     app.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn history_survives_until_the_first_scheduled_resolution() {
+    let (app, mut events) = timed_app(1, 0, 10, 2);
+    let mut old = firing_alert("old");
+    app.ingest(vec![old.clone()]).await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert!(events.try_recv().is_ok());
+    old.ends_at = app.now();
+    app.ingest(vec![old.clone()]).await.unwrap();
+    sleep(Duration::from_secs(11)).await;
+    assert_eq!(app.pipeline().await.group_count(), 0);
+    assert_eq!(
+        events.try_recv().unwrap().status,
+        alertmanager::queue::Status::Resolved
+    );
+    app.shutdown().await;
+}
