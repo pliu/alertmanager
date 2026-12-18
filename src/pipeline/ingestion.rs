@@ -108,7 +108,7 @@ impl App {
                 pipeline.config.global.max_groups,
                 now,
                 |fp| self.alerts().known_resolution(fp, now),
-                self.store(),
+                self.runtime.resources.notifier.as_ref(),
             )
             .await
             .map_err(|err| {

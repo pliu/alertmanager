@@ -1,9 +1,10 @@
 //! Build the history update that commits alongside a notification.
+use super::{DecideInput, Decision, FlushAlerts, decide};
 use crate::{
     alerts::Fingerprint,
     dispatch::Flush,
     dispatch::ResolutionHistory,
-    store::{NotificationEntry, NotificationKey, NotificationLog, StoreError, next_updated_at},
+    store::{NotificationEntry, NotificationKey, StoreError, next_updated_at},
     time::{checked_add_rfc3339, rfc3339_millis},
 };
 use chrono::{DateTime, Utc};
@@ -11,17 +12,94 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 #[async_trait::async_trait]
-impl<T: NotificationLog + ?Sized> ResolutionHistory for T {
+impl ResolutionHistory for super::Notifier {
     type Error = StoreError;
 
     async fn settle(&self) -> Result<(), StoreError> {
-        self.settle_notifications().await
+        self.store.settle_notifications().await
     }
 
     fn owes(&self, key: &str, member: Fingerprint, now: DateTime<Utc>) -> bool {
-        self.notification(&NotificationKey::for_group(key.to_owned()))
+        self.store
+            .notification(&NotificationKey::for_group(key.to_owned()))
             .is_some_and(|entry| entry.knows(member, now))
     }
+}
+
+impl NotificationEntry {
+    fn deadline_ms(&self, fp: Fingerprint) -> i64 {
+        self.unseen_until_ms
+            .get(&fp)
+            .copied()
+            .map_or(self.expires_at.timestamp_millis(), |until| {
+                until.min(self.expires_at.timestamp_millis())
+            })
+    }
+
+    pub(super) fn knows(&self, fp: Fingerprint, now: DateTime<Utc>) -> bool {
+        self.firing.contains(&fp) && self.deadline_ms(fp) > now.timestamp_millis()
+    }
+
+    pub(super) fn valid_members(&self, now: DateTime<Utc>) -> BTreeSet<Fingerprint> {
+        self.firing
+            .iter()
+            .copied()
+            .filter(|fp| self.knows(*fp, now))
+            .collect()
+    }
+
+    // A previous schedule may expire before our next check. Only renew
+    // observed, still-live members. Preserve the last publication time.
+    fn needs_renewal(&self, flush: &Flush) -> bool {
+        let next = deadline(flush.now, flush.route.group_interval).timestamp_millis();
+        if self.expires_at.timestamp_millis() > next && self.unseen_until_ms.is_empty() {
+            return false;
+        }
+        flush.alerts.iter().any(|a| {
+            let fp = a.labels.fingerprint();
+            a.is_firing(flush.now) && self.knows(fp, flush.now) && self.deadline_ms(fp) <= next
+        })
+    }
+}
+
+fn deadline(now: DateTime<Utc>, duration: Duration) -> DateTime<Utc> {
+    checked_add_rfc3339(now, duration)
+        .unwrap_or(rfc3339_millis::MAX)
+        .min(rfc3339_millis::MAX)
+}
+
+pub(super) fn retention(flush: &Flush, minimum: Duration) -> Duration {
+    minimum.max(
+        flush
+            .route
+            .repeat_interval
+            .max(flush.route.group_interval)
+            .saturating_mul(2),
+    )
+}
+
+pub(super) fn transition(
+    flush: &Flush,
+    alerts: &FlushAlerts,
+    entry: Option<&NotificationEntry>,
+) -> Decision {
+    let action = decide(DecideInput {
+        entry,
+        firing: &alerts.firing,
+        resolved: &alerts.resolved,
+        muted_resolved: &alerts.muted_resolved,
+        repeat_interval: flush.route.repeat_interval,
+        now: flush.now,
+    });
+    if matches!(action, Decision::Skip)
+        && let Some(old) = entry
+        && old.needs_renewal(flush)
+    {
+        return Decision::RecordOnly {
+            firing: old.valid_members(flush.now),
+        };
+    }
+    action
 }
 
 pub(super) struct Update {
@@ -62,7 +140,11 @@ impl Update {
         update
     }
 
-    pub fn retire(flush: &Flush, old: &NotificationEntry, firing: BTreeSet<Fingerprint>) -> Self {
+    pub fn record_only(
+        flush: &Flush,
+        old: &NotificationEntry,
+        firing: BTreeSet<Fingerprint>,
+    ) -> Self {
         let mut update = Self {
             muted: old.muted.intersection(&firing).copied().collect(),
             firing,
@@ -89,9 +171,7 @@ impl Update {
         }
         for fp in missing {
             if old.knows(fp, flush.now) {
-                let expiry = old.expires_at.timestamp_millis();
-                let until = old.unseen_until_ms.get(&fp).copied().unwrap_or(expiry);
-                self.unseen_until_ms.insert(fp, until.min(expiry));
+                self.unseen_until_ms.insert(fp, old.deadline_ms(fp));
                 self.firing.insert(fp);
                 if old.muted.contains(&fp) {
                     self.muted.insert(fp);
@@ -103,16 +183,28 @@ impl Update {
     }
 
     pub fn entry(
-        self,
+        mut self,
         key: NotificationKey,
         old: Option<&NotificationEntry>,
         now: DateTime<Utc>,
         flush_now: DateTime<Utc>,
         retention: Duration,
     ) -> NotificationEntry {
-        let expires_at = checked_add_rfc3339(now.max(flush_now), retention)
-            .unwrap_or(rfc3339_millis::MAX)
-            .min(rfc3339_millis::MAX);
+        let observed = deadline(now.max(flush_now), retention);
+        let mut expires_at = observed;
+        // Keep the enclosing record until the last member expires. If an
+        // unreplayed member outlives the new policy, cap observed members at
+        // the new deadline so they cannot inherit the old retention window.
+        if let Some(latest) = self.unseen_until_ms.values().max()
+            && *latest > observed.timestamp_millis()
+        {
+            expires_at = DateTime::from_timestamp_millis(*latest).unwrap_or(rfc3339_millis::MAX);
+            for fp in &self.firing {
+                self.unseen_until_ms
+                    .entry(*fp)
+                    .or_insert(observed.timestamp_millis());
+            }
+        }
         NotificationEntry {
             key,
             firing: self.firing,

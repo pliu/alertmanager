@@ -240,7 +240,7 @@ fn unreplayed_members_keep_their_original_deadlines() {
     let b = alert("b", 0, 9000);
     let fp = b.labels.fingerprint();
     let mut previous = entry(fingerprints(&[a.clone(), b]), at(0));
-    let retired = Update::retire(&flush(vec![a.clone()], at(1)), &previous, [fp].into());
+    let retired = Update::record_only(&flush(vec![a.clone()], at(1)), &previous, [fp].into());
     assert_eq!(retired.unseen_until_ms[&fp], at(3600).timestamp_millis());
     for time in [10, 3500] {
         let flush = flush(vec![a.clone()], at(time));
@@ -458,4 +458,32 @@ fn a_sibling_publication_does_not_forget_muted_firings() {
         &[a],
         &[],
     );
+}
+
+#[test]
+fn shorter_intervals_preserve_unseen_member_deadline() {
+    let a = alert("a", 0, 9000);
+    let b = alert("b", 0, 9000);
+    let fp = b.labels.fingerprint();
+    let original = entry(fingerprints(&[a.clone(), b]), at(0));
+    let observed = a.labels.fingerprint();
+    let partial = flush(vec![a], at(10));
+    let update =
+        super::history::Update::sent(&partial, Some(&original), fingerprints(&partial.alerts));
+    let persisted = update.entry(
+        original.key.clone(),
+        Some(&original),
+        at(10),
+        at(10),
+        Duration::from_secs(60),
+    );
+    assert_eq!(persisted.unseen_until_ms[&fp], at(3600).timestamp_millis());
+    assert!(
+        persisted.knows(fp, at(120)),
+        "original unseen deadline at 3600s, but entry expires at {}",
+        persisted.expires_at
+    );
+    assert!(!persisted.knows(fp, at(3600)));
+    assert!(persisted.knows(observed, at(69)));
+    assert!(!persisted.knows(observed, at(70)));
 }

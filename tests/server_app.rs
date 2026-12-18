@@ -1214,3 +1214,58 @@ async fn settled_replay_leaves_the_last_slot_for_a_later_firing() {
     );
     app.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn longer_intervals_renew_history_without_an_extra_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yml");
+    write_team(&path, DATA);
+    let write = |interval, repeat| {
+        let yaml = format!(
+            "teams_dir: teams\nroute: {{name: fallback, group_wait: 0s, group_interval: {interval}s, repeat_interval: {repeat}s}}\n"
+        );
+        std::fs::write(&path, yaml).unwrap()
+    };
+    write(1, 2);
+    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
+        32.try_into().unwrap(),
+    ));
+    let mut events = queue.subscribe();
+    let store = Arc::new(Store::in_memory());
+    let now = Utc::now();
+    let app = App::new(
+        path.clone(),
+        config::load(&path).unwrap(),
+        store.clone(),
+        Arc::new(TokioClock::new(now)),
+        Url::parse(EXTERNAL_URL).unwrap(),
+        Duration::from_secs(1),
+        queue,
+    )
+    .unwrap();
+    let mut a = firing_alert("A");
+    app.ingest(vec![a.clone()]).await.unwrap();
+    assert_eq!(
+        events.recv().await.unwrap().status,
+        alertmanager::queue::Status::Firing
+    );
+    write(10, 60);
+    app.reload().await.unwrap();
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(app.active_pipeline().await.group_count(), 1);
+    assert!(events.try_recv().is_err());
+    let records = store.snapshot();
+    let [Record::Notification(entry)] = records.as_slice() else {
+        panic!("expected history")
+    };
+    assert!(entry.notified_at <= now);
+    assert!(entry.expires_at > now + TimeDelta::seconds(10));
+    a.ends_at = app.now();
+    app.ingest(vec![a]).await.unwrap();
+    sleep(Duration::from_secs(12)).await;
+    assert_eq!(
+        events.try_recv().unwrap().status,
+        alertmanager::queue::Status::Resolved
+    );
+    app.shutdown().await;
+}

@@ -10,7 +10,7 @@ use crate::{
     dispatch::{Flush, Flusher},
     notification::Notification,
     silences::Silences,
-    store::{NotificationEntry, NotificationKey, NotificationLog},
+    store::{NotificationKey, NotificationLog},
     suppression::Evaluation,
     time::Clock,
 };
@@ -97,31 +97,8 @@ impl Notifier {
     async fn commit(&self, flush: &Flush) -> Result<(), String> {
         let alerts = self.classify(flush).await;
         let key = NotificationKey::for_group(flush.group_key.clone());
-        let retention = self.retention.max(
-            flush
-                .route
-                .repeat_interval
-                .max(flush.route.group_interval)
-                .saturating_mul(2),
-        );
-        if alerts.firing.is_empty()
-            && alerts.resolved.is_empty()
-            && alerts.muted_resolved.is_empty()
-        {
-            return Ok(());
-        }
-        let decision = |entry: Option<&NotificationEntry>| {
-            decide(DecideInput {
-                entry,
-                firing: &alerts.firing,
-                resolved: &alerts.resolved,
-                muted_resolved: &alerts.muted_resolved,
-                repeat_interval: flush.route.repeat_interval,
-                now: flush.now,
-            })
-        };
         let mut entry = self.store.notification(&key);
-        let mut action = decision(entry.as_deref());
+        let mut action = history::transition(flush, &alerts, entry.as_deref());
         // Writes compare history during commit. A skip needs its own check:
         // a cancelled flush may still be committing a firing or resolution.
         if matches!(action, Decision::Skip) {
@@ -134,14 +111,16 @@ impl Notifier {
                 return Ok(());
             }
             entry = settled;
-            action = decision(entry.as_deref());
+            action = history::transition(flush, &alerts, entry.as_deref());
         }
         let (update, event) = match action {
             Decision::Skip => return Ok(()),
             Decision::RecordOnly { firing } => (
-                Update::retire(
+                Update::record_only(
                     flush,
-                    entry.as_deref().expect("retirement requires history"),
+                    entry
+                        .as_deref()
+                        .expect("record-only decisions require history"),
                     firing,
                 ),
                 None,
@@ -156,7 +135,7 @@ impl Notifier {
             entry.as_deref(),
             self.clock.now(),
             flush.now,
-            retention,
+            history::retention(flush, self.retention),
         );
         self.store
             .commit_notification(entry, next, event)

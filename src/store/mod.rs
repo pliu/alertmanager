@@ -76,8 +76,8 @@ pub struct NotificationEntry {
     /// Known firing members omitted from the last event due to suppression.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub muted: BTreeSet<Fingerprint>,
-    /// Deadlines for unreplayed members of an incomplete group after restart.
-    /// A subsequent delivery for another member must not extend these.
+    /// Per-member expiry overrides when a partial replay spans two retention
+    /// windows. The disk field retains its original name for compatibility.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
     /// Decision time of the last committed event.
@@ -95,32 +95,6 @@ impl NotificationEntry {
         self.updated_at = truncate_to_millis(self.updated_at);
         self.expires_at = truncate_to_millis(self.expires_at);
         self.expires_at
-    }
-
-    pub(crate) fn knows(&self, fp: Fingerprint, now: DateTime<Utc>) -> bool {
-        self.firing.contains(&fp) && self.valid_member(fp, now)
-    }
-
-    fn valid_member(&self, fp: Fingerprint, now: DateTime<Utc>) -> bool {
-        self.expires_at > now
-            && self
-                .unseen_until_ms
-                .get(&fp)
-                .is_none_or(|until| *until > now.timestamp_millis())
-    }
-
-    pub(crate) fn valid_members(&self, now: DateTime<Utc>) -> BTreeSet<Fingerprint> {
-        if self.expires_at <= now {
-            return BTreeSet::new();
-        }
-        let mut members = self.firing.clone();
-        // Only members missing after a restart can have earlier deadlines.
-        for &fp in self.unseen_until_ms.keys() {
-            if !self.valid_member(fp, now) {
-                members.remove(&fp);
-            }
-        }
-        members
     }
 }
 
