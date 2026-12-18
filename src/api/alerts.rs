@@ -267,10 +267,10 @@ pub(super) async fn groups(
 }
 
 impl AlertStatus {
-    fn new(causes: &Causes, muted_by: &[String]) -> Self {
+    fn new(causes: Causes, muted_by: &[String]) -> Self {
         Self {
             state: causes.state(muted_by),
-            silenced_by: causes.silenced_by.clone(),
+            silenced_by: causes.silenced_by,
             inhibited_by: causes
                 .inhibited_by
                 .into_iter()
@@ -317,7 +317,7 @@ impl Common {
             inhibited_by: self.inhibited_by,
             silenced_by: evaluation.silenced_by(&alert.labels, teams),
         };
-        let status = AlertStatus::new(&causes, muted_by);
+        let status = AlertStatus::new(causes, muted_by);
         status.included(query).then(|| AlertView {
             labels: alert.labels.as_map().clone(),
             annotations: alert.annotations.clone(),

@@ -48,6 +48,14 @@ async fn expect_delivery(
     delivery
 }
 
+async fn get_json(server: &Harness, path: &str) -> Value {
+    expect_status(server.get(path), StatusCode::OK)
+        .await
+        .json()
+        .await
+        .unwrap()
+}
+
 async fn silence(server: &Harness) -> String {
     let response: Value = expect_status(
         server.post(SILENCES).json(&json!({
@@ -143,11 +151,7 @@ async fn removing_and_restoring_a_team_preserves_silences_across_all_its_nodes()
     );
     server.remove_team("test");
     expect_status(server.post("/-/reload"), StatusCode::OK).await;
-    let retained = expect_status(server.get("/api/v2/silences?team=test"), StatusCode::OK)
-        .await
-        .json::<Value>()
-        .await
-        .unwrap();
+    let retained = get_json(&server, "/api/v2/silences?team=test").await;
     assert_eq!(retained[0]["id"], id);
     let metrics = expect_status(server.get("/metrics"), StatusCode::OK)
         .await
@@ -174,14 +178,8 @@ async fn removing_and_restoring_a_team_preserves_silences_across_all_its_nodes()
 "#,
     );
     expect_status(server.post("/-/reload"), StatusCode::OK).await;
-    let groups = expect_status(
-        server.get("/api/v2/alerts/groups?team=test"),
-        StatusCode::OK,
-    )
-    .await
-    .json::<Vec<Value>>()
-    .await
-    .unwrap();
+    let groups = get_json(&server, "/api/v2/alerts/groups?team=test").await;
+    let groups = groups.as_array().unwrap();
     assert_eq!(groups.len(), 2);
     for group in groups {
         assert_eq!(group["alerts"][0]["status"]["silencedBy"], json!([id]));
@@ -192,7 +190,7 @@ async fn removing_and_restoring_a_team_preserves_silences_across_all_its_nodes()
         server.next_delivery().await.body["node"].clone(),
         server.next_delivery().await.body["node"].clone(),
     ];
-    nodes.sort_by_key(|v| v.as_str().unwrap().to_owned());
+    nodes.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     assert_eq!(nodes, [json!("first"), json!("second")]);
 }
 
@@ -216,24 +214,15 @@ async fn alert_status_and_metrics_require_every_selected_team_to_be_silenced() {
     }
     server.start().await;
     server.ingest(&[alert("muted"), alert("fallback")]).await;
-    let get = async |path: &str| {
-        expect_status(server.get(path), StatusCode::OK)
-            .await
-            .json::<Value>()
-            .await
-            .unwrap()
-    };
+    let get = |path| get_json(&server, path);
     let active_count = async |count| {
         let body = expect_status(server.get("/metrics"), StatusCode::OK)
             .await
             .text()
             .await
             .unwrap();
-        assert!(
-            body.lines()
-                .any(|line| line == format!(r#"alertmanager_alerts{{state="active"}} {count}"#)),
-            "{body}"
-        );
+        let expected = format!(r#"alertmanager_alerts{{state="active"}} {count}"#);
+        assert!(body.lines().any(|line| line == expected), "{body}");
     };
     let first = silence(&server).await;
     active_count(2).await;
@@ -336,11 +325,7 @@ async fn restart_keeps_notification_deduplication_and_silences() {
 
     server.stop().await;
     server.start().await;
-    let persisted: Value = expect_status(server.get(&format!("{SILENCE}/{id}")), StatusCode::OK)
-        .await
-        .json()
-        .await
-        .unwrap();
+    let persisted = get_json(&server, &format!("{SILENCE}/{id}")).await;
     assert_eq!(persisted["id"], id);
     assert_eq!(persisted["team"], "test");
     assert_eq!(persisted["selector"], "labels.instance == 'muted'");
@@ -616,13 +601,7 @@ route:
     }
     server.start().await;
     server.ingest(&[alert("both"), alert("unmatched")]).await;
-    let get = async |path: &str| {
-        expect_status(server.get(path), StatusCode::OK)
-            .await
-            .json::<Value>()
-            .await
-            .unwrap()
-    };
+    let get = |path| get_json(&server, path);
     assert_eq!(
         get("/api/v2/receivers").await,
         json!([{"name":"audit"},{"name":"slack"}])

@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::config::Scope;
 use crate::pipeline::App;
 use crate::silences::{SilenceError, SilenceInput, SilenceState, state};
 use crate::store::Silence;
@@ -57,7 +58,7 @@ pub(super) async fn set(
     let body = read_json_body(request).await?;
     let (input, expected) = SilenceRequest::parse(&body)?;
     if input.id.is_none()
-        && let crate::config::Scope::Team(id) = &input.team
+        && let Scope::Team(id) = &input.team
         && !app.incoming_config().await.teams.contains_key(id)
     {
         return Err(ApiError::bad_request(format!("team: unknown team {id}")));
@@ -118,7 +119,7 @@ pub(super) async fn list(
         .silences()
         .list()
         .into_iter()
-        .filter(|silence| team.matches(silence.team.team()))
+        .filter(|silence| team.matches(silence.team.team_id()))
         .filter_map(|silence| {
             let order = match state(&silence, now) {
                 SilenceState::Active if active => ListOrder::Active(silence.ends_at),

@@ -80,11 +80,15 @@ impl<'a> Evaluation<'a> {
     ) -> Vec<Uuid> {
         let mut ids = Vec::new();
         for team in teams {
-            let matches = self.silences.matches(&team, labels);
-            if matches.is_empty() {
-                return Vec::new();
+            let matched = self.silences.matches(&team, labels);
+            if matched.is_empty() {
+                return matched;
             }
-            ids.extend(matches);
+            if ids.is_empty() {
+                ids = matched;
+            } else {
+                ids.extend(matched);
+            }
         }
         ids.sort_unstable();
         ids

@@ -29,7 +29,7 @@ pub(super) struct TeamCache {
     pub(super) alerts: Arc<MatchesByAlert>,
 }
 
-pub(super) struct CompiledSilence {
+struct CompiledSilence {
     record: Arc<Silence>,
     selector: Option<Arc<Selector>>,
 }

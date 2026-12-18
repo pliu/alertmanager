@@ -44,7 +44,7 @@ impl State {
 }
 
 #[tokio::test]
-async fn older_and_duplicate_silences_do_not_change_revision() {
+async fn stale_and_cross_team_silence_writes_do_not_change_revision() {
     let store = Store::in_memory();
     let latest = silence(1, "current", NOW + TimeDelta::milliseconds(1));
     assert!(
@@ -53,7 +53,9 @@ async fn older_and_duplicate_silences_do_not_change_revision() {
             .await
             .unwrap()
     );
-    for update in [silence(1, "old", NOW), latest.clone()] {
+    let mut reassigned = silence(1, "current", NOW + TimeDelta::seconds(1));
+    reassigned.team = "payments".parse().unwrap();
+    for update in [silence(1, "old", NOW), latest.clone(), reassigned] {
         assert!(
             !store
                 .commit_silence(store.silence(latest.id), update, NOW)

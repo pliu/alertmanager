@@ -230,8 +230,11 @@ impl SilenceStore for Store {
             .update(move |store, database| {
                 let current = store.state.read().unwrap().silences.get(&new.id).cloned();
                 if current != previous
-                    || current
-                        .is_some_and(|old| old.ends_at <= now || new.updated_at <= old.updated_at)
+                    || current.is_some_and(|old| {
+                        old.team != new.team
+                            || old.ends_at <= now
+                            || new.updated_at <= old.updated_at
+                    })
                 {
                     return Ok(false);
                 }

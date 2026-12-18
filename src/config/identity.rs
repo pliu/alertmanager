@@ -48,7 +48,7 @@ impl TeamFilter {
     pub fn matches(&self, owner: Option<&TeamId>) -> bool {
         match self {
             Self::All => true,
-            Self::Only(scope) => scope.team() == owner,
+            Self::Only(scope) => scope.team_id() == owner,
         }
     }
 }
@@ -65,7 +65,7 @@ impl Scope {
         team.cloned().map_or(Self::Shared, Self::Team)
     }
 
-    pub(crate) fn team(&self) -> Option<&TeamId> {
+    pub(crate) fn team_id(&self) -> Option<&TeamId> {
         match self {
             Self::Shared => None,
             Self::Team(id) => Some(id),

@@ -97,9 +97,10 @@ async fn scrape(State(app): State<Arc<App>>) -> Response {
         let Some(matches) = firing.matches_by_alert.get(&alert.labels.fingerprint()) else {
             continue;
         };
-        let suppressed = matches
-            .teams()
-            .all(|(team, _)| evaluation.suppressed(&alert.labels, &team));
+        let suppressed = evaluation.inhibited_by(&alert.labels).is_some()
+            || !evaluation
+                .silenced_by(&alert.labels, matches.teams().map(|(team, _)| team))
+                .is_empty();
         alerts[usize::from(suppressed)] += 1;
     }
     let mut silences = std::collections::BTreeMap::new();

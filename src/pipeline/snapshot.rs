@@ -22,16 +22,18 @@ impl App {
             .await
     }
 
+    fn routed_alerts(&self, pipeline: &Pipeline, now: DateTime<Utc>) -> Routed<Arc<Alert>> {
+        let items = self.alerts().firing(now);
+        let matches_by_alert = pipeline.dispatcher.matches_for(items.iter());
+        Routed {
+            items,
+            matches_by_alert,
+        }
+    }
+
     pub(crate) async fn alert_snapshot(&self) -> (Routed<Arc<Alert>>, Evaluation<'_>) {
-        self.snapshot(|pipeline, now| {
-            let items = self.alerts().firing(now);
-            let matches_by_alert = pipeline.dispatcher.matches_for(items.iter());
-            Routed {
-                items,
-                matches_by_alert,
-            }
-        })
-        .await
+        self.snapshot(|pipeline, now| self.routed_alerts(pipeline, now))
+            .await
     }
 
     pub(crate) async fn group_snapshot(
@@ -52,18 +54,8 @@ impl App {
     }
 
     pub(crate) async fn metrics_snapshot(&self) -> ((Routed<Arc<Alert>>, usize), Evaluation<'_>) {
-        self.snapshot(|pipeline, now| {
-            let items = self.alerts().firing(now);
-            let matches_by_alert = pipeline.dispatcher.matches_for(items.iter());
-            (
-                Routed {
-                    items,
-                    matches_by_alert,
-                },
-                pipeline.group_count(),
-            )
-        })
-        .await
+        self.snapshot(|pipeline, now| (self.routed_alerts(pipeline, now), pipeline.group_count()))
+            .await
     }
 
     // Pin route matches and inhibition alongside the alerts. GC can retire
