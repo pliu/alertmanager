@@ -1011,3 +1011,27 @@ async fn group_limit_rejects_new_groups_before_publishing_any_alerts() {
     assert_eq!(app.active_pipeline().await.groups().len(), 1);
     assert_eq!(app.alerts().firing(now()).len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn nullable_alert_fields_and_generated_times_round_trip() {
+    let (_, router) = setup(BASIC);
+    tokio::time::advance(Duration::from_micros(617)).await;
+    let labels = json!({"alertname":"A"});
+    let batch = json!([{"labels":labels, "annotations":null, "generatorURL":null}]);
+    let preview = dry_run(&router, batch.clone(), StatusCode::OK).await;
+    assert_eq!(preview.as_array().unwrap().len(), 1);
+    empty_ok(post(&router, batch.to_string()).await).await;
+    let alerts = get(&router, ALERTS, &[], StatusCode::OK).await;
+    assert_eq!(alerts[0]["annotations"], json!({}));
+    assert_eq!(alerts[0]["generatorURL"], "");
+    let start = &alerts[0]["startsAt"];
+    assert_eq!(start, NOW);
+    for (end, remaining) in [
+        (json!((now() - TimeDelta::milliseconds(1)).to_rfc3339()), 1),
+        (start.clone(), 0),
+    ] {
+        empty_ok(post(&router, json!([{"labels":labels,"endsAt":end}]).to_string()).await).await;
+        let alerts = get(&router, ALERTS, &[], StatusCode::OK).await;
+        assert_eq!(alerts.as_array().unwrap().len(), remaining);
+    }
+}

@@ -11,7 +11,7 @@ use crate::alerts::{Alert, LabelSet};
 use crate::config::Config;
 use crate::pipeline::App;
 use crate::suppression::{AlertState, Causes, Evaluation};
-use crate::time::{checked_add_rfc3339, rfc3339_millis};
+use crate::time::{checked_add_rfc3339, rfc3339_millis, truncate_to_millis};
 
 use super::error::ApiError;
 use super::query::AlertQuery;
@@ -69,6 +69,9 @@ impl AlertBatch {
     }
 
     fn validate(self, config: &Config, now: DateTime<Utc>, errors: &mut Vec<String>) -> Vec<Alert> {
+        // Defaults must round-trip through the same representation as explicit
+        // timestamps, including a resolution exactly at the displayed start.
+        let now = truncate_to_millis(now);
         let mut alerts = Vec::new();
         for (index, input) in self.0.into_iter().enumerate() {
             match input.and_then(|input| input.into_alert(config, now)) {

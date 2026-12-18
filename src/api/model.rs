@@ -6,14 +6,21 @@ use uuid::Uuid;
 
 pub use crate::dispatch::RouteError;
 
+fn null_default<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertRequest<T> {
     pub labels: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub annotations: BTreeMap<String, String>,
     #[serde(
         default,
+        deserialize_with = "null_default",
         rename = "generatorURL",
         skip_serializing_if = "String::is_empty"
     )]

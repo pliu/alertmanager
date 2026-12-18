@@ -33,7 +33,9 @@ impl Alert {
     }
 
     pub fn is_firing(&self, now: DateTime<Utc>) -> bool {
-        self.ends_at > now
+        // A backwards clock step cannot undo a resolution that was already
+        // explicit at registration. A new firing still creates a new revision.
+        self.ends_at > now && (self.revision == 0 || self.ends_at > self.updated_at)
     }
 }
 
@@ -250,6 +252,20 @@ mod tests {
         let boundary = store.put(alert("A", -20, -5, false), now());
         assert!(!boundary.is_firing(now()));
         assert_eq!(boundary.revision, live.revision + 1);
+    }
+
+    #[test]
+    fn clock_rollback_cannot_revive_an_explicit_resolution() {
+        let store = AlertStore::new();
+        let ended = store.put(alert("A", -30, 0, false), now());
+        let earlier = now() - TimeDelta::seconds(1);
+        assert!(!ended.is_firing(earlier));
+        assert!(store.firing(earlier).is_empty());
+        assert!(
+            store
+                .put(alert("A", -1, 10, false), earlier)
+                .is_firing(earlier)
+        );
     }
 
     #[test]
