@@ -65,6 +65,10 @@ impl<T: Borrow<Alert>> Lookups<T> {
 }
 
 impl Batch<Alert> {
+    pub(crate) fn has_resolutions(&self, now: DateTime<Utc>) -> bool {
+        self.0.iter().any(|(alert, _)| !alert.is_firing(now))
+    }
+
     pub(crate) fn store(self, mut put: impl FnMut(Alert) -> Arc<Alert>) -> Batch<Arc<Alert>> {
         let mut latest = BTreeMap::new();
         for (alert, matches) in self.0 {

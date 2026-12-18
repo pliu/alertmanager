@@ -1039,3 +1039,73 @@ route:
     );
     assert!(recorder.deliveries.try_recv().is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn pending_resolution_belongs_to_its_branch_across_refire_and_capacity_checks() {
+    for refire in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("am.yml");
+        std::fs::write(&file, "teams_dir: teams\nglobal: {max_groups: 2}\nroute: {name: fallback, group_by: [alertname], group_wait: 0s, group_interval: 1s}").unwrap();
+        let team = r#"route:
+  name: root
+  routes:
+    - {name: fast, selector: 'true', continue: true}
+    - {name: slow, selector: 'labels.alertname == "A"', group_interval: 30s}
+"#;
+        write_team(&file, team);
+        let now = Utc::now();
+        let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
+            32.try_into().unwrap(),
+        ));
+        let mut events = queue.subscribe();
+        let app = App::new(
+            file.clone(),
+            config::load(&file).unwrap(),
+            Arc::new(Store::in_memory()),
+            Arc::new(TokioClock::new(now)),
+            Url::parse(EXTERNAL_URL).unwrap(),
+            Duration::from_secs(3600),
+            queue,
+        )
+        .unwrap();
+        let live = firing_alert("A");
+        let mut ended = live.clone();
+        ended.ends_at = now;
+        app.ingest(vec![live.clone()]).await.unwrap();
+        for _ in 0..2 {
+            events.recv().await.unwrap();
+        }
+        let stop = team.replace("continue: true", "continue: false");
+        if !refire {
+            write_team(&file, &stop);
+            app.reload().await.unwrap();
+        }
+        app.ingest(vec![ended.clone()]).await.unwrap();
+        assert_eq!(events.recv().await.unwrap().node, "fast");
+        if refire {
+            write_team(&file, &stop);
+            app.reload().await.unwrap();
+            app.ingest(vec![live]).await.unwrap();
+            app.reload().await.unwrap();
+            assert_eq!(events.recv().await.unwrap().node, "fast");
+        } else {
+            app.ingest(vec![firing_alert("B")]).await.unwrap();
+            assert_eq!(events.recv().await.unwrap().node, "fast");
+            write_team(&file, team);
+            app.reload().await.unwrap();
+            assert!(
+                app.ingest(vec![ended.clone(), firing_alert("C")])
+                    .await
+                    .is_err()
+            );
+            app.ingest(vec![ended]).await.unwrap();
+        }
+        let event = tokio::time::timeout(Duration::from_secs(32), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.node, "slow");
+        assert_eq!(event.status, alertmanager::queue::Status::Resolved);
+        app.shutdown().await;
+    }
+}

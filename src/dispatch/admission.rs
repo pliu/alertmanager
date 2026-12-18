@@ -14,6 +14,7 @@ impl Dispatcher {
         batch: &mut Batch<Alert>,
         now: DateTime<Utc>,
         known: impl Fn(Fingerprint) -> bool,
+        owes: impl Fn(&str, Fingerprint) -> bool,
     ) {
         let live: HashSet<_> = batch
             .0
@@ -45,7 +46,7 @@ impl Dispatcher {
             }
             Arc::make_mut(matches)
                 .targets
-                .retain(|target| holds(target).is_some());
+                .retain(|target| holds(target).is_some() || owes(&target.key, fp));
             !matches.targets.is_empty()
         });
     }

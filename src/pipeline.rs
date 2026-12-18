@@ -52,6 +52,8 @@ pub enum IngestError {
     GroupLimit,
     #[error("route evaluation failed")]
     Routing,
+    #[error("notification history unavailable")]
+    History,
 }
 use IngestError::ShuttingDown;
 
@@ -240,9 +242,23 @@ impl App {
         let dispatcher = &pipeline.dispatcher;
         let limit = pipeline.config.global.max_groups;
         if !dispatcher.fits_group_limit(&batch, limit) {
-            dispatcher.filter_replays(&mut batch, now, |fp| {
-                self.alerts().known_resolution(fp, now)
-            });
+            if batch.has_resolutions(now) {
+                let store = self.store();
+                store.settle_notifications().await.map_err(|err| {
+                    tracing::error!(%err, "cannot check pending resolutions");
+                    IngestError::History
+                })?;
+                dispatcher.filter_replays(
+                    &mut batch,
+                    now,
+                    |fp| self.alerts().known_resolution(fp, now),
+                    |key, fp| {
+                        store
+                            .notification(&crate::store::NotificationKey::for_group(key.into()))
+                            .is_some_and(|entry| entry.knows(fp, now))
+                    },
+                );
+            }
             if !dispatcher.fits_group_limit(&batch, limit) {
                 return Err(IngestError::GroupLimit);
             }

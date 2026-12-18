@@ -4,11 +4,7 @@ use super::{
 };
 use crate::alerts::{Alert, Fingerprint};
 use chrono::{DateTime, Utc};
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 pub(crate) type Deadlines = BTreeMap<String, Schedule>;
@@ -18,7 +14,7 @@ pub(crate) struct Schedule {
     first: bool,
     interval: Duration,
     route_id: String,
-    members: HashSet<Fingerprint>,
+    members: Alerts,
 }
 
 impl Group {
@@ -28,7 +24,7 @@ impl Group {
             next: self.next_flush,
             interval: self.route.group_interval,
             route_id: self.route.id.clone(),
-            members: self.alerts.keys().copied().collect(),
+            members: self.alerts.clone(),
         }
     }
 
@@ -41,7 +37,7 @@ impl Group {
         self.alerts.retain(|fp, alert| {
             alert.revision > inherited_through
                 || alert.is_firing(now)
-                || saved.is_some_and(|d| d.members.contains(fp))
+                || saved.is_some_and(|d| d.members.contains_key(fp))
         });
         if self.alerts.is_empty() {
             return false;
@@ -84,42 +80,28 @@ impl Dispatcher {
         pending: &Deadlines,
         now: DateTime<Utc>,
     ) -> Batch<Arc<Alert>> {
-        let mut ended = BTreeMap::new();
         let mut batch = self
             .planner
-            .route(alerts.into_iter().filter_map(|(fp, alert)| {
-                if alert.is_firing(now) {
-                    Some(alert)
-                } else {
-                    ended.insert(fp, alert);
-                    None
-                }
-            }));
-        if ended.is_empty() {
-            return batch;
-        }
+            .route(alerts.into_values().filter(|a| a.is_firing(now)));
         let routes = self.planner.router.routes_by_id();
-        let mut owed = HashMap::<_, Vec<_>>::new();
+        // A newer firing on a different branch cannot supersede a pending
+        // resolution. Compare revisions only within the same target group.
         for (key, schedule) in pending {
             let Some(route) = routes.get(schedule.route_id.as_str()) else {
                 continue;
             };
-            for fp in &schedule.members {
-                let Some(alert) = ended.get(fp) else { continue };
+            for alert in schedule.members.values().filter(|a| !a.is_firing(now)) {
                 let target = Target::new(Arc::clone(route), &alert.labels);
                 if target.key == *key {
-                    owed.entry(*fp).or_default().push(target);
+                    batch.0.push((
+                        alert.clone(),
+                        Arc::new(Matches {
+                            targets: vec![target],
+                            receivers: Arc::default(),
+                        }),
+                    ));
                 }
             }
-        }
-        for (fp, targets) in owed {
-            batch.0.push((
-                ended[&fp].clone(),
-                Arc::new(Matches {
-                    targets,
-                    receivers: Arc::default(),
-                }),
-            ));
         }
         batch
     }
