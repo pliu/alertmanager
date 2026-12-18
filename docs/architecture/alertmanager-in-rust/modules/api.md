@@ -151,7 +151,7 @@ Request:
 
 A returned silence has the same fields plus `updatedAt` and `"status": {"state": "active"}`, where the state is `pending`, `active` or `expired`.
 
-`GET /silences` accepts `active`, `pending` and `expired`, all `true` by default. The original's `filter` compared matchers, which has no equivalent for CEL expressions, so a `filter` here gives 400. Order: active by earliest end, then pending by earliest start, then expired by latest end.
+`GET /silences` accepts `active`, `pending` and `expired`, all `true` by default. The `filter` parameter returns HTTP 400 on this endpoint. Order: active by earliest end, then pending by earliest start, then expired by latest end.
 
 ### Status
 
@@ -190,9 +190,7 @@ An error response has a JSON string as its body, as in the original, for example
 | 500 | The store failed; details are only logged |
 | 503 | Shutdown or routing worker failure |
 
-If a silence request contains `matchers`, the response is 400 and explains that `selector` is required, with an example. Other unknown fields in a silence request are also an error, so that typing mistakes are noticed.
-
-A filter that looks like an old matcher, such as `team="db"`, is not valid CEL and gives 400. The message adds a hint to use `labels.team == "db"`.
+Silence requests must contain one JSON object. Unknown fields, including `matchers`, return HTTP 400. Alert filters must be valid CEL expressions such as `labels.team == "db"`.
 
 ### Consistency and security
 

@@ -1,4 +1,4 @@
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use regex::Regex;
 use regex_syntax::hir::{Hir, Look};
@@ -149,15 +149,7 @@ fn compile_receiver(source: &str) -> Result<Regex, ApiError> {
 }
 
 fn compile_filter(source: &str, cache: &SelectorCache) -> Result<Arc<Selector>, ApiError> {
-    static LEGACY_MATCHER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*\{?\s*[a-zA-Z_][a-zA-Z0-9_]*\s*(?:=~|!~|!=|=)[^=]")
-            .expect("valid matcher pattern")
-    });
-    cache.compile(source).map_err(|error| {
-        let mut message = format!("filter: {error}");
-        if LEGACY_MATCHER.is_match(source) {
-            message.push_str(r#". Use a CEL selector such as labels.team == "db""#);
-        }
-        ApiError::bad_request(message)
-    })
+    cache
+        .compile(source)
+        .map_err(|error| ApiError::bad_request(format!("filter: {error}")))
 }

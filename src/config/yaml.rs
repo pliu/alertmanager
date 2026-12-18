@@ -193,7 +193,11 @@ fn check_value(node: &Node<'_>, shape: Shape, problems: &mut Vec<Problem>) -> bo
                     };
                     valid &= check_value(&child, field_shape, problems);
                 } else {
-                    let message = unknown_field(shape, node.path.is_empty(), key);
+                    let message = if node.path.is_empty() && key == "templates" {
+                        "not supported"
+                    } else {
+                        "unknown key"
+                    };
                     // With no space after a colon, YAML can read a field and its value as one key.
                     let path = if is_plain_key(key) {
                         node.field(key)
@@ -223,30 +227,6 @@ fn check_value(node: &Node<'_>, shape: Shape, problems: &mut Vec<Problem>) -> bo
         _ => {}
     }
     valid
-}
-
-fn unknown_field(shape: Shape, root: bool, key: &str) -> &'static str {
-    if matches!(shape, Route) && matches!(key, "match" | "match_re" | "matchers") {
-        return r#"legacy matchers are unsupported. Use a CEL selector such as labels.team == "db""#;
-    }
-    if matches!(shape, InhibitRule)
-        && matches!(
-            key,
-            "source_match"
-                | "source_match_re"
-                | "source_matchers"
-                | "target_match"
-                | "target_match_re"
-                | "target_matchers"
-                | "equal"
-        )
-    {
-        return "legacy matchers are unsupported. Use a CEL selector such as source.labels.team == target.labels.team";
-    }
-    if root && key == "templates" {
-        return "not supported";
-    }
-    "unknown key"
 }
 
 pub(super) struct Node<'a> {

@@ -130,10 +130,7 @@ General and team files use separate schemas for field validation and YAML error 
 - `group_by` with `...` together with other names, or with a duplicate
 - `group_interval`, `repeat_interval` or `resolve_timeout` of zero (`group_wait` may be zero)
 
-These keys of the original get their own message, with a short example of the CEL form:
-
-- in routes: `match`, `match_re`, `matchers`
-- in inhibition rules: `source_match`, `source_match_re`, `source_matchers`, the same three for `target`, and `equal`
+Route and inhibition rules use CEL selectors. Matcher keys such as `matchers` and `source_match` are unknown fields. See the [selector examples](selector.md).
 
 Top-level `receivers`, singular `receiver` references and inline integration blocks are unsupported.
 

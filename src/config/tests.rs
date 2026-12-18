@@ -472,7 +472,7 @@ time_intervals:
 }
 
 #[test]
-fn reports_legacy_and_unsupported_keys_with_specific_messages() {
+fn rejects_matcher_keys_as_unknown_fields() {
     let error = errors(
         r#"
 templates: [old.tmpl]
@@ -492,19 +492,12 @@ inhibit_rules:
     );
     assert_eq!(error.problems.len(), 12);
     for problem in &error.problems {
-        if problem.path.starts_with("route.") {
-            assert!(problem.message.contains(r#"labels.team == "db""#));
-        } else if problem.path.starts_with("inhibit_rules") {
-            assert!(
-                problem
-                    .message
-                    .contains("source.labels.team == target.labels.team")
-            );
-        } else if problem.path == "other" {
-            assert_eq!(problem.message, "unknown key");
+        let expected = if problem.path == "templates" {
+            "not supported"
         } else {
-            assert!(problem.message.contains("not supported"));
-        }
+            "unknown key"
+        };
+        assert_eq!(problem.message, expected, "{}", problem.path);
     }
 }
 

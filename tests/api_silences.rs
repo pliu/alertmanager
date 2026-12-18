@@ -266,12 +266,6 @@ async fn rejects_invalid_silence_requests_with_specific_messages() {
         .await;
         let message = result.as_str().unwrap();
         assert!(message.contains(field), "{message}");
-        if field == "matchers" {
-            assert!(
-                message.contains(r#""selector":"labels.cluster == \"a\"""#),
-                "{message}"
-            );
-        }
     }
 
     for (field, value, reason) in [
@@ -348,19 +342,27 @@ async fn rejects_invalid_paths_queries_and_missing_silences() {
             StatusCode::BAD_REQUEST,
         )
         .await;
-        assert_eq!(
-            result,
-            json!("filter: matcher comparisons are unavailable for CEL silence selectors")
-        );
+        assert_eq!(result, json!("filter: unsupported for silences"));
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn rejects_malformed_json_wrong_media_types_and_oversized_bodies() {
     let router = setup(Arc::new(Store::in_memory()));
+    let trailing = format!("{} {{}}", input(END));
+    let array = json!([null, null, SELECTOR, null, END, "operator", "test"]).to_string();
     for (content_type, body, status) in [
         (Some("application/json"), "{", StatusCode::BAD_REQUEST),
-        (Some("application/json"), "[]", StatusCode::BAD_REQUEST),
+        (
+            Some("application/json"),
+            array.as_str(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some("application/json"),
+            trailing.as_str(),
+            StatusCode::BAD_REQUEST,
+        ),
         (None, "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE),
         (
             Some("application/other+json"),
@@ -368,7 +370,14 @@ async fn rejects_malformed_json_wrong_media_types_and_oversized_bodies() {
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
         ),
     ] {
-        let response = request(&router, Method::POST, SILENCES, content_type, body).await;
+        let response = request(
+            &router,
+            Method::POST,
+            SILENCES,
+            content_type,
+            body.to_owned(),
+        )
+        .await;
         assert!(decode(response, status).await.is_string());
     }
     let response = request(

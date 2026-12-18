@@ -902,6 +902,7 @@ async fn invalid_queries_and_http_errors_use_json_strings() {
     for path in [ALERTS, GROUPS] {
         for (param, value) in [
             ("filter", "labels."),
+            ("filter", r#"team="db""#),
             ("receiver", "["),
             ("receiver", "db)|(?:other"),
             ("active", "maybe"),
@@ -911,14 +912,6 @@ async fn invalid_queries_and_http_errors_use_json_strings() {
             let error = get(&router, path, &[(param, value)], StatusCode::BAD_REQUEST).await;
             assert!(error.as_str().unwrap().starts_with(param), "{error}");
         }
-        let error = get(
-            &router,
-            path,
-            &[("filter", r#"team="db""#)],
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-        assert!(error.as_str().unwrap().contains(r#"labels.team == "db""#));
     }
     assert!(
         get(&router, GROUPS, &[("muted", "no")], StatusCode::BAD_REQUEST)

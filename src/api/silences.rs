@@ -1,5 +1,4 @@
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -7,7 +6,6 @@ use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
-use serde_json::value::RawValue;
 use uuid::Uuid;
 
 use crate::pipeline::App;
@@ -23,18 +21,15 @@ use super::model::{SilenceRequest, SilenceResult, SilenceStatus, SilenceView};
 
 impl SilenceRequest<Timestamp> {
     fn parse(body: &[u8]) -> Result<(SilenceInput, Option<DateTime<Utc>>), ApiError> {
-        // Check the raw fields first so a legacy request gets the selector hint
-        // even when required fields are missing or a selector is already present.
-        let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(body)
-            .map_err(|error| ApiError::bad_request(format!("invalid silence: {error}")))?;
-        if fields.contains_key("matchers") {
-            return Err(ApiError::bad_request(
-                r#"matchers is unsupported. A CEL selector is required, for example {"selector":"labels.cluster == \"a\""}"#,
-            ));
+        // Serde also accepts positional arrays for structs. Require one JSON object.
+        if body.trim_ascii_start().first() != Some(&b'{') {
+            return Err(ApiError::bad_request("invalid silence: expected an object"));
         }
-        let input: Self =
-            serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(body))
-                .map_err(|error| ApiError::bad_request(format!("invalid silence: {error}")))?;
+        let mut json = serde_json::Deserializer::from_slice(body);
+        let input: Self = serde_path_to_error::deserialize(&mut json)
+            .map_err(|error| ApiError::bad_request(format!("invalid silence: {error}")))?;
+        json.end()
+            .map_err(|error| ApiError::bad_request(format!("invalid silence: {error}")))?;
         Ok((
             SilenceInput {
                 id: input
@@ -104,9 +99,7 @@ pub(super) async fn list(
             "pending" => pending = parse_bool(&name, &value)?,
             "expired" => expired = parse_bool(&name, &value)?,
             "filter" => {
-                return Err(ApiError::bad_request(
-                    "filter: matcher comparisons are unavailable for CEL silence selectors",
-                ));
+                return Err(ApiError::bad_request("filter: unsupported for silences"));
             }
             _ => {}
         }
