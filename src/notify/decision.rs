@@ -12,11 +12,11 @@ pub enum Decision {
     Skip,
     /// Nothing to send, but the recorded firing set needs updating.
     RecordOnly {
-        firing: BTreeSet<Fingerprint>,
+        retained: BTreeSet<Fingerprint>,
     },
     Send {
         alerts: Vec<Arc<Alert>>,
-        firing: BTreeSet<Fingerprint>,
+        published: BTreeSet<Fingerprint>,
     },
 }
 
@@ -75,18 +75,18 @@ pub fn decide(input: DecideInput<'_>) -> Decision {
                     .is_ok_and(|elapsed| elapsed >= input.repeat_interval)
             }))
     {
-        let firing = input
+        let published = input
             .firing
             .iter()
             .map(|alert| alert.labels.fingerprint())
             .collect();
         let mut alerts = input.firing.to_vec();
         alerts.extend(reported);
-        return Decision::Send { alerts, firing };
+        return Decision::Send { alerts, published };
     }
 
     match input.retirement() {
-        Some(firing) => Decision::RecordOnly { firing },
+        Some(retained) => Decision::RecordOnly { retained },
         None => Decision::Skip,
     }
 }

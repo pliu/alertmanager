@@ -5,7 +5,7 @@ mod snapshot;
 use std::{sync::Arc, time::Duration};
 
 use crate::{
-    alerts::Alert,
+    alerts::{Alert, Fingerprint},
     dispatch::{Flush, FlushError, Flusher},
     notification_event::Notification,
     silences::Silences,
@@ -32,6 +32,7 @@ struct FlushAlerts {
     firing: Vec<Arc<Alert>>,
     resolved: Vec<Arc<Alert>>,
     muted_resolved: Vec<Arc<Alert>>,
+    muted_firing: Vec<Fingerprint>,
 }
 
 fn normalize_external_url(url: &Url) -> String {
@@ -65,26 +66,22 @@ impl Notifier {
     async fn classify(&self, flush: &Flush) -> FlushAlerts {
         let mut classified = FlushAlerts::default();
         let time_muted = !flush.route.muted_by_time(flush.now).is_empty();
-        if time_muted {
-            classified.muted_resolved.extend(
-                flush
-                    .alerts
-                    .iter()
-                    .filter(|a| !a.is_firing(flush.now))
-                    .cloned(),
-            );
-            return classified;
-        }
-        let evaluation = Evaluation::new(&self.silences, flush.now, flush.sources.clone()).await;
+        let evaluation = if time_muted {
+            None
+        } else {
+            Some(Evaluation::new(&self.silences, flush.now, flush.sources.clone()).await)
+        };
         let team = flush.route.scope();
         for batch in flush.alerts.chunks(64) {
             for alert in batch {
-                let muted = evaluation.suppressed(&alert.labels, &team);
+                let muted = evaluation
+                    .as_ref()
+                    .is_none_or(|e| e.suppressed(&alert.labels, &team));
                 match (alert.is_firing(flush.now), muted) {
                     (true, false) => classified.firing.push(alert.clone()),
                     (false, false) => classified.resolved.push(alert.clone()),
                     (false, true) => classified.muted_resolved.push(alert.clone()),
-                    (true, true) => {}
+                    (true, true) => classified.muted_firing.push(alert.labels.fingerprint()),
                 }
             }
             if batch.len() == 64 {
@@ -130,19 +127,22 @@ impl Notifier {
         }
         let (update, event) = match action {
             Decision::Skip => return Ok(skipped),
-            Decision::RecordOnly { firing } => (
+            Decision::RecordOnly { retained } => (
                 Update::record_only(
                     flush,
                     entry
                         .as_deref()
                         .expect("record-only decisions require history"),
-                    firing,
+                    retained,
                 ),
                 None,
             ),
-            Decision::Send { alerts, firing } => (
-                Update::sent(flush, entry.as_deref(), firing),
-                Some(Notification::snapshot(flush, &alerts, &self.external_url)),
+            Decision::Send {
+                alerts: outgoing,
+                published,
+            } => (
+                Update::sent(flush, entry.as_deref(), published, &alerts.muted_firing),
+                Some(Notification::snapshot(flush, &outgoing, &self.external_url)),
             ),
         };
         let next = update.entry(

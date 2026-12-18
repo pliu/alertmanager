@@ -76,7 +76,11 @@ fn sent(
     expected_alerts: &[Arc<Alert>],
     expected_firing: &[Arc<Alert>],
 ) -> BTreeSet<Fingerprint> {
-    let Decision::Send { alerts, firing } = decision else {
+    let Decision::Send {
+        alerts,
+        published: firing,
+    } = decision
+    else {
         panic!("expected Send, got {decision:?}");
     };
     assert_eq!(alerts.len(), expected_alerts.len());
@@ -167,7 +171,7 @@ fn records_resolutions_without_sending_when_muted() {
     );
 
     let expected = fingerprints(&[unmuted[0].clone(), still_firing[0].clone()]);
-    let Decision::RecordOnly { firing } = run(Some(&log), &[], &[], &muted, 25) else {
+    let Decision::RecordOnly { retained: firing } = run(Some(&log), &[], &[], &muted, 25) else {
         panic!("expected RecordOnly");
     };
     assert_eq!(firing, expected);
@@ -244,7 +248,7 @@ fn unreplayed_members_keep_their_original_deadlines() {
     assert_eq!(retired.unseen_until_ms[&fp], at(3600).timestamp_millis());
     for time in [10, 3500] {
         let flush = flush(vec![a.clone()], at(time));
-        let sent = Update::sent(&flush, Some(&previous), fingerprints(&flush.alerts));
+        let sent = Update::sent(&flush, Some(&previous), fingerprints(&flush.alerts), &[]);
         previous.firing = sent.firing;
         previous.unseen_until_ms = sent.unseen_until_ms;
         previous.expires_at = at(time + 3600);
@@ -253,7 +257,7 @@ fn unreplayed_members_keep_their_original_deadlines() {
         assert!(!previous.knows(fp, at(3600)));
     }
     let flush = flush(vec![a], at(3600));
-    let sent = Update::sent(&flush, Some(&previous), fingerprints(&flush.alerts));
+    let sent = Update::sent(&flush, Some(&previous), fingerprints(&flush.alerts), &[]);
     assert!(sent.unseen_until_ms.is_empty());
     assert!(!sent.firing.contains(&fp));
 }
@@ -447,7 +451,12 @@ fn a_sibling_publication_does_not_forget_muted_firings() {
     let hidden = alert("never-published", 0, 10);
     let old = entry(fingerprints(std::slice::from_ref(&a)), at(0));
     let group = flush(vec![a.clone(), b.clone(), hidden.clone()], at(5));
-    let update = Update::sent(&group, Some(&old), fingerprints(std::slice::from_ref(&b)));
+    let update = Update::sent(
+        &group,
+        Some(&old),
+        fingerprints(std::slice::from_ref(&b)),
+        &[a.labels.fingerprint(), hidden.labels.fingerprint()],
+    );
     let saved = update.entry(old.group_key.clone(), Some(&old), at(5), at(5), REPEAT);
     assert!(matches!(
         run(Some(&saved), std::slice::from_ref(&a), &[], &[], 6),
@@ -468,8 +477,12 @@ fn shorter_intervals_preserve_unseen_member_deadline() {
     let original = entry(fingerprints(&[a.clone(), b]), at(0));
     let observed = a.labels.fingerprint();
     let partial = flush(vec![a], at(10));
-    let update =
-        super::history::Update::sent(&partial, Some(&original), fingerprints(&partial.alerts));
+    let update = super::history::Update::sent(
+        &partial,
+        Some(&original),
+        fingerprints(&partial.alerts),
+        &[],
+    );
     let persisted = update.entry(
         original.group_key.clone(),
         Some(&original),

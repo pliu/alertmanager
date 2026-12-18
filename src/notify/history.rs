@@ -80,7 +80,7 @@ pub(super) fn transition(
         && old.needs_renewal(flush)
     {
         return Decision::RecordOnly {
-            firing: old.valid_members(flush.now),
+            retained: old.valid_members(flush.now),
         };
     }
     action
@@ -97,10 +97,11 @@ impl Update {
     pub fn sent(
         flush: &Flush,
         old: Option<&NotificationEntry>,
-        firing: BTreeSet<Fingerprint>,
+        published: BTreeSet<Fingerprint>,
+        muted_firing: &[Fingerprint],
     ) -> Self {
         let mut update = Self {
-            firing,
+            firing: published,
             muted: BTreeSet::new(),
             unseen_until_ms: BTreeMap::new(),
             notified_at: flush.now,
@@ -108,12 +109,8 @@ impl Update {
         if let Some(old) = old {
             // A previously published firing can be absent from this event
             // while still needing a resolution. Never mark a new muted member.
-            for alert in &flush.alerts {
-                let fp = alert.labels.fingerprint();
-                if alert.is_firing(flush.now)
-                    && !update.firing.contains(&fp)
-                    && old.knows(fp, flush.now)
-                {
+            for &fp in muted_firing {
+                if old.knows(fp, flush.now) {
                     update.muted.insert(fp);
                     update.firing.insert(fp);
                 }
