@@ -909,10 +909,19 @@ route: {name: fallback, receivers: {shared/db: target}}
 async fn invalid_queries_and_http_errors_use_json_strings() {
     let (app, router) = setup(BASIC);
     for path in [ALERTS, GROUPS] {
+        let error = get(
+            &router,
+            path,
+            &[("receiver", ""), ("receiver", "db")],
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error, "receiver: expected a single value");
         for (param, value) in [
             ("filter", "labels."),
             ("filter", r#"team="db""#),
             ("receiver", "["),
+            ("receiver", &"x".repeat(4097)),
             ("receiver", "db)|(?:other"),
             ("active", "maybe"),
             ("silenced", ""),

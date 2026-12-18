@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { alertsPath, visibleGroups, watchApiResource } from "../../ui/api.js";
+import { requestApi, saveSilence, alertsPath, visibleGroups, watchApiResource } from "../../ui/api.js";
 
 const unreachable = "Cannot reach the server. Retrying automatically.";
 const settle = () => new Promise(setImmediate);
@@ -170,4 +170,15 @@ test("either suppression filter includes dual-suppressed alerts", () => {
     const groups = visibleGroups([{ alerts }, { alerts: [alerts[silenced ? 2 : 1]] }], options);
     assert.deepEqual(groups.map(g => g.alerts.map(a => a.id)), [[0, silenced ? 1 : 2, 3]]);
   }
+});
+
+test("silence writes reject redirects and require confirmation of the saved ID", async t => {
+  const id = "cefe6bb4-199a-4fd9-a4d8-62268b797d88";
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({}));
+  assert.ok((await saveSilence({})).error);
+  await requestApi("silence/" + id, { method: "DELETE" });
+  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[1].redirect), ["error", "error"]);
+  fetch.mock.mockImplementation(async () => Response.json({ silenceID: id }));
+  assert.ok((await saveSilence({ id: "different" })).error);
+  assert.equal((await saveSilence({})).data.silenceID, id);
 });

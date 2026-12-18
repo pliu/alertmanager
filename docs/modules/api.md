@@ -124,7 +124,7 @@ Clients can track group expansion across refreshes using `groupKey`. A group is 
 | `filter` | alerts, groups | CEL selector; repeated ones must all match |
 | `node` | groups | Exact node name or qualified `team/name`. Omit or leave empty for all nodes |
 | `team` | alerts, groups, silences, routes, status | Exact routing team ID, `shared` for general fallback, omitted or empty for all teams. Repeating `team` returns HTTP 400 with the JSON string `"team: expected a single value"` |
-| `receiver` | alerts, groups | Regular expression for a whole receiver map key, such as `slack`. Omit or leave empty to disable this filter |
+| `receiver` | alerts, groups | One regular expression for a whole receiver map key, such as `slack`. Limited to 4096 bytes of input and 1 MiB of compiled size. Omit or leave empty to disable this filter |
 | `active`, `silenced`, `inhibited` | alerts, groups | `false` leaves out alerts in that condition; default `true` |
 | `muted` | groups | `false` leaves out groups whose alerts are all suppressed; default `true` |
 

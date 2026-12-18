@@ -42,6 +42,7 @@ export async function requestApi(path, { method, body, signal } = {}) {
   try {
     const response = await fetch(`./api/v2/${path}`, {
       method,
+      redirect: method && method !== "GET" ? "error" : "follow",
       body: JSON.stringify(body),
       headers: body === undefined ? undefined : { "Content-Type": "application/json" },
       signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
@@ -52,6 +53,17 @@ export async function requestApi(path, { method, body, signal } = {}) {
   } catch {
     return { error: { message: "Cannot reach the server." } };
   }
+}
+
+export async function saveSilence(body, signal) {
+  const result = await requestApi("silences", { method: "POST", body, signal });
+  if (result.error) return result;
+  const id = result.data?.silenceID;
+  if (typeof id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ||
+      (body.id && id !== body.id)) {
+    return { error: { message: "Could not confirm the save. Check the silence list before retrying." } };
+  }
+  return result;
 }
 
 export function watchApiResource(path, setResult, clearOnNotFound = false) {

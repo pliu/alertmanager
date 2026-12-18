@@ -28,6 +28,7 @@ impl AlertQuery {
     ) -> Result<Self, ApiError> {
         let query = query.unwrap_or_default();
         let mut team = None;
+        let mut receiver = None;
         let mut params = Self {
             team: TeamFilter::All,
             node: None,
@@ -52,12 +53,9 @@ impl AlertQuery {
                     params.filters.push(selector);
                 }
                 "receiver" => {
-                    params.receiver = if value.is_empty() {
-                        None
-                    } else {
-                        let source = value.into_owned();
-                        Some(offload(move || compile_receiver(&source)).await?)
-                    };
+                    if receiver.replace(value).is_some() {
+                        return Err(ApiError::bad_request("receiver: expected a single value"));
+                    }
                 }
                 "active" => params.active = parse_bool(&name, &value)?,
                 "silenced" => params.silenced = parse_bool(&name, &value)?,
@@ -67,6 +65,10 @@ impl AlertQuery {
                 "node" if groups => params.node = (!value.is_empty()).then(|| value.into_owned()),
                 _ => {}
             }
+        }
+        if let Some(pattern) = receiver.filter(|p| !p.is_empty()) {
+            let source = pattern.into_owned();
+            params.receiver = Some(offload(move || compile_receiver(&source)).await?);
         }
         params.team = team.unwrap_or_default();
         Ok(params)
@@ -141,10 +143,17 @@ async fn offload<T: Send + 'static>(
 }
 
 fn compile_receiver(source: &str) -> Result<Regex, ApiError> {
+    if source.len() > 4096 {
+        return Err(ApiError::bad_request(
+            "receiver: maximum pattern length is 4096 bytes",
+        ));
+    }
     let pattern = regex_syntax::parse(source)
         .map_err(|error| ApiError::bad_request(format!("receiver: {error}")))?;
     let anchored = Hir::concat(vec![Hir::look(Look::Start), pattern, Hir::look(Look::End)]);
-    Regex::new(&anchored.to_string())
+    regex::RegexBuilder::new(&anchored.to_string())
+        .size_limit(1024 * 1024)
+        .build()
         .map_err(|error| ApiError::bad_request(format!("receiver: {error}")))
 }
 

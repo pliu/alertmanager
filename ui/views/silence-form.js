@@ -1,5 +1,5 @@
 import { html, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
-import { requestApi } from "../api.js";
+import { requestApi, saveSilence } from "../api.js";
 import { calculateEnd, formatDuration, parseDuration } from "../duration.js";
 import { TeamSelect } from "../components/team-select.js";
 import { apiTime } from "../time.js";
@@ -180,20 +180,16 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
     const controller = new AbortController();
     saveRequest.current = controller;
     setSaving(true);
-    const { data, error } = await requestApi("silences", {
-      method: "POST",
-      signal: controller.signal,
-      body: {
-        team,
-        id: silence?.id,
-        expectedUpdatedAt: silence?.updatedAt,
-        selector,
-        startsAt: startInput.wire,
-        endsAt: enteredEnd?.wire ?? new Date(end).toISOString(),
-        createdBy,
-        comment,
-      },
-    });
+    const { data, error } = await saveSilence({
+      team,
+      id: silence?.id,
+      expectedUpdatedAt: silence?.updatedAt,
+      selector,
+      startsAt: startInput.wire,
+      endsAt: enteredEnd?.wire ?? new Date(end).toISOString(),
+      createdBy,
+      comment,
+    }, controller.signal);
     if (controller.signal.aborted) return;
     saveRequest.current = null;
     setSaving(false);
