@@ -91,7 +91,7 @@ fn returned(id: Uuid, body: &Value, starts_at: &str, updated_at: &str, state: &s
 }
 
 #[tokio::test(start_paused = true)]
-async fn creates_updates_replaces_and_ends_a_silence() {
+async fn edits_preserve_identity_and_cannot_revive_an_expired_silence() {
     let router = setup(Arc::new(Store::in_memory()));
     let mut body = input(END);
     body["id"] = json!("");
@@ -115,31 +115,37 @@ async fn creates_updates_replaces_and_ends_a_silence() {
     );
 
     tokio::time::advance(Duration::from_secs(1)).await;
-    let replaced_at = "2026-01-01T10:00:02.000Z";
-    let mut old = body.clone();
-    old["endsAt"] = json!(replaced_at);
-    body["selector"] = json!(r#"labels.cluster == "b""#);
-    let new_id = set(&router, &body).await;
-    assert_ne!(new_id, id);
+    for (field, value) in [
+        ("selector", r#"labels.cluster == "b""#),
+        ("startsAt", END),
+        ("createdBy", "another"),
+    ] {
+        let mut invalid = body.clone();
+        invalid[field] = json!(value);
+        let error = decode(
+            post(&router, SILENCES, &invalid).await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert!(error.as_str().unwrap().contains(field));
+    }
     assert_eq!(
-        get(&router, &path, StatusCode::OK).await,
-        returned(id, &old, NOW, replaced_at, "expired")
-    );
-    let new_path = format!("{SILENCE}/{new_id}");
-    assert_eq!(
-        get(&router, &new_path, StatusCode::OK).await,
-        returned(new_id, &body, replaced_at, replaced_at, "active")
+        get(&router, SILENCES, StatusCode::OK).await,
+        json!([returned(id, &body, NOW, changed_at, "active")])
     );
 
-    tokio::time::advance(Duration::from_secs(1)).await;
-    let ended_at = "2026-01-01T10:00:03.000Z";
-    empty_ok(delete(&router, &new_path).await).await;
+    let ended_at = "2026-01-01T10:00:02.000Z";
+    empty_ok(delete(&router, &path).await).await;
+    assert_eq!(
+        post(&router, SILENCES, &body).await.status(),
+        StatusCode::CONFLICT
+    );
     body["endsAt"] = json!(ended_at);
-    let ended = returned(new_id, &body, replaced_at, ended_at, "expired");
-    assert_eq!(get(&router, &new_path, StatusCode::OK).await, ended);
+    let ended = returned(id, &body, NOW, ended_at, "expired");
+    assert_eq!(get(&router, &path, StatusCode::OK).await, ended);
     tokio::time::advance(Duration::from_secs(1)).await;
-    empty_ok(delete(&router, &new_path).await).await;
-    assert_eq!(get(&router, &new_path, StatusCode::OK).await, ended);
+    empty_ok(delete(&router, &path).await).await;
+    assert_eq!(get(&router, &path, StatusCode::OK).await, ended);
 }
 
 #[tokio::test(start_paused = true)]
@@ -180,7 +186,6 @@ async fn lists_two_silences_in_each_state_in_order_and_applies_state_filters() {
         assert!(
             store
                 .commit_silence(
-                    None,
                     None,
                     Silence {
                         id,
@@ -461,14 +466,13 @@ impl SilenceStore for FailingStore {
     async fn commit_silence(
         &self,
         previous: Option<Arc<Silence>>,
-        ended: Option<Silence>,
         new: Silence,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
         if self.fail.load(Ordering::Relaxed) {
             return Err(StoreError::Io("private store error details".into()));
         }
-        self.inner.commit_silence(previous, ended, new, now).await
+        self.inner.commit_silence(previous, new, now).await
     }
 }
 #[async_trait]

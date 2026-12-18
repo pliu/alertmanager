@@ -77,11 +77,10 @@ impl SilenceStore for GatedStore {
     async fn commit_silence(
         &self,
         previous: Option<Arc<Silence>>,
-        ended: Option<Silence>,
         new: Silence,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        self.store.commit_silence(previous, ended, new, now).await
+        self.store.commit_silence(previous, new, now).await
     }
 }
 #[async_trait::async_trait]

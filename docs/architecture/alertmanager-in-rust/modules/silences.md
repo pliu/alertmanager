@@ -74,15 +74,9 @@ Changes are serialized by an async lock, so that two concurrent changes cannot m
 
 Without an ID, a new silence gets a random version 4 UUID. A `starts_at` in the past is set to now.
 
-With an ID, the silence must exist, otherwise the result is `NotFound`. It is changed in place, with the same ID, if its selector text is the same and:
+Edits retain the ID, selector, start and creator. Only the comment and end time can change. An omitted start keeps the original time. Both active and pending silences follow these rules. Missing IDs return `NotFound`. Expired records and stale versions return `Conflict`.
 
-| State | Condition |
-|---|---|
-| Active | `starts_at` is the same or not given |
-| Pending | The new `starts_at` is not in the past, or not given. If not given, the old start is kept. |
-| Expired | Never |
-
-Otherwise the store creates a silence with a new ID and ends the previous unexpired silence atomically. The old record stays as history. The selector of a given ID therefore never changes.
+Create a separate silence for a different selector, start time or creator. Creating it leaves the old silence untouched. Expire the old one separately if it is no longer needed.
 
 `expire` sets `ends_at` to now. For a pending silence, it also sets `starts_at` to now. Expiring an expired silence succeeds and changes nothing.
 

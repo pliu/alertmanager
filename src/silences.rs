@@ -269,16 +269,29 @@ impl Inner {
             None => None,
         };
 
-        if let Some(expected) = expected {
-            let old = previous
-                .as_ref()
-                .ok_or_else(|| SilenceError::Invalid("expectedUpdatedAt requires an id".into()))?;
-            if truncate_to_millis(old.updated_at) != expected
-                || state(old, now) == SilenceState::Expired
-            {
-                return Err(SilenceError::Conflict);
+        let start = input.starts_at.map(truncate_to_millis);
+        let (id, starts_at) = match previous.as_deref() {
+            Some(old) => {
+                if old.ends_at <= now || expected.is_some_and(|t| t != old.updated_at) {
+                    return Err(SilenceError::Conflict);
+                }
+                if old.selector != input.selector
+                    || start.is_some_and(|t| t != old.starts_at)
+                    || old.created_by != input.created_by
+                {
+                    return Err(SilenceError::Invalid(
+                        "only endsAt and comment can change. Create a new silence to change selector, startsAt or createdBy".into()
+                    ));
+                }
+                (old.id, old.starts_at)
             }
-        }
+            None if expected.is_some() => {
+                return Err(SilenceError::Invalid(
+                    "expectedUpdatedAt requires an id".into(),
+                ));
+            }
+            None => (Uuid::new_v4(), start.unwrap_or(now).max(now)),
+        };
         validation?;
         if input.created_by.trim().is_empty() {
             return Err(SilenceError::Invalid("created_by must not be empty".into()));
@@ -287,20 +300,6 @@ impl Inner {
             return Err(SilenceError::Invalid("comment must not be empty".into()));
         }
 
-        let requested_start = input.starts_at.map(truncate_to_millis);
-        let in_place = previous.as_deref().filter(|old| {
-            old.selector == input.selector
-                && match state(old, now) {
-                    SilenceState::Active => requested_start
-                        .is_none_or(|start| start == truncate_to_millis(old.starts_at)),
-                    SilenceState::Pending => requested_start.is_none_or(|start| start >= now),
-                    SilenceState::Expired => false,
-                }
-        });
-        let (id, starts_at) = match in_place {
-            Some(old) => (old.id, requested_start.unwrap_or(old.starts_at)),
-            None => (Uuid::new_v4(), requested_start.unwrap_or(now).max(now)),
-        };
         let ends_at = truncate_to_millis(input.ends_at);
         rfc3339_millis::validate_year(&ends_at)
             .map_err(|error| SilenceError::Invalid(format!("ends_at: {error}")))?;
@@ -317,17 +316,11 @@ impl Inner {
             ends_at,
             created_by: input.created_by,
             comment: input.comment,
-            updated_at: next_updated_at(now, in_place.map(|old| old.updated_at)),
+            updated_at: next_updated_at(now, previous.as_ref().map(|old| old.updated_at)),
             expires_at: self.expires_at(ends_at)?,
         };
-        let previous = previous.filter(|old| state(old, now) != SilenceState::Expired);
-        let ended = previous
-            .as_ref()
-            .filter(|old| old.id != id)
-            .map(|old| self.expires_at(now).map(|expiry| old.ended(now, expiry)))
-            .transpose()?;
         let editing = previous.is_some();
-        if !self.store.commit_silence(previous, ended, new, now).await? {
+        if !self.store.commit_silence(previous, new, now).await? {
             if editing {
                 return Err(SilenceError::Conflict);
             }

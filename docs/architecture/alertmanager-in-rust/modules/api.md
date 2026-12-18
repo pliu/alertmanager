@@ -147,7 +147,7 @@ Request:
 }
 ```
 
-`startsAt` is optional, and an empty `id` counts as absent. The rules are in [silences](silences.md). The returned ID can differ from the one sent. To guard an edit, include `expectedUpdatedAt` copied from the original `updatedAt`. The server atomically checks the version and rejects expired records for guarded edits. Unguarded edits retain replacement behavior.
+`startsAt` is optional, and an empty `id` counts as absent. The rules are in [silences](silences.md). An edit keeps the ID. Only `endsAt` and `comment` may change. Resend the original `selector` and `createdBy`. If supplied, `startsAt` must match. A change to these fields returns HTTP 400. Editing an expired record returns HTTP 409. Include the prior `updatedAt` as `expectedUpdatedAt` to reject concurrent edits with HTTP 409.
 
 A returned silence has the same fields plus `updatedAt` and `"status": {"state": "active"}`, where the state is `pending`, `active` or `expired`.
 
@@ -183,7 +183,7 @@ An error response has a JSON string as its body, as in the original, for example
 |---|---|
 | 400 | Invalid JSON, parameter, selector, alert, silence or silence ID format |
 | 404 | No such silence or path |
-| 409 | A conditional edit refers to a changed or expired silence |
+| 409 | The silence has expired or the supplied version is stale |
 | 405 | Wrong method |
 | 413 | Body larger than 10 MiB |
 | 415 | `POST` without `Content-Type: application/json` |

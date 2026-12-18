@@ -212,9 +212,10 @@ export function SilenceForm({ silence, stale = false, selector: prefill = "", co
     <div class="page-heading"><h1>${silence ? "Edit silence" : "New silence"}</h1></div>
     ${stale && html`<p class="error" role="alert">This silence has changed or ended. Copy your draft before reloading or creating a new silence.</p>`}
     <form class="panel silence-form" ref=${form} noValidate onSubmit=${save}>
+      ${silence && html`<p>Only the end time and comment can change. Create a new silence for a different selector or start time.</p>`}
       <${Field} id="silence-selector" label="CEL selector"
         error=${fieldError("selector") || (preview.error?.status === 400 ? preview.error.message : null)}>
-        ${attributes => html`<textarea ...${attributes} rows="3" spellcheck=${false} required
+        ${attributes => html`<textarea ...${attributes} readOnly=${!!silence} rows="3" spellcheck=${false} required
           placeholder='labels.alertname == "InstanceDown"' value=${selector} onInput=${updateSelector}></textarea>`}
       </${Field}>
       <div class="selector-preview">
@@ -238,7 +239,7 @@ export function SilenceForm({ silence, stale = false, selector: prefill = "", co
       </div>
       <${Field} id="silence-start" label="Start (local time)" error=${fieldError("start")}
         hint="Use YYYY-MM-DD HH:MM. Seconds and milliseconds are optional.">
-        ${attributes => html`<input ...${attributes} type="text" required value=${timing.start}
+        ${attributes => html`<input ...${attributes} type="text" required readOnly=${!!silence} value=${timing.start}
           onInput=${event => changeTiming("start", event.currentTarget.value)} />`}
       </${Field}>
       <${Field} id="silence-duration" label="Duration" error=${fieldError("duration")} hint="For example, 2h or 1h30m.">
@@ -251,7 +252,7 @@ export function SilenceForm({ silence, stale = false, selector: prefill = "", co
           onInput=${event => changeTiming("end", event.currentTarget.value)} />`}
       </${Field}>
       <${Field} id="silence-creator" label="Creator" error=${fieldError("creator")}>
-        ${attributes => html`<input ...${attributes} type="text" required value=${createdBy}
+        ${attributes => html`<input ...${attributes} type="text" required readOnly=${!!silence} value=${createdBy}
           onInput=${event => setCreatedBy(event.currentTarget.value)} />`}
       </${Field}>
       <${Field} id="silence-comment" label="Comment" error=${fieldError("comment")}>

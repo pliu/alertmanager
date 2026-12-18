@@ -43,7 +43,7 @@ pub trait SilenceStore: Send + Sync {
     /// Increases whenever any silence changes or is purged.
     fn silence_revision(&self) -> u64;
     async fn expire_silence(&self, id: Uuid, now: DateTime<Utc>, expires_at: DateTime<Utc>) -> Result<bool, StoreError>;
-    async fn commit_silence(&self, previous: Option<Arc<Silence>>, ended: Option<Silence>, new: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
+    async fn commit_silence(&self, previous: Option<Arc<Silence>>, new: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
 }
 #[async_trait]
 pub trait NotificationLog: Send + Sync {
@@ -75,7 +75,7 @@ pub enum StoreError { StaleNotification, Locked, UnsupportedVersion(u32), Corrup
 
 ### Local updates
 
-A record replaces the stored one with the same ID or key if its `updated_at` is later. If the times are equal, the record whose JSON encoding is greater in byte order wins. Identical records change nothing.
+Silences use a single-record write. Creates require an unused ID. Edits require the same unexpired version and a later `updated_at`. Notification history uses a later timestamp or, on ties, the greater JSON encoding in byte order.
 
 Expiration by silence ID recovers any ambiguous write and checks the latest end time under the same writer lock. Even a successful no-op expiration checks recovered state.
 
@@ -103,6 +103,5 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 - An idle writer starts a notification transaction immediately. Under load it takes up to 128 waiting decisions and acknowledgements together. It checks each decision against recovered history and earlier accepted changes in the batch. A stale decision fails independently. Duplicate acknowledgements remove the matching group head at most once.
 - The writer uses immediate durability and two-phase commit for the entire batch. It publishes all accepted history and outbox changes under one cache write lock after commit. Cancelling a waiting request removes it from the queue. Once selected, the blocking worker finishes the transaction even if callers cancel.
 - `commit_silence` compares the previously read silence with the recovered version under the writer lock. A changed or expired version rejects the edit before either record is written.
-- When replacing a silence, `commit_silence` checks both records, commits them in one transaction and publishes the pair under one cache write lock. A failed comparison changes neither record.
 - If a commit returns an I/O error, the writer marks its handle for recovery and wakes the publisher. The next serialized operation reopens the database to resolve an ambiguous commit before proceeding. Surviving group heads keep their retry deadlines by event ID. Recovery errors reach every caller in the selected batch.
 - If another process has the file open, `open` returns `Locked`. Ordinary file access and read failures return `Io`. Malformed headers, truncated files and invalid records return `Corrupt`. An unknown version or unreadable record also prevents startup. The server never discards state by itself.

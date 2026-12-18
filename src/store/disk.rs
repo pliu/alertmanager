@@ -284,19 +284,13 @@ fn notification_key(key: &NotificationKey) -> Result<String, StoreError> {
     serde_json::to_string(&[&key.group_key, &key.receiver, &key.integration]).map_err(corrupt)
 }
 
-pub(super) fn write_silences(
-    database: &Database,
-    writes: &[(Silence, Vec<u8>)],
-) -> Result<(), StoreError> {
+pub(super) fn write_silence(database: &Database, silence: &Silence) -> Result<(), StoreError> {
+    let json = super::encode(silence)?;
     let tx = begin_write(database)?;
-    {
-        let mut table = tx.open_table(SILENCES).map_err(io_error)?;
-        for (silence, json) in writes {
-            table
-                .insert(silence.id.to_string().as_str(), json.as_slice())
-                .map_err(io_error)?;
-        }
-    }
+    tx.open_table(SILENCES)
+        .map_err(io_error)?
+        .insert(silence.id.to_string().as_str(), json.as_slice())
+        .map_err(io_error)?;
     tx.commit().map_err(io_error)
 }
 

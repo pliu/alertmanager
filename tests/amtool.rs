@@ -825,7 +825,7 @@ async fn reports_non_json_and_timeouts_and_handles_closed_output() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn update_reuses_exact_start_and_reports_replacement_id() {
+async fn update_preserves_exact_start_and_id() {
     const START: &str = "2026-05-04T12:00:00.123456+09:00";
     let url = serve(
         Router::new()
@@ -843,7 +843,7 @@ async fn update_reuses_exact_start_and_reports_replacement_id() {
                     "endsAt": "2099-02-01T00:00:00+00:00", "createdBy": "sam", "comment": "after",
                 });
                 if request == expected {
-                    (StatusCode::OK, Json(json!({"silenceID": "new-id"})))
+                    (StatusCode::OK, Json(json!({"silenceID": "old-id"})))
                 } else {
                     (StatusCode::BAD_REQUEST, Json(json!(format!("unexpected update: {request}"))))
                 }
@@ -864,8 +864,8 @@ async fn update_reuses_exact_start_and_reports_replacement_id() {
         ),
         0,
     );
-    assert_eq!(stdout(&result), "new-id\n");
-    assert!(stderr(&result).contains("old-id was replaced by new-id"));
+    assert_eq!(stdout(&result), "old-id\n");
+    assert!(result.stderr.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

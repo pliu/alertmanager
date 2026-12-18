@@ -117,6 +117,9 @@ async function check(page, base, root) {
   const list = async () => (await page.request.get(base + "/api/v2/silences")).json();
   const [{ id }] = await list();
   await page.goto(base + "/#/silences/" + id + "/edit");
+  for (const field of ["selector", "start", "creator"]) {
+    assert.equal(await page.locator("#silence-" + field).isEditable(), false);
+  }
   await page.fill("#silence-comment", "Unsaved draft");
   assert.equal((await page.request.delete(base + "/api/v2/silence/" + id)).status(), 200);
   await page.click('button[type="submit"]');

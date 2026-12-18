@@ -147,13 +147,9 @@ pub(super) async fn run(
                     comment,
                 })
                 .await?;
-            let result_id = result.id.as_str();
-            if result_id != silence.id.as_str() {
-                diagnostic(format_args!("silence {id} was replaced by {result_id}"));
-            }
             match output {
                 Output::Json => print_json(out, &result)?,
-                Output::Simple => writeln!(out, "{result_id}")?,
+                Output::Simple => writeln!(out, "{}", result.id)?,
             }
         }
         Silence::Expire { ids } => {

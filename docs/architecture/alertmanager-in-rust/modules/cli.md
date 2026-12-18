@@ -52,7 +52,7 @@ The server URL comes from `--url`, else the environment variable `ALERTMANAGER_U
 
 - `silence query` shows active silences. `--pending` and `--expired` add those. `--created-by` is applied by the tool and must match exactly. `--quiet` prints only IDs, for use with `silence expire`.
 - `silence add` prints the new ID. `--duration` (default `1h`) counts from the start time and cannot be used with `--end`. The author is `--author`, else the environment variable `USER`. If both are missing, this is a usage error.
-- `silence update` gets the silence, changes the given values and sends it back. `--duration` counts from now, or from the start of a pending silence. If the returned ID differs, a note says so. An expired silence cannot be updated, and the tool says to create a new one.
+- `silence update` gets the silence, changes the given values and sends it back. `--duration` counts from now, or from the start of a pending silence. The ID stays the same. An expired silence cannot be updated, and the tool says to create a new one.
 - `silence expire` handles all IDs, reports each failure, and exits with 1 if any failed.
 - Times are RFC 3339.
 

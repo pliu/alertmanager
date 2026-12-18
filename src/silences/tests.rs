@@ -171,86 +171,52 @@ async fn rejects_end_times_and_retention_expirations_outside_the_store_range() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn edits_and_replacements_follow_the_state_table() {
-    use SilenceState::{Active, Expired, Pending};
-
-    let cases = [
-        (Active, true, None, true, 0),
-        (Active, true, Some(start()), true, 0),
-        (Active, true, Some(at(20)), false, 20),
-        (Active, false, None, false, 10),
-        (Pending, true, None, true, 30),
-        (Pending, true, Some(at(10)), true, 10),
-        (Pending, true, Some(at(25)), true, 25),
-        (Pending, true, Some(at(5)), false, 10),
-        (Pending, false, None, false, 10),
-        (Expired, true, None, false, 10),
-    ];
-
-    for (old_state, same_selector, starts_at, same_id, expected_start) in cases {
+async fn active_and_pending_edits_keep_identity_and_only_change_end_and_comment() {
+    for starts_at in [None, Some(at(30))] {
         let (store, _, silences) = setup();
-        let old_id = silences
+        let id = silences
             .set(SilenceInput {
-                starts_at: (old_state == Pending).then(|| at(30)),
-                ends_at: if old_state == Expired { at(5) } else { at(120) },
+                starts_at,
                 ..input()
             })
             .await
             .unwrap();
-        let old = silences.get(old_id).unwrap();
+        let old = silences.get(id).unwrap();
         tokio::time::advance(Duration::from_secs(10)).await;
-        assert_eq!(state(&old, at(10)), old_state);
-
-        let selector = if same_selector {
-            input().selector
-        } else {
-            r#"labels.env == "dev""#.into()
+        let edit = SilenceInput {
+            id: Some(id),
+            ends_at: at(90),
+            comment: "changed".into(),
+            ..input()
         };
-        let id = silences
-            .set(SilenceInput {
-                id: Some(old_id),
-                starts_at,
-                selector: selector.clone(),
-                ends_at: at(90),
-                created_by: "another operator".into(),
-                comment: "extended".into(),
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(id == old_id, same_id, "{old_state:?}, {starts_at:?}");
-        assert_eq!(id.get_version(), Some(Version::Random));
-        let changed = silences.get(id).unwrap();
-        assert_eq!(changed.starts_at, at(expected_start));
-        assert_eq!(changed.ends_at, at(90));
-        assert_eq!(changed.selector, selector);
-        assert_eq!(changed.created_by, "another operator");
-        assert_eq!(changed.comment, "extended");
-        assert_eq!(changed.updated_at, at(10));
-        assert_eq!(changed.expires_at, at(3690));
-        let history = silences.get(old_id).unwrap();
-        if same_id {
-            assert_eq!(silences.list().len(), 1);
-            assert_eq!(store.silence_revision(), 2);
-        } else {
-            assert_eq!(silences.list().len(), 2);
-            assert_eq!(state(&history, at(10)), Expired);
-            if old_state == Expired {
-                assert_eq!(history, old);
-                assert_eq!(store.silence_revision(), 2);
-            } else {
-                assert_eq!(history.selector, old.selector);
-                if old_state == Pending {
-                    assert_eq!(history.starts_at, at(10));
-                } else {
-                    assert_eq!(history.starts_at, old.starts_at);
-                }
-                assert_eq!(history.ends_at, at(10));
-                assert_eq!(history.updated_at, at(10));
-                assert_eq!(history.expires_at, at(3610));
-                assert_eq!(store.silence_revision(), 3);
-            }
+        for invalid in [
+            SilenceInput {
+                starts_at: Some(at(20)),
+                ..edit.clone()
+            },
+            SilenceInput {
+                selector: "has(labels.env)".into(),
+                ..edit.clone()
+            },
+            SilenceInput {
+                created_by: "other".into(),
+                ..edit.clone()
+            },
+        ] {
+            assert!(matches!(
+                silences.set(invalid).await,
+                Err(SilenceError::Invalid(_))
+            ));
         }
+        assert_eq!(silences.list(), vec![old.clone()]);
+        assert_eq!(silences.set(edit).await.unwrap(), id);
+        let updated = silences.get(id).unwrap();
+        assert_eq!(updated.starts_at, old.starts_at);
+        assert_eq!(updated.ends_at, at(90));
+        assert_eq!(updated.comment, "changed");
+        assert_eq!(updated.updated_at, at(10));
+        assert_eq!(updated.expires_at, at(3690));
+        assert_eq!(store.silence_revision(), 2);
     }
 }
 
@@ -303,7 +269,7 @@ async fn writes_advance_updated_at_even_when_the_clock_is_behind() {
     record.updated_at = at(60);
     assert!(
         store
-            .commit_silence(None, None, record, at(0))
+            .commit_silence(store.silence(id), record, at(0))
             .await
             .unwrap()
     );
@@ -381,12 +347,7 @@ async fn cached_alerts_pick_up_store_edits_and_retain_only_existing_alerts() {
     let third = Uuid::new_v4();
     let mut committed = (*silences.get(first).unwrap()).clone();
     committed.id = third;
-    assert!(
-        store
-            .commit_silence(None, None, committed, at(0))
-            .await
-            .unwrap()
-    );
+    assert!(store.commit_silence(None, committed, at(0)).await.unwrap());
     let mut expected = [first, second, third];
     expected.sort_unstable();
     assert_eq!(silences.snapshot(at(0)).await.matches(&prod), expected);
@@ -437,7 +398,7 @@ async fn direct_extension_applies_to_an_alert_first_checked_after_the_old_end() 
     extended.updated_at = at(9);
     assert!(
         store
-            .commit_silence(None, None, extended, at(11))
+            .commit_silence(store.silence(id), extended, at(9))
             .await
             .unwrap()
     );
@@ -462,7 +423,7 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
     broken.selector = "labels.".into();
     assert!(
         store
-            .commit_silence(None, None, broken.clone(), at(0))
+            .commit_silence(None, broken.clone(), at(0))
             .await
             .unwrap()
     );
@@ -482,7 +443,7 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
     extended.expires_at = at(3780);
     assert!(
         store
-            .commit_silence(None, None, extended, at(61))
+            .commit_silence(store.silence(runtime_error), extended, at(61))
             .await
             .unwrap()
     );
@@ -490,7 +451,7 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
     broken.comment = "metadata changed".into();
     assert!(
         store
-            .commit_silence(None, None, broken.clone(), at(61))
+            .commit_silence(store.silence(broken.id), broken.clone(), at(61))
             .await
             .unwrap()
     );
@@ -519,8 +480,6 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
 #[derive(Default)]
 struct PausedCommitStore {
     memory: Store,
-    fail_end: bool,
-    pause_extensions: bool,
     committing: Notify,
     resume: Notify,
     committed: Notify,
@@ -552,26 +511,15 @@ impl SilenceStore for PausedCommitStore {
     async fn commit_silence(
         &self,
         previous: Option<Arc<Silence>>,
-        ended: Option<Silence>,
         new: Silence,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        let pause = ended.is_some()
-            || if self.pause_extensions {
-                self.memory
-                    .silence(new.id)
-                    .is_some_and(|old| new.ends_at > old.ends_at)
-            } else {
-                new.ends_at <= now
-            };
+        let pause = previous.is_some();
         if pause {
             self.committing.notify_one();
             self.resume.notified().await;
-            if self.fail_end {
-                return Err(StoreError::Io("simulated end failure".into()));
-            }
         }
-        let result = self.memory.commit_silence(previous, ended, new, now).await;
+        let result = self.memory.commit_silence(previous, new, now).await;
         if pause {
             self.committed.notify_one();
         }
@@ -580,7 +528,7 @@ impl SilenceStore for PausedCommitStore {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cancelled_replacement_still_ends_the_old_silence() {
+async fn cancelled_edit_finishes_without_changing_the_silence_id() {
     let store = Arc::new(PausedCommitStore::default());
     let clock = Arc::new(TokioClock::new(start()));
     let silences = Arc::new(Silences::new(store.clone(), clock, RETENTION));
@@ -590,7 +538,7 @@ async fn cancelled_replacement_still_ends_the_old_silence() {
         updating
             .set(SilenceInput {
                 id: Some(first),
-                selector: "has(labels.env)".into(),
+                comment: "updated".into(),
                 ..input()
             })
             .await
@@ -607,47 +555,13 @@ async fn cancelled_replacement_still_ends_the_old_silence() {
     tokio::time::timeout(Duration::from_secs(1), store.committed.notified())
         .await
         .unwrap();
-    let remaining = silences.snapshot(at(0)).await.matches(&prod);
-    assert_eq!(remaining.len(), 1);
-    assert_ne!(remaining[0], first);
-    assert_eq!(silences.get(first).unwrap().ends_at, at(0));
-}
-
-#[tokio::test(start_paused = true)]
-async fn replacement_returns_the_end_error_and_keeps_only_original() {
-    let store = Arc::new(PausedCommitStore {
-        fail_end: true,
-        ..Default::default()
-    });
-    let clock = Arc::new(TokioClock::new(start()));
-    let silences = Silences::new(store.clone(), clock, RETENTION);
-    let first = silences.set(input()).await.unwrap();
-    store.resume.notify_one();
-
-    let result = silences
-        .set(SilenceInput {
-            id: Some(first),
-            selector: "has(labels.env)".into(),
-            ..input()
-        })
-        .await;
-    assert_eq!(
-        result,
-        Err(StoreError::Io("simulated end failure".into()).into())
-    );
-    assert_eq!(
-        silences.snapshot(at(0)).await.matches(&labels("prod")),
-        [first]
-    );
-    assert_eq!(silences.get(first).unwrap().ends_at, at(120));
+    assert_eq!(silences.snapshot(at(0)).await.matches(&prod), [first]);
+    assert_eq!(silences.get(first).unwrap().comment, "updated");
 }
 
 #[tokio::test(start_paused = true)]
 async fn in_place_extension_applies_to_an_alert_checked_while_the_write_is_pending() {
-    let store = Arc::new(PausedCommitStore {
-        pause_extensions: true,
-        ..Default::default()
-    });
+    let store = Arc::new(PausedCommitStore::default());
     let clock = Arc::new(TokioClock::new(start()));
     let silences = Arc::new(Silences::new(store.clone(), clock.clone(), RETENTION));
     let id = silences

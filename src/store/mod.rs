@@ -138,11 +138,10 @@ pub trait SilenceStore: Send + Sync {
         expires_at: DateTime<Utc>,
     ) -> Result<bool, StoreError>;
 
-    /// Compare with the recovered previous version and publish the edit atomically.
+    /// Insert if absent or atomically update the supplied live version.
     async fn commit_silence(
         &self,
         previous: Option<Arc<Silence>>,
-        ended: Option<Silence>,
         new: Silence,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError>;
@@ -226,11 +225,10 @@ impl SilenceStore for Store {
                     return Ok(true);
                 }
                 let mut record = old.ended(now, expires_at);
-                if record.truncate_timestamps() <= now
-                    || !store.write_silences(database, std::iter::once(record))?
-                {
+                if record.truncate_timestamps() <= now {
                     return Err(StoreError::Io("silence expiration was rejected".into()));
                 }
+                store.write_silence(database, record)?;
                 Ok(true)
             })
             .await
@@ -239,26 +237,23 @@ impl SilenceStore for Store {
     async fn commit_silence(
         &self,
         previous: Option<Arc<Silence>>,
-        ended: Option<Silence>,
-        new: Silence,
+        mut new: Silence,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        if ended.as_ref().is_some_and(|old| old.id == new.id) {
-            return Ok(false);
-        }
-        let mut records: Vec<_> = ended.into_iter().chain([new]).collect();
-        if records.iter_mut().any(|r| r.truncate_timestamps() <= now) {
+        if new.truncate_timestamps() <= now {
             return Ok(false);
         }
         self.inner
             .update(move |store, database| {
-                if let Some(old) = previous {
-                    let state = store.state.read().unwrap();
-                    if state.silences.get(&old.id) != Some(&old) || old.ends_at <= now {
-                        return Ok(false);
-                    }
+                let current = store.state.read().unwrap().silences.get(&new.id).cloned();
+                if current != previous
+                    || current
+                        .is_some_and(|old| old.ends_at <= now || new.updated_at <= old.updated_at)
+                {
+                    return Ok(false);
                 }
-                store.write_silences(database, records.into_iter())
+                store.write_silence(database, new)?;
+                Ok(true)
             })
             .await
     }
@@ -412,33 +407,18 @@ impl StoreInner {
         .map_err(|error| StoreError::Io(error.to_string()))?
     }
 
-    fn write_silences(
+    fn write_silence(
         &self,
         database: Option<&redb::Database>,
-        records: impl ExactSizeIterator<Item = Silence>,
-    ) -> Result<bool, StoreError> {
-        let mut writes = Vec::with_capacity(records.len());
-        for record in records {
-            let state = self.state.read().unwrap();
-            let json = winning_json(
-                &record,
-                state.silences.get(&record.id).map(Arc::as_ref),
-                |s| s.updated_at,
-            )?;
-            let Some(json) = json else {
-                return Ok(false);
-            };
-            writes.push((record, json));
-        }
+        record: Silence,
+    ) -> Result<(), StoreError> {
         if let Some(database) = database {
-            disk::write_silences(database, &writes)?;
+            disk::write_silence(database, &record)?;
         }
         let mut state = self.state.write().unwrap();
-        for (silence, _) in writes {
-            state.silences.insert(silence.id, Arc::new(silence));
-            state.silence_revision += 1;
-        }
-        Ok(true)
+        state.silences.insert(record.id, Arc::new(record));
+        state.silence_revision += 1;
+        Ok(())
     }
 
     fn purge(

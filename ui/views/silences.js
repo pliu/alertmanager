@@ -52,6 +52,7 @@ function SilenceCard({ silence, onEnd, detail = false }) {
           ? html`<a class="button button-small" href=${newSilenceAddress(selector, comment)}>Create again</a>`
           : html`
             <a class="button button-small" href=${`${address}/edit`}>Edit</a>
+            <a class="button button-small" href=${newSilenceAddress(selector, comment)}>Copy to new silence</a>
             <button class="button button-small danger" type="button" disabled=${ending}
               onClick=${end}>${ending ? "Ending…" : "End silence"}</button>
           `}

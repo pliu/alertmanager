@@ -52,12 +52,17 @@ async fn older_and_duplicate_silences_do_not_change_revision() {
     let latest = silence(1, "current", NOW + TimeDelta::milliseconds(1));
     assert!(
         store
-            .commit_silence(None, None, latest.clone(), NOW)
+            .commit_silence(None, latest.clone(), NOW)
             .await
             .unwrap()
     );
     for update in [silence(1, "old", NOW), latest.clone()] {
-        assert!(!store.commit_silence(None, None, update, NOW).await.unwrap());
+        assert!(
+            !store
+                .commit_silence(store.silence(latest.id), update, NOW)
+                .await
+                .unwrap()
+        );
     }
     assert_eq!(store.silence_revision(), 1);
     assert_eq!(store.silence(latest.id).as_deref(), Some(&latest));
@@ -84,7 +89,7 @@ async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
         for record in [&first, &second, &active] {
             assert!(
                 store
-                    .commit_silence(None, None, record.clone(), NOW)
+                    .commit_silence(None, record.clone(), NOW)
                     .await
                     .unwrap()
             );
@@ -99,7 +104,7 @@ async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
         assert_eq!(store.silence(first.id).as_deref(), Some(&first));
         assert!(
             !store
-                .commit_silence(None, None, ignored_update.clone(), cutoff)
+                .commit_silence(None, ignored_update.clone(), cutoff)
                 .await
                 .unwrap()
         );
@@ -109,7 +114,7 @@ async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
         assert_eq!(store.notification(&entry.key), None);
         assert!(
             !store
-                .commit_silence(None, None, first.clone(), cutoff)
+                .commit_silence(None, first.clone(), cutoff)
                 .await
                 .unwrap()
         );
@@ -131,7 +136,7 @@ async fn reopens_records_with_the_same_timestamp_precision_and_keys() {
     let mut record = silence(1, "new silence", NOW);
     record.updated_at += TimeDelta::microseconds(1_234);
     store
-        .commit_silence(None, None, record.clone(), NOW)
+        .commit_silence(None, record.clone(), NOW)
         .await
         .unwrap();
     let entry = notification("group\n\"\\", NOW);
@@ -149,12 +154,7 @@ async fn reopens_records_with_the_same_timestamp_precision_and_keys() {
     let reopened = Store::open(&path).unwrap();
     assert_eq!(reopened.silences(), expected);
     assert_eq!(reopened.notification(&entry.key).as_deref(), Some(&entry));
-    assert!(
-        !reopened
-            .commit_silence(None, None, record, NOW)
-            .await
-            .unwrap()
-    );
+    assert!(!reopened.commit_silence(None, record, NOW).await.unwrap());
 }
 
 #[test]
@@ -267,8 +267,8 @@ async fn cancelling_callers_keeps_disk_and_memory_in_sync() {
     // Hold a redb writer so the blocking worker cannot complete its transaction
     // before the submitted edit future is dropped.
     let tx = pause_disk_writes(&store).await;
-    cancel_pending(store.commit_silence(None, None, record.clone(), NOW));
-    cancel_pending(store.commit_silence(None, None, skipped, NOW));
+    cancel_pending(store.commit_silence(None, record.clone(), NOW));
+    cancel_pending(store.commit_silence(None, skipped, NOW));
     assert!(store.silences().is_empty());
     tx.abort().unwrap();
     close_disk(&store).await;
@@ -386,12 +386,12 @@ async fn failed_commit_leaves_cached_value_and_revision_unchanged() {
         let record = silence(1, "original", NOW);
         let replacement = silence(1, "newer", NOW + TimeDelta::milliseconds(1));
         store
-            .commit_silence(None, None, record.clone(), NOW)
+            .commit_silence(None, record.clone(), NOW)
             .await
             .unwrap();
         fail_on_sync.store(fail_at, Ordering::Relaxed);
         let result = store
-            .commit_silence(None, None, replacement.clone(), NOW)
+            .commit_silence(store.silence(record.id), replacement.clone(), NOW)
             .await;
         assert!(
             matches!(result, Err(StoreError::Io(message)) if message.contains("injected sync failure"))
@@ -421,7 +421,7 @@ async fn purge_can_retry_after_a_failed_commit() {
     let (store, fail_on_sync) = store_with_sync_fault(dir.path());
     let record = silence(1, "to purge", NOW);
     store
-        .commit_silence(None, None, record.clone(), NOW)
+        .commit_silence(None, record.clone(), NOW)
         .await
         .unwrap();
     fail_on_sync.store(1, Ordering::Relaxed);
@@ -438,83 +438,12 @@ async fn purge_can_retry_after_a_failed_commit() {
     assert!(Store::open(dir.path()).unwrap().silences().is_empty());
 }
 
-#[tokio::test]
-async fn replacement_commits_both_silences_or_neither_across_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let open = || Store::open(dir.path()).unwrap();
-    let old = silence(1, "first", NOW);
-    let mut ended = silence(1, "first", NOW + TimeDelta::seconds(1));
-    ended.ends_at = NOW;
-    let new = silence(2, "second", NOW);
-    let store = open();
-    assert!(
-        store
-            .commit_silence(None, None, old.clone(), NOW)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .commit_silence(None, Some(old.clone()), new.clone(), NOW)
-            .await
-            .unwrap()
-    );
-    drop(store);
-    let store = open();
-    assert_eq!(store.silences().len(), 1);
-    assert!(
-        store
-            .commit_silence(None, Some(ended.clone()), new.clone(), NOW)
-            .await
-            .unwrap()
-    );
-    drop(store);
-    let store = open();
-    assert_eq!(store.silence(old.id).as_deref(), Some(&ended));
-    assert_eq!(store.silence(new.id).as_deref(), Some(&new));
-}
-
-#[tokio::test]
-async fn sync_failure_cannot_split_a_silence_replacement() {
-    for fail_at in [1, 2] {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, fail_on_sync) = store_with_sync_fault(dir.path());
-        let old = silence(1, "first", NOW);
-        let mut ended = silence(1, "first", NOW + TimeDelta::seconds(1));
-        ended.ends_at = NOW;
-        let new = silence(2, "second", NOW);
-        store
-            .commit_silence(None, None, old.clone(), NOW)
-            .await
-            .unwrap();
-        fail_on_sync.store(fail_at, Ordering::Relaxed);
-        assert!(matches!(
-            store
-                .commit_silence(None, Some(ended.clone()), new.clone(), NOW)
-                .await,
-            Err(StoreError::Io(_))
-        ));
-        assert_eq!(store.silence(old.id).as_deref(), Some(&old));
-        assert!(store.silence(new.id).is_none());
-        drop(store);
-        // The failed sync can occur on either side of the durable commit.
-        let reopened = Store::open(dir.path()).unwrap();
-        if fail_at == 1 {
-            assert_eq!(reopened.silence(old.id).as_deref(), Some(&old));
-            assert!(reopened.silence(new.id).is_none());
-        } else {
-            assert_eq!(reopened.silence(old.id).as_deref(), Some(&ended));
-            assert_eq!(reopened.silence(new.id).as_deref(), Some(&new));
-        }
-    }
-}
-
 #[tokio::test(start_paused = true)]
-async fn guarded_silence_update_after_ambiguous_expiry() {
+async fn edits_after_ambiguous_expiry_reject_the_stale_silence() {
     use crate::silences::{SilenceError, SilenceInput, Silences};
     use crate::time::TokioClock;
     use std::time::Duration;
-    for replace in [false, true] {
+    for guarded in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (store, fault) = store_with_sync_fault(dir.path());
         let store = Arc::new(store);
@@ -541,12 +470,11 @@ async fn guarded_silence_update_after_ambiguous_expiry() {
             Err(SilenceError::Store(StoreError::Io(_)))
         ));
         tokio::time::advance(Duration::from_secs(1)).await;
-        if replace {
-            draft.selector = "labels.env == 'qa'".into();
-        }
         draft.id = Some(id);
         draft.comment = "stale draft".into();
-        let result = silences.set_if_current(draft, Some(expected)).await;
+        let result = silences
+            .set_if_current(draft, guarded.then_some(expected))
+            .await;
         assert_eq!(result, Err(SilenceError::Conflict));
     }
 }

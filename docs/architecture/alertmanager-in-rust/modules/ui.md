@@ -52,7 +52,7 @@ A team selection limits the alert groups and their totals to that routing tree. 
 
 ### Silences
 
-- The list shows selector, creator, comment, and start and end time. Actions are edit and end, and ending asks for confirmation. Expired silences have "Create again" instead, which opens a new silence with the same selector and comment.
+- The list shows selector, creator, comment, and start and end time. Edit allows changing the end time or duration and comment. Copy to new silence opens a separate draft with the same selector and comment. Ending asks for confirmation. Expired silences have "Create again" instead, which opens a new silence with the same selector and comment.
 - The form has selector, start, duration or end, creator and comment. The default is now, for 2 hours. Changing the duration changes the end, and the reverse. The creator is remembered in the browser's local storage.
 - Only clicking "Preview matches" requests current matches using `GET /api/v2/alerts?filter=...`. Editing the selector cancels any pending preview and clears the previous results. It shows the number and the first 20 alerts, or the selector error. Saving does not require a preview.
 - Errors while saving are shown in the form, and the input is kept. After saving, the silence with the returned ID is shown.
