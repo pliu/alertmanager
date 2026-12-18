@@ -426,3 +426,21 @@ async fn muted_retirement_counts_one_history_update_without_an_event() {
     assert_eq!(n.flushes.count("resolved"), 0);
     assert_eq!(store.stats().pending, 1);
 }
+
+#[tokio::test]
+async fn changed_members_retry_against_a_cancelled_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let n = notifier(store.clone());
+    n.silences.snapshot(at(0)).await;
+    let tx = crate::store::tests::pause_disk_writes(&store).await;
+    let member = alert("n", -1, 100);
+    let mut firing = n.flush(flush(vec![member.clone()], at(0)));
+    assert!(futures_util::poll!(&mut firing).is_pending());
+    drop(firing);
+    let mut second = n.flush(flush(vec![member, alert("new", 2, 100)], at(12)));
+    assert!(futures_util::poll!(&mut second).is_pending());
+    tx.abort().unwrap();
+    second.await.unwrap();
+    assert_eq!(store.stats().pending, 2);
+}
