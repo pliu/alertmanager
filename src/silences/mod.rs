@@ -124,20 +124,21 @@ impl Silences {
         let inner = self.inner.clone();
         let source = input.selector.clone();
         let validator = inner.clone();
-        let validation = crate::blocking::offload(move || {
-            let selector = validator
-                .selectors
-                .compile(&source)
-                .map_err(|error| SilenceError::Invalid(format!("selector: {error}")))?;
-            if selector.matches(&LabelSet::empty()).unwrap_or(false) {
-                return Err(SilenceError::Invalid(
-                    "selector: at least one condition must require a label".into(),
-                ));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|error| StoreError::Io(error.to_string()))?;
+        let validation = crate::blocking::OPERATIONAL
+            .run(move || {
+                let selector = validator
+                    .selectors
+                    .compile(&source)
+                    .map_err(|error| SilenceError::Invalid(format!("selector: {error}")))?;
+                if selector.matches(&LabelSet::empty()).unwrap_or(false) {
+                    return Err(SilenceError::Invalid(
+                        "selector: at least one condition must require a label".into(),
+                    ));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| StoreError::Io(error.to_string()))?;
         finish_change(async move { inner.set(input, expected, validation).await }).await
     }
 
@@ -251,13 +252,14 @@ impl Inner {
         // holding the refresh lock can publish the result.
         let inner = self.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let next = crate::blocking::offload(move || {
-            tracing::dispatcher::with_default(&dispatch, || {
-                previous.refresh(inner.store.as_ref(), &inner.selectors, revision, now)
+        let next = crate::blocking::OPERATIONAL
+            .run(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    previous.refresh(inner.store.as_ref(), &inner.selectors, revision, now)
+                })
             })
-        })
-        .await
-        .expect("silence cache refresh failed");
+            .await
+            .expect("silence cache refresh failed");
         let next = Arc::new(next);
         *self.cache.write().unwrap() = next.clone();
         next

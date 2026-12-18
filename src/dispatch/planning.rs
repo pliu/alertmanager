@@ -15,6 +15,21 @@ static MAX_JOBS: LazyLock<usize> = LazyLock::new(|| {
         .min(8)
 });
 
+fn worker_count(missing: usize, checks: usize, limit: usize) -> usize {
+    let work = missing.saturating_mul(checks);
+    if work < 2 * TEAM_CHECKS_PER_JOB {
+        return 0;
+    }
+    (work / TEAM_CHECKS_PER_JOB).min(missing).min(limit)
+}
+
+#[test]
+fn large_plans_leave_the_runtime_even_on_one_cpu() {
+    assert_eq!(worker_count(4096, 1, 1), 1);
+    assert_eq!(worker_count(1, 4096, 8), 1);
+    assert_eq!(worker_count(0, 4096, 8), 0);
+}
+
 pub(crate) type MatchMap = HashMap<Fingerprint, Arc<Matches>>;
 
 pub(crate) struct Matches {
@@ -138,7 +153,7 @@ impl Planner {
         &self,
         alerts: Vec<T>,
     ) -> Result<Batch<T>, tokio::task::JoinError> {
-        let teams = self.router.team_count();
+        let teams = self.router.team_count().max(1);
         if alerts.len().saturating_mul(teams) < 2 * TEAM_CHECKS_PER_JOB {
             return Ok(self.route(alerts));
         }
@@ -152,18 +167,15 @@ impl Planner {
             })
             .map(|(alert, _)| alert.borrow().labels.clone())
             .collect();
-        let work = missing.len().saturating_mul(teams);
-        let jobs = (work / TEAM_CHECKS_PER_JOB)
-            .min(missing.len())
-            .min(*MAX_JOBS);
-        if jobs < 2 {
+        let jobs = worker_count(missing.len(), teams, *MAX_JOBS);
+        if jobs == 0 {
             return Ok(lookups.finish(&self.router, HashMap::new()));
         }
 
         let chunks = missing.chunks(missing.len().div_ceil(jobs)).map(|chunk| {
             let router = self.router.clone();
             let labels = chunk.to_vec();
-            crate::blocking::offload(move || {
+            crate::blocking::OPERATIONAL.run(move || {
                 labels
                     .into_iter()
                     .map(|labels| {

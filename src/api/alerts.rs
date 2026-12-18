@@ -146,30 +146,31 @@ pub(super) async fn dry_run(
 ) -> Result<Json<Vec<Arc<DryRun>>>, ApiError> {
     let batch = AlertBatch::read(request).await?;
     let (pipeline, now) = app.preview_context().await;
-    crate::blocking::offload(move || {
-        let mut errors = Vec::new();
-        let alerts = batch.validate(&pipeline.config, now, &mut errors);
-        if !errors.is_empty() {
-            return Err(ApiError::bad_request(errors.join("\n")));
-        }
+    crate::blocking::INTERACTIVE
+        .run(move || {
+            let mut errors = Vec::new();
+            let alerts = batch.validate(&pipeline.config, now, &mut errors);
+            if !errors.is_empty() {
+                return Err(ApiError::bad_request(errors.join("\n")));
+            }
 
-        // Preserve input positions while routing each fingerprint only once.
-        let mut previews = HashMap::new();
-        let results = alerts
-            .into_iter()
-            .map(|alert| {
-                previews
-                    .entry(alert.labels.fingerprint())
-                    .or_insert_with(|| {
-                        Arc::new(DryRun::from(pipeline.preview_routes(&alert.labels)))
-                    })
-                    .clone()
-            })
-            .collect();
-        Ok(Json(results))
-    })
-    .await
-    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "route evaluation failed"))?
+            // Preserve input positions while routing each fingerprint only once.
+            let mut previews = HashMap::new();
+            let results = alerts
+                .into_iter()
+                .map(|alert| {
+                    previews
+                        .entry(alert.labels.fingerprint())
+                        .or_insert_with(|| {
+                            Arc::new(DryRun::from(pipeline.preview_routes(&alert.labels)))
+                        })
+                        .clone()
+                })
+                .collect();
+            Ok(Json(results))
+        })
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "route evaluation failed"))?
 }
 
 pub(super) async fn list(

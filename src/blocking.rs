@@ -1,13 +1,22 @@
-/// Queue async callers before entering the shared blocking pool so cold
-/// selectors cannot occupy all the threads needed for database I/O.
-pub(crate) async fn offload<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-    let slot = SLOTS.acquire().await.expect("blocking queue stays open");
-    tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        work()
-    })
-    .await
+use tokio::sync::Semaphore;
+
+// Bound queued CPU work before entering Tokio's shared blocking pool.
+// Interactive requests cannot consume permits needed to advance ingestion.
+pub(crate) static INTERACTIVE: Pool = Pool(Semaphore::const_new(8));
+pub(crate) static OPERATIONAL: Pool = Pool(Semaphore::const_new(8));
+
+pub(crate) struct Pool(Semaphore);
+
+impl Pool {
+    pub(crate) async fn run<T: Send + 'static>(
+        &'static self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let slot = self.0.acquire().await.expect("blocking queue stays open");
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            work()
+        })
+        .await
+    }
 }

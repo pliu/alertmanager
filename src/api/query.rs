@@ -134,7 +134,7 @@ pub(super) fn parse_bool(name: &str, value: &str) -> Result<bool, ApiError> {
 async fn offload<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    crate::blocking::offload(work).await.map_err(|_| {
+    crate::blocking::INTERACTIVE.run(work).await.map_err(|_| {
         ApiError::new(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "query parser failed",
