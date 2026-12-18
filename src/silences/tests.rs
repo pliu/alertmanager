@@ -27,7 +27,7 @@ fn setup() -> (Arc<Store>, Arc<TokioClock>, Silences) {
 
 fn input() -> SilenceInput {
     SilenceInput {
-        team: crate::config::Scope::Shared,
+        team: Scope::Shared,
         id: None,
         selector: r#"labels.env == "prod""#.into(),
         starts_at: None,
@@ -314,15 +314,27 @@ async fn pending_active_and_expired_boundaries_apply_to_cached_matches() {
         silences
             .snapshot(clock.now())
             .await
-            .matches(&prod)
+            .matches(&Scope::Shared, &prod)
             .is_empty()
     );
     tokio::time::advance(Duration::from_nanos(211)).await;
     assert_eq!(clock.now(), at(2));
     assert_eq!(state(&record, clock.now()), SilenceState::Active);
-    assert_eq!(silences.snapshot(clock.now()).await.matches(&prod), [id]);
+    assert_eq!(
+        silences
+            .snapshot(clock.now())
+            .await
+            .matches(&Scope::Shared, &prod),
+        [id]
+    );
     tokio::time::advance(Duration::from_nanos(999_999_999)).await;
-    assert_eq!(silences.snapshot(clock.now()).await.matches(&prod), [id]);
+    assert_eq!(
+        silences
+            .snapshot(clock.now())
+            .await
+            .matches(&Scope::Shared, &prod),
+        [id]
+    );
     tokio::time::advance(Duration::from_nanos(1)).await;
     assert_eq!(clock.now(), at(3));
     assert_eq!(state(&record, clock.now()), SilenceState::Expired);
@@ -330,7 +342,7 @@ async fn pending_active_and_expired_boundaries_apply_to_cached_matches() {
         silences
             .snapshot(clock.now())
             .await
-            .matches(&prod)
+            .matches(&Scope::Shared, &prod)
             .is_empty()
     );
 }
@@ -341,8 +353,20 @@ async fn cached_alerts_pick_up_store_edits_and_retain_only_existing_alerts() {
     let prod = labels("prod");
     let dev = labels("dev");
     let first = silences.set(input()).await.unwrap();
-    assert_eq!(silences.snapshot(at(0)).await.matches(&prod), [first]);
-    assert!(silences.snapshot(at(0)).await.matches(&dev).is_empty());
+    assert_eq!(
+        silences
+            .snapshot(at(0))
+            .await
+            .matches(&Scope::Shared, &prod),
+        [first]
+    );
+    assert!(
+        silences
+            .snapshot(at(0))
+            .await
+            .matches(&Scope::Shared, &dev)
+            .is_empty()
+    );
 
     let second = silences.set(input()).await.unwrap();
     let third = Uuid::new_v4();
@@ -351,12 +375,19 @@ async fn cached_alerts_pick_up_store_edits_and_retain_only_existing_alerts() {
     assert!(store.commit_silence(None, committed, at(0)).await.unwrap());
     let mut expected = [first, second, third];
     expected.sort_unstable();
-    assert_eq!(silences.snapshot(at(0)).await.matches(&prod), expected);
+    assert_eq!(
+        silences
+            .snapshot(at(0))
+            .await
+            .matches(&Scope::Shared, &prod),
+        expected
+    );
 
     silences.retain_cache(&HashSet::from([prod.fingerprint()]));
     {
         let cache = silences.inner.cache.read().unwrap();
-        let alerts = silences.inner.alerts.lock().unwrap();
+        let cache = &cache.teams[&Scope::Shared];
+        let alerts = cache.alerts.lock().unwrap();
         assert_eq!(alerts.len(), 1);
         let saved = alerts[&prod.fingerprint()].lock().unwrap();
         assert_eq!(saved.matching.len(), 3);
@@ -365,19 +396,23 @@ async fn cached_alerts_pick_up_store_edits_and_retain_only_existing_alerts() {
 
     silences.expire(second).await.unwrap();
     let remaining: Vec<_> = expected.into_iter().filter(|id| *id != second).collect();
-    assert_eq!(silences.snapshot(at(0)).await.matches(&prod), remaining);
+    assert_eq!(
+        silences
+            .snapshot(at(0))
+            .await
+            .matches(&Scope::Shared, &prod),
+        remaining
+    );
     assert_eq!(store.purge(at(3720)).await.unwrap(), 3);
-    assert!(silences.snapshot(at(3720)).await.matches(&prod).is_empty());
-    let cache = silences.inner.cache.read().unwrap();
-    let alerts = silences.inner.alerts.lock().unwrap();
-    assert!(cache.silences.is_empty());
     assert!(
-        alerts[&prod.fingerprint()]
-            .lock()
-            .unwrap()
-            .matching
+        silences
+            .snapshot(at(3720))
+            .await
+            .matches(&Scope::Shared, &prod)
             .is_empty()
     );
+    let cache = silences.inner.cache.read().unwrap();
+    assert!(cache.teams.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -391,7 +426,13 @@ async fn direct_extension_applies_to_an_alert_first_checked_after_the_old_end() 
         .await
         .unwrap();
     let prod = labels("prod");
-    assert!(silences.snapshot(at(10)).await.matches(&prod).is_empty());
+    assert!(
+        silences
+            .snapshot(at(10))
+            .await
+            .matches(&Scope::Shared, &prod)
+            .is_empty()
+    );
 
     let mut extended = (*silences.get(id).unwrap()).clone();
     extended.ends_at = at(20);
@@ -403,8 +444,20 @@ async fn direct_extension_applies_to_an_alert_first_checked_after_the_old_end() 
             .await
             .unwrap()
     );
-    assert_eq!(silences.snapshot(at(11)).await.matches(&prod), [id]);
-    assert_eq!(silences.snapshot(at(12)).await.matches(&prod), [id]);
+    assert_eq!(
+        silences
+            .snapshot(at(11))
+            .await
+            .matches(&Scope::Shared, &prod),
+        [id]
+    );
+    assert_eq!(
+        silences
+            .snapshot(at(12))
+            .await
+            .matches(&Scope::Shared, &prod),
+        [id]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -433,7 +486,7 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
         silences
             .snapshot(clock.now())
             .await
-            .matches(&prod)
+            .matches(&Scope::Shared, &prod)
             .is_empty()
     );
 
@@ -460,7 +513,7 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
         silences
             .snapshot(clock.now())
             .await
-            .matches(&prod)
+            .matches(&Scope::Shared, &prod)
             .is_empty()
     );
     assert_eq!(silences.list().len(), 2);
@@ -549,14 +602,26 @@ async fn cancelled_edit_finishes_without_changing_the_silence_id() {
         .await
         .unwrap();
     let prod = labels("prod");
-    assert_eq!(silences.snapshot(at(0)).await.matches(&prod), [first]);
+    assert_eq!(
+        silences
+            .snapshot(at(0))
+            .await
+            .matches(&Scope::Shared, &prod),
+        [first]
+    );
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     store.resume.notify_one();
     tokio::time::timeout(Duration::from_secs(1), store.committed.notified())
         .await
         .unwrap();
-    assert_eq!(silences.snapshot(at(0)).await.matches(&prod), [first]);
+    assert_eq!(
+        silences
+            .snapshot(at(0))
+            .await
+            .matches(&Scope::Shared, &prod),
+        [first]
+    );
     assert_eq!(silences.get(first).unwrap().comment, "updated");
 }
 
@@ -592,12 +657,18 @@ async fn in_place_extension_applies_to_an_alert_checked_while_the_write_is_pendi
         silences
             .snapshot(clock.now())
             .await
-            .matches(&prod)
+            .matches(&Scope::Shared, &prod)
             .is_empty()
     );
     store.resume.notify_one();
     assert_eq!(caller.await.unwrap().unwrap(), id);
-    assert_eq!(silences.snapshot(clock.now()).await.matches(&prod), [id]);
+    assert_eq!(
+        silences
+            .snapshot(clock.now())
+            .await
+            .matches(&Scope::Shared, &prod),
+        [id]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -607,11 +678,58 @@ async fn expired_history_does_not_accumulate_per_alert() {
         silences.set(input()).await.unwrap();
     }
     let prod = labels("prod");
-    assert_eq!(silences.snapshot(at(0)).await.matches(&prod).len(), 32);
-    assert!(silences.snapshot(at(120)).await.matches(&prod).is_empty());
-    assert!(silences.inner.cache.read().unwrap().silences.is_empty());
+    assert_eq!(
+        silences
+            .snapshot(at(0))
+            .await
+            .matches(&Scope::Shared, &prod)
+            .len(),
+        32
+    );
+    assert!(
+        silences
+            .snapshot(at(120))
+            .await
+            .matches(&Scope::Shared, &prod)
+            .is_empty()
+    );
+    assert!(silences.inner.cache.read().unwrap().teams.is_empty());
     assert_eq!(silences.list().len(), 32);
-    assert_eq!(silences.snapshot(at(119)).await.matches(&prod).len(), 32);
+    assert_eq!(
+        silences
+            .snapshot(at(119))
+            .await
+            .matches(&Scope::Shared, &prod)
+            .len(),
+        32
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn identical_selectors_have_independent_team_matches_and_lifetimes() {
+    let (_, _, silences) = setup();
+    let team: Scope = "payments".parse().unwrap();
+    let other = "platform".parse().unwrap();
+    let prod = labels("prod");
+    let fallback = silences.set(input()).await.unwrap();
+    let payment = silences
+        .set(SilenceInput {
+            team: team.clone(),
+            ..input()
+        })
+        .await
+        .unwrap();
+    let old = silences.snapshot(at(0)).await;
+    assert_eq!(old.matches(&team, &prod), [payment]);
+    assert_eq!(old.matches(&Scope::Shared, &prod), [fallback]);
+    assert!(old.matches(&other, &prod).is_empty());
+    assert_eq!(old.cache.teams.len(), 2);
+    silences.expire(payment).await.unwrap();
+    let current = silences.snapshot(at(0)).await;
+    assert!(!current.cache.teams.contains_key(&team));
+    assert!(current.matches(&team, &prod).is_empty());
+    assert_eq!(current.matches(&Scope::Shared, &prod), [fallback]);
+    assert_eq!(old.matches(&team, &prod), [payment]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -621,9 +739,9 @@ async fn previous_snapshot_cannot_erase_newer_matches() {
     let old = silences.snapshot(at(0)).await;
     let id = silences.set(input()).await.unwrap();
     let current = silences.snapshot(at(0)).await;
-    assert_eq!(current.matches(&prod), [id]);
-    assert!(old.matches(&prod).is_empty());
-    assert_eq!(current.matches(&prod), [id]);
+    assert_eq!(current.matches(&Scope::Shared, &prod), [id]);
+    assert!(old.matches(&Scope::Shared, &prod).is_empty());
+    assert_eq!(current.matches(&Scope::Shared, &prod), [id]);
     tokio::time::advance(Duration::from_secs(120)).await;
     let expected = silences.get(id).unwrap().updated_at;
     let draft = SilenceInput {

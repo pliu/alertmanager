@@ -1,23 +1,32 @@
 //! Incremental label matching. A sequence identifies an immutable selector.
 //! Time windows are checked again on every read, even for a cached match.
 use super::{SilenceState, state};
-use crate::alerts::LabelSet;
+use crate::alerts::{Fingerprint, LabelSet};
+use crate::config::Scope;
 use crate::diagnostics::{Reporter, SelectorKind};
 use crate::selector::{Selector, SelectorCache};
 use crate::store::{Silence, SilenceStore};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct MatchCache {
     revision: Option<u64>,
-    pub(super) latest_sequence: u64,
-    by_id: HashMap<Uuid, u64>,
-    pub(super) silences: BTreeMap<u64, CompiledSilence>,
+    pub(super) teams: HashMap<Scope, TeamCache>,
     expired_through: Option<DateTime<Utc>>,
     next_expiry: Option<DateTime<Utc>>,
+}
+
+type MatchesByAlert = Mutex<HashMap<Fingerprint, Arc<Mutex<AlertMatches>>>>;
+
+#[derive(Default)]
+pub(super) struct TeamCache {
+    pub(super) latest_sequence: u64,
+    by_id: HashMap<Uuid, u64>,
+    silences: BTreeMap<u64, CompiledSilence>,
+    pub(super) alerts: Arc<MatchesByAlert>,
 }
 
 pub(super) struct CompiledSilence {
@@ -47,7 +56,6 @@ impl MatchCache {
     ) -> Self {
         let mut next = Self {
             revision: Some(revision),
-            latest_sequence: self.latest_sequence,
             ..Self::default()
         };
         for record in store.silences() {
@@ -59,27 +67,39 @@ impl MatchCache {
                 next.next_expiry
                     .map_or(record.ends_at, |end| end.min(record.ends_at)),
             );
+            let previous = self.teams.get(&record.team);
+            let team = next.teams.entry(record.team.clone()).or_insert_with(|| {
+                // Reuse incremental matches for this owner only. Dropping the last
+                // live silence also releases the entire per-team alert cache.
+                previous.map_or_else(TeamCache::default, |old| TeamCache {
+                    latest_sequence: old.latest_sequence,
+                    alerts: old.alerts.clone(),
+                    ..TeamCache::default()
+                })
+            });
             let id = record.id;
-            let existing = self
-                .by_id
-                .get(&id)
-                .filter(|seq| self.silences[seq].record.selector == record.selector);
-            let (sequence, selector) = if let Some(&sequence) = existing {
-                (sequence, self.silences[&sequence].selector.clone())
-            } else {
+            let existing = previous.and_then(|old| {
+                let &seq = old.by_id.get(&id)?;
+                let compiled = &old.silences[&seq];
+                (compiled.record.selector == record.selector)
+                    .then(|| (seq, compiled.selector.clone()))
+            });
+            let (sequence, selector) = existing.unwrap_or_else(|| {
                 let selector = selectors.compile(&record.selector).map_err(|error| {
                     tracing::error!(kind = "silence", %id, %error, "stored silence selector failed to compile");
                 }).ok();
-                next.latest_sequence += 1;
-                (next.latest_sequence, selector)
-            };
-            next.by_id.insert(id, sequence);
-            next.silences
+                team.latest_sequence += 1;
+                (team.latest_sequence, selector)
+            });
+            team.by_id.insert(id, sequence);
+            team.silences
                 .insert(sequence, CompiledSilence { record, selector });
         }
         next
     }
+}
 
+impl TeamCache {
     pub(super) fn matches(
         &self,
         alert: &mut AlertMatches,

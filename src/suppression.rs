@@ -63,12 +63,12 @@ impl<'a> Evaluation<'a> {
     }
 
     pub fn suppressed(&self, labels: &LabelSet) -> bool {
-        !self.silences.matches(labels).is_empty()
+        !self.silences.matching_ids(labels).is_empty()
             || self.inhibitor.inhibited_by(labels, self.now).is_some()
     }
     pub fn explain(&self, labels: &LabelSet) -> Causes {
         Causes {
-            silenced_by: self.silences.matches(labels),
+            silenced_by: self.silences.matching_ids(labels),
             inhibited_by: self.inhibitor.inhibited_by(labels, self.now),
         }
     }

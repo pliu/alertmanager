@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -8,6 +8,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::alerts::{Fingerprint, LabelSet};
+use crate::config::Scope;
 use crate::diagnostics::Reporter;
 use crate::selector::SelectorCache;
 use crate::store::{Silence, SilenceStore, StoreError, next_updated_at};
@@ -31,12 +32,11 @@ struct Inner {
     writer: AsyncMutex<()>,
     cache: RwLock<Arc<MatchCache>>,
     refreshing: AsyncMutex<()>,
-    alerts: Mutex<HashMap<Fingerprint, Arc<Mutex<AlertMatches>>>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SilenceInput {
-    pub team: crate::config::Scope,
+    pub team: Scope,
     pub id: Option<Uuid>,
     pub selector: String,
     pub starts_at: Option<DateTime<Utc>>,
@@ -108,7 +108,6 @@ impl Silences {
                 writer: AsyncMutex::new(()),
                 cache: Default::default(),
                 refreshing: Default::default(),
-                alerts: Default::default(),
             }),
         }
     }
@@ -178,11 +177,13 @@ impl Silences {
 
     /// Drops cached results for alerts that no longer exist.
     pub fn retain_cache(&self, existing: &HashSet<Fingerprint>) {
-        self.inner
-            .alerts
-            .lock()
-            .unwrap()
-            .retain(|fingerprint, _| existing.contains(fingerprint));
+        let cache = self.inner.cache.read().unwrap().clone();
+        for team in cache.teams.values() {
+            team.alerts
+                .lock()
+                .unwrap()
+                .retain(|fp, _| existing.contains(fp));
+        }
     }
 }
 
@@ -202,9 +203,19 @@ pub(crate) struct SilenceSnapshot<'a> {
 }
 
 impl SilenceSnapshot<'_> {
-    pub(crate) fn matches(&self, labels: &LabelSet) -> Vec<Uuid> {
-        let inner = &self.owner.inner;
-        let per_alert = inner
+    pub(crate) fn matching_ids(&self, labels: &LabelSet) -> Vec<Uuid> {
+        self.cache
+            .teams
+            .keys()
+            .flat_map(|team| self.matches(team, labels))
+            .collect()
+    }
+
+    pub(crate) fn matches(&self, scope: &Scope, labels: &LabelSet) -> Vec<Uuid> {
+        let Some(team) = self.cache.teams.get(scope) else {
+            return Vec::new();
+        };
+        let per_alert = team
             .alerts
             .lock()
             .unwrap()
@@ -213,16 +224,15 @@ impl SilenceSnapshot<'_> {
             .clone();
         let mut alert = per_alert.lock().unwrap();
         // Late readers of a previous generation must not discard newer matches.
-        if !Arc::ptr_eq(&self.cache, &inner.cache.read().unwrap()) {
-            return self.cache.matches(
+        if !Arc::ptr_eq(&self.cache, &self.owner.inner.cache.read().unwrap()) {
+            return team.matches(
                 &mut AlertMatches::default(),
                 labels,
                 self.now,
                 &self.owner.reporter,
             );
         }
-        self.cache
-            .matches(&mut alert, labels, self.now, &self.owner.reporter)
+        team.matches(&mut alert, labels, self.now, &self.owner.reporter)
     }
 }
 
