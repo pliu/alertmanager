@@ -62,7 +62,7 @@ A silence is pending before `starts_at`, expired from `ends_at` on, and active i
 `set` fails with `Invalid` if:
 
 - the selector does not compile
-- the selector matches the empty label set. This prevents silencing everything by accident with `true` or `labels.env != "prod"`. The message explains that at least one condition must require a label.
+- the selector matches the empty label set or both of two fixed, unrelated single-label samples. This catches accidental global silences such as `true`, `labels.env != "prod"`, `size(labels) > 0` and `labels.exists(k, true)`. The check is a heuristic. A selective expression can happen to match both samples, and passing the check does not guarantee the selector will exclude any of your actual alerts. Existing stored silences are unaffected.
 - `ends_at` is not after `starts_at`, or is not in the future
 - `created_by` or `comment` is empty after trimming
 
