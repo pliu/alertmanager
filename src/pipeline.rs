@@ -37,8 +37,6 @@ pub struct App {
 }
 
 pub struct Pipeline {
-    #[cfg(test)]
-    notifier: Arc<Notifier>,
     pub config: Arc<Config>,
     dispatcher: Dispatcher,
 }
@@ -69,8 +67,7 @@ struct PipelineResources {
     silences: Arc<Silences>,
     store: Arc<dyn StateStore>,
     clock: Arc<dyn Clock>,
-    external_url: Url,
-    retention: Duration,
+    notifier: Arc<Notifier>,
 }
 
 impl App {
@@ -101,14 +98,21 @@ impl App {
             stop,
             SHUTDOWN_GRACE,
         ));
+        let notifier = Arc::new(Notifier::build(
+            silences.clone(),
+            store.clone(),
+            clock.clone(),
+            external_url,
+            retention,
+            metrics.publications.clone(),
+        ));
         let resources = Arc::new(PipelineResources {
             alerts: AlertStore::new(),
             metrics,
             silences,
             store,
             clock,
-            external_url,
-            retention,
+            notifier,
         });
         let pipeline = resources.build(config);
         resources
@@ -198,23 +202,13 @@ impl PipelineResources {
         let router = Arc::new(Router::configured(&config, self.metrics.reporter.clone()));
         let inhibitor =
             Inhibitor::with_reporter(config.inhibit_rules.clone(), self.metrics.reporter.clone());
-        let notifier = Notifier::build(
-            self.silences.clone(),
-            self.store.clone(),
+        let dispatcher = Dispatcher::with_inhibitor(
+            router,
+            self.notifier.clone(),
             self.clock.clone(),
-            self.external_url.clone(),
-            self.retention,
-            self.metrics.publications.clone(),
+            inhibitor,
         );
-        let notifier = Arc::new(notifier);
-        let dispatcher =
-            Dispatcher::with_inhibitor(router, notifier.clone(), self.clock.clone(), inhibitor);
-        Arc::new(Pipeline {
-            config,
-            dispatcher,
-            #[cfg(test)]
-            notifier,
-        })
+        Arc::new(Pipeline { config, dispatcher })
     }
 }
 

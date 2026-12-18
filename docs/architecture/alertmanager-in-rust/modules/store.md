@@ -56,11 +56,15 @@ pub trait NotificationLog: Send + Sync {
 #[async_trait]
 pub trait StateStore: SilenceStore + NotificationLog {
     fn outbox(&self) -> Arc<dyn Outbox>;
+    async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
+}
+
+#[async_trait]
+pub trait RecordExchange: Send + Sync {
     /// Merges one record. Returns whether it replaced the stored version.
     async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
     /// All records, for a full exchange between instances.
     fn snapshot(&self) -> Vec<Record>;
-    async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
 }
 
 pub struct Store;
@@ -76,7 +80,7 @@ pub enum StoreError { StaleNotification, Locked, UnsupportedVersion(u32), Corrup
 
 - `silences` reads and writes `Silence` records. `notify` reads and writes `NotificationEntry` records.
 - `server` opens the store after validating the configuration. Pipeline maintenance calls `purge` every 15 minutes.
-- A later clustering layer can implement `StateStore` by wrapping `Store`. It would forward each record merged locally to its peers and call `merge` on the inner store for received ones. Callers would not change.
+- Only backends that exchange records need `RecordExchange`. A later clustering layer can wrap `Store`. It would forward each record merged locally to its peers and call `merge` on the inner store for received ones. Callers would not change.
 
 ## Behavior
 

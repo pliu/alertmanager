@@ -6,7 +6,7 @@ use crate::{
     notify::Notifier,
     queue::{InMemoryQueue, Status},
     silences::Silences,
-    store::{Outbox, StateStore, Store},
+    store::{Outbox, RecordExchange, StateStore, Store},
     time::TokioClock,
 };
 

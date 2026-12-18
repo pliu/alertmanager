@@ -6,7 +6,7 @@ use std::time::Duration;
 use alertmanager::alerts::LabelSet;
 use alertmanager::pipeline::App;
 use alertmanager::silences::SilenceInput;
-use alertmanager::store::Store;
+use alertmanager::store::{RecordExchange, Store};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
@@ -54,7 +54,8 @@ async fn dry_run(router: &Router, body: Value, status: StatusCode) -> Value {
 
 #[tokio::test]
 async fn dry_run_predicts_nested_and_continuing_branches_without_publishing() {
-    let (app, router) = setup_with_team(
+    let records = Arc::new(Store::in_memory());
+    let (app, router) = app_and_router(
         BASIC,
         r#"
 route:
@@ -75,6 +76,7 @@ route:
       selector: 'true'
       receivers: {data/local: target}
 "#,
+        records.clone(),
     );
     let labels = json!({"alertname":"Down","cluster":"east","service":"db","severity":"critical","empty":""});
     let input = json!([{"labels":labels,"annotations":{"note":"example"}}]);
@@ -93,7 +95,7 @@ route:
     assert_eq!(predicted[1]["labels"], json!({"alertname":"Down"}));
     assert!(app.alerts().fingerprints().is_empty());
     assert_eq!(app.active_pipeline().await.group_count(), 0);
-    assert!(app.store().snapshot().is_empty());
+    assert!(records.snapshot().is_empty());
 
     empty_ok(post(&router, input.to_string()).await).await;
     let actual = get(&router, GROUPS, &[], StatusCode::OK).await;

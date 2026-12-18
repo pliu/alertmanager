@@ -374,7 +374,7 @@ async fn accepts_a_prometheus_v2_alert_payload() {
 #[cfg(unix)]
 #[tokio::test]
 async fn nested_routes_and_receivers_deduplicate_after_restart() {
-    use alertmanager::store::{Record, StateStore, Store};
+    use alertmanager::store::{Record, RecordExchange, Store};
     use std::collections::BTreeSet;
     let mut server = Harness::new().await;
     let yaml = include_str!("fixtures/alertmanager.yml");

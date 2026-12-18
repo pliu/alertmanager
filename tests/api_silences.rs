@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use alertmanager::store::{
-    NotificationEntry, NotificationKey, NotificationLog, Record, Silence, SilenceStore, StateStore,
-    Store, StoreError,
+    NotificationEntry, NotificationKey, NotificationLog, Record, RecordExchange, Silence,
+    SilenceStore, StateStore, Store, StoreError,
 };
 use async_trait::async_trait;
 use axum::Router;
@@ -479,16 +479,9 @@ impl NotificationLog for FailingStore {
 }
 #[async_trait]
 impl StateStore for FailingStore {
-    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
-        self.inner.merge(record, now).await
-    }
     fn outbox(&self) -> Arc<dyn alertmanager::store::Outbox> {
         self.inner.outbox()
     }
-    fn snapshot(&self) -> Vec<Record> {
-        self.inner.snapshot()
-    }
-
     async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
         self.inner.purge(now).await
     }

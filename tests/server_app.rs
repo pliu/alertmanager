@@ -6,8 +6,8 @@ use alertmanager::alerts::{Alert, LabelSet};
 use alertmanager::config;
 use alertmanager::queue::{Notification, NotificationQueue, PublishError};
 use alertmanager::store::{
-    NotificationEntry, NotificationKey, NotificationLog, Outbox, Record, Silence, SilenceStore,
-    StateStore, Store, StoreError,
+    NotificationEntry, NotificationKey, NotificationLog, Outbox, Record, RecordExchange, Silence,
+    SilenceStore, StateStore, Store, StoreError,
 };
 use alertmanager::time::{SystemClock, TokioClock};
 use alertmanager::{pipeline::App, server};
@@ -107,14 +107,8 @@ impl NotificationLog for GatedStore {
 }
 #[async_trait::async_trait]
 impl StateStore for GatedStore {
-    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
-        self.store.merge(record, now).await
-    }
     fn outbox(&self) -> Arc<dyn Outbox> {
         self.store.outbox()
-    }
-    fn snapshot(&self) -> Vec<Record> {
-        self.store.snapshot()
     }
     async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
         self.store.purge(now).await
@@ -122,6 +116,7 @@ impl StateStore for GatedStore {
 }
 
 struct TestApp {
+    records: Store,
     app: Arc<App>,
     config_file: PathBuf,
     _dir: TempDir,
@@ -168,6 +163,7 @@ impl TestApp {
         let config_file = dir.path().join("alertmanager.yml");
         let config = configure(&config_file);
         let store = Store::in_memory();
+        let records = store.clone();
         let store: Arc<dyn StateStore> = match flush_gate {
             Some(gate) => Arc::new(GatedStore { store, gate }),
             None => Arc::new(store),
@@ -185,6 +181,7 @@ impl TestApp {
             .unwrap(),
         );
         Self {
+            records,
             app,
             config_file,
             _dir: dir,
@@ -232,7 +229,7 @@ fn firing_alert(name: &str) -> Alert {
     }
 }
 
-async fn wait_for_notification_record(store: &dyn StateStore) {
+async fn wait_for_notification_record(store: &Store) {
     timeout(TEST_TIMEOUT, async {
         while store.snapshot().is_empty() {
             sleep(Duration::from_millis(1)).await;
@@ -295,7 +292,7 @@ async fn reload_keeps_pending_resolved_notification() {
     assert_eq!(body["receivers"]["slack"], "shared/db");
     assert_eq!(body["externalURL"], EXTERNAL_URL);
     assert_eq!(body["alerts"][0]["labels"]["alertname"], "DatabaseDown");
-    wait_for_notification_record(server.app.store()).await;
+    wait_for_notification_record(&server.records).await;
 
     alert.ends_at = Utc::now() - TimeDelta::seconds(1);
     server.app.ingest(vec![alert]).await.unwrap();
@@ -327,7 +324,7 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
         .await
         .unwrap();
     assert_eq!(server.deliver().await["status"], "firing");
-    wait_for_notification_record(server.app.store()).await;
+    wait_for_notification_record(&server.records).await;
 
     let original = server.app.active_pipeline().await;
     for header in [
@@ -565,7 +562,7 @@ async fn ingestion_during_drain_merges_into_replacement_groups_at_capacity() {
     gate.notify_one();
     server.app.shutdown().await;
     assert!(server.deliveries.try_recv().is_err());
-    assert_eq!(server.app.store().snapshot().len(), 2);
+    assert_eq!(server.records.snapshot().len(), 2);
 }
 
 #[tokio::test]
@@ -824,7 +821,7 @@ async fn editing_a_fallback_receiver_does_not_republish_existing_groups() {
     let mut server = TestApp::start().await;
     server.app.ingest(vec![firing_alert("A")]).await.unwrap();
     server.deliver().await;
-    wait_for_notification_record(server.app.store()).await;
+    wait_for_notification_record(&server.records).await;
     std::fs::write(
         &server.config_file,
         YAML.replace("slack: db", "slack: other"),
@@ -832,7 +829,7 @@ async fn editing_a_fallback_receiver_does_not_republish_existing_groups() {
     .unwrap();
     server.app.reload().await.unwrap();
     server.app.shutdown().await;
-    assert_eq!(server.app.store().snapshot().len(), 1);
+    assert_eq!(server.records.snapshot().len(), 1);
     assert!(server.deliveries.try_recv().is_err());
 }
 
@@ -994,7 +991,7 @@ route:
             .all(|g| g["receivers"]["slack"] == "shared/log")
     );
     assert!(recorder.deliveries.try_recv().is_err());
-    assert!(app.store().snapshot().is_empty());
+    assert!(recorder.records.snapshot().is_empty());
     let mut a = firing_alert("A");
     assert!(
         app.ingest(vec![a.clone(), firing_alert("B")])
@@ -1035,7 +1032,7 @@ route:
         }
     }
     app.shutdown().await;
-    let records = app.store().snapshot();
+    let records = recorder.records.snapshot();
     assert_eq!(records.len(), 2);
     assert!(
         records

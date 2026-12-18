@@ -70,7 +70,7 @@ async fn merge_converges_for_all_permutations_and_repeated_inputs() {
         let dir = tempfile::tempdir().unwrap();
         let memory = Store::in_memory();
         let disk = Store::open(dir.path()).unwrap();
-        for store in [&memory as &dyn StateStore, &disk] {
+        for store in [&memory, &disk] {
             for (versions, updates_revision) in
                 [(&silence_versions, true), (&notification_versions, false)]
             {
@@ -117,7 +117,7 @@ async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
     ignored_update.updated_at = cutoff;
     ignored_update.expires_at = cutoff;
 
-    for store in [&memory as &dyn StateStore, &disk] {
+    for store in [&memory, &disk] {
         for record in [&first, &second, &active] {
             assert!(
                 store

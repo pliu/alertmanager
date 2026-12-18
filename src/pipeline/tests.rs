@@ -326,7 +326,7 @@ time_intervals:
     }
 
     let pipeline = app.active_pipeline().await;
-    let notifier = &pipeline.notifier;
+    let notifier = &app.runtime.resources.notifier;
     let flush = |name: &str| {
         let group = pipeline
             .groups()

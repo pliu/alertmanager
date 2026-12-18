@@ -4,7 +4,7 @@ use uuid::Version;
 
 use super::*;
 use crate::diagnostics::test_support::capture_logs;
-use crate::store::{Record, StateStore, Store};
+use crate::store::{Record, RecordExchange, StateStore, Store};
 use crate::time::TokioClock;
 
 const RETENTION: Duration = Duration::from_secs(3600);

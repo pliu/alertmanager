@@ -208,11 +208,17 @@ pub trait NotificationLog: Send + Sync {
 #[async_trait]
 pub trait StateStore: SilenceStore + NotificationLog {
     fn outbox(&self) -> Arc<dyn Outbox>;
+    async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
+}
+
+/// Optional exchange of replicated silences and notification history.
+/// Local outbox events belong to this instance and never enter a snapshot.
+#[async_trait]
+pub trait RecordExchange: Send + Sync {
     /// Merge a replicated record without generating a local event.
     async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
     /// All records, for a full exchange between instances.
     fn snapshot(&self) -> Vec<Record>;
-    async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
 }
 
 /// Both backends share the same merge and publication logic.
@@ -366,6 +372,15 @@ impl StateStore for Store {
         Arc::new(self.clone())
     }
 
+    async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
+        self.inner
+            .update(move |store, database| store.purge(database, now))
+            .await
+    }
+}
+
+#[async_trait]
+impl RecordExchange for Store {
     async fn merge(&self, mut record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
         if record.truncate_timestamps() <= now {
             return Ok(false);
@@ -377,12 +392,6 @@ impl StateStore for Store {
 
     fn snapshot(&self) -> Vec<Record> {
         self.inner.state.read().unwrap().snapshot()
-    }
-
-    async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
-        self.inner
-            .update(move |store, database| store.purge(database, now))
-            .await
     }
 }
 
