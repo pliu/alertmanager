@@ -23,3 +23,17 @@ pub mod store;
 pub mod suppression;
 pub mod time;
 mod ui;
+
+/// Require an explicit HTTP authority before URL normalization can repair it.
+pub fn parse_http_url(text: &str) -> Option<url::Url> {
+    let (_, authority) = text.split_once("://")?;
+    if authority.is_empty()
+        || authority.starts_with(['/', '?', '#'])
+        || text.contains(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '\\')
+    {
+        return None;
+    }
+    url::Url::parse(text)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+}

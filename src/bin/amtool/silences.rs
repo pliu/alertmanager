@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use alertmanager::api::model::{SilenceRequest, SilenceView};
 use alertmanager::silences::SilenceState;
-use alertmanager::time::rfc3339_millis;
-use chrono::{DateTime, TimeDelta, Utc};
+use alertmanager::time::checked_add_rfc3339;
+use chrono::{DateTime, Utc};
 
 use super::args::{Output, Silence};
 use super::client::Api;
@@ -173,10 +173,7 @@ pub(super) async fn run(
 }
 
 fn end_after(start: DateTime<Utc>, duration: Duration) -> Result<String> {
-    TimeDelta::from_std(duration)
-        .ok()
-        .and_then(|delta| start.checked_add_signed(delta))
-        .filter(|end| rfc3339_millis::validate_year(end).is_ok())
+    checked_add_rfc3339(start, duration)
         .map(|time| time.to_rfc3339())
-        .ok_or_else(|| Error::Usage("duration puts the end time out of range".into()))
+        .map_err(|_| Error::Usage("duration puts the end time out of range".into()))
 }

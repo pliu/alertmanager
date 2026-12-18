@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -11,7 +11,7 @@ use crate::alerts::{Fingerprint, LabelSet};
 use crate::diagnostics::Reporter;
 use crate::selector::SelectorCache;
 use crate::store::{Silence, SilenceStore, StoreError, next_updated_at};
-use crate::time::{Clock, rfc3339_millis, truncate_to_millis};
+use crate::time::{Clock, checked_add_rfc3339, rfc3339_millis, truncate_to_millis};
 
 mod cache;
 use cache::{AlertMatches, MatchCache};
@@ -356,13 +356,8 @@ impl Inner {
     }
 
     fn expires_at(&self, ends_at: DateTime<Utc>) -> Result<DateTime<Utc>, SilenceError> {
-        let expires_at = TimeDelta::from_std(self.retention)
-            .ok()
-            .and_then(|retention| ends_at.checked_add_signed(retention))
-            .ok_or_else(|| SilenceError::Invalid("expires_at is out of range".into()))?;
-        rfc3339_millis::validate_year(&expires_at).map_err(|error| {
+        checked_add_rfc3339(ends_at, self.retention).map_err(|error| {
             SilenceError::Invalid(format!("expires_at after adding retention: {error}"))
-        })?;
-        Ok(expires_at)
+        })
     }
 }

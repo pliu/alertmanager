@@ -4,14 +4,14 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::StatusCode;
-use chrono::{DateTime, Datelike, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use serde_json::value::RawValue;
 
 use crate::alerts::{Alert, LabelSet};
 use crate::config::Config;
 use crate::pipeline::App;
 use crate::suppression::{AlertState, Causes, Evaluation};
-use crate::time::rfc3339_millis;
+use crate::time::{checked_add_rfc3339, rfc3339_millis};
 
 use super::error::ApiError;
 use super::query::AlertQuery;
@@ -36,11 +36,8 @@ impl AlertRequest<Timestamp> {
         let starts_at = start.unwrap_or_else(|| end.map_or(now, |end| now.min(end)));
         let ends_at = match end {
             Some(end) => end,
-            None => TimeDelta::from_std(config.global.resolve_timeout)
-                .ok()
-                .and_then(|timeout| now.checked_add_signed(timeout))
-                .filter(|end| rfc3339_millis::validate_year(end).is_ok())
-                .ok_or("default endsAt is out of range")?,
+            None => checked_add_rfc3339(now, config.global.resolve_timeout)
+                .map_err(|_| "default endsAt is out of range")?,
         };
         if ends_at < starts_at {
             return Err("endsAt is before startsAt".into());

@@ -82,7 +82,7 @@ fn retention(value: &str) -> Result<Duration, String> {
 }
 
 fn external_url(value: &str) -> Result<Url, String> {
-    alertmanager::config::parse_http_url(value)
+    alertmanager::parse_http_url(value)
         .ok_or_else(|| "expected an HTTP or HTTPS URL with a host".into())
 }
 

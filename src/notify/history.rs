@@ -4,9 +4,9 @@ use crate::{
     dispatch::Flush,
     dispatch::ResolutionHistory,
     store::{NotificationEntry, NotificationKey, NotificationLog, StoreError, next_updated_at},
-    time::rfc3339_millis,
+    time::{checked_add_rfc3339, rfc3339_millis},
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -110,9 +110,7 @@ impl Update {
         flush_now: DateTime<Utc>,
         retention: Duration,
     ) -> NotificationEntry {
-        let expires_at = TimeDelta::from_std(retention)
-            .ok()
-            .and_then(|duration| now.max(flush_now).checked_add_signed(duration))
+        let expires_at = checked_add_rfc3339(now.max(flush_now), retention)
             .unwrap_or(rfc3339_millis::MAX)
             .min(rfc3339_millis::MAX);
         NotificationEntry {

@@ -23,7 +23,7 @@ impl Api {
                 return Err(Error::Usage("ALERTMANAGER_URL is not valid Unicode".into()));
             }
         };
-        let mut base = alertmanager::config::parse_http_url(&address).ok_or_else(|| {
+        let mut base = alertmanager::parse_http_url(&address).ok_or_else(|| {
             Error::Usage("expected an HTTP or HTTPS server URL with a host".into())
         })?;
         base.set_query(None);

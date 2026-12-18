@@ -119,6 +119,19 @@ pub fn format_duration(duration: Duration) -> Result<String, DurationError> {
     Ok(result)
 }
 
+/// Add a duration without overflowing the UTC year range accepted by the API and store.
+pub fn checked_add_rfc3339(
+    base: DateTime<Utc>,
+    duration: Duration,
+) -> Result<DateTime<Utc>, &'static str> {
+    let end = TimeDelta::from_std(duration)
+        .ok()
+        .and_then(|delta| base.checked_add_signed(delta))
+        .ok_or("timestamp is out of range")?;
+    rfc3339_millis::validate_year(&end)?;
+    Ok(end)
+}
+
 pub fn truncate_to_millis(time: DateTime<Utc>) -> DateTime<Utc> {
     time.trunc_subsecs(3)
 }
@@ -230,6 +243,18 @@ mod tests {
                 "{input:?}"
             );
         }
+    }
+
+    #[test]
+    fn timestamp_addition_checks_duration_and_year_bounds() {
+        let max = rfc3339_millis::MAX;
+        let ms = Duration::from_millis(1);
+        assert_eq!(
+            checked_add_rfc3339(max - TimeDelta::milliseconds(1), ms),
+            Ok(max)
+        );
+        assert!(checked_add_rfc3339(max, ms).is_err());
+        assert!(checked_add_rfc3339(max, Duration::MAX).is_err());
     }
 
     #[derive(Debug, Deserialize, Serialize)]
