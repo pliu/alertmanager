@@ -310,11 +310,8 @@ async fn cancelling_callers_keeps_disk_and_memory_in_sync() {
     assert!(store.snapshot().is_empty());
     tx.abort().unwrap();
 
-    // Acquiring the writer lock waits for both the commit and cache update.
-    drop(store.inner.writer.lock().await);
     let expected = vec![Record::Silence(record.clone())];
-    assert_eq!(store.snapshot(), expected);
-    drop(store);
+    assert_eq!(snapshot_and_close(store).await, expected);
     let store = Store::open(dir.path()).unwrap();
     assert_eq!(store.snapshot(), expected);
 
@@ -322,10 +319,18 @@ async fn cancelling_callers_keeps_disk_and_memory_in_sync() {
     cancel_pending(store.purge(record.expires_at));
     assert_eq!(store.snapshot(), expected);
     tx.abort().unwrap();
-    drop(store.inner.writer.lock().await);
-    assert!(store.snapshot().is_empty());
-    drop(store);
+    assert!(snapshot_and_close(store).await.is_empty());
     assert!(Store::open(dir.path()).unwrap().snapshot().is_empty());
+}
+
+async fn snapshot_and_close(store: Store) -> Vec<Record> {
+    // The writer lock waits for the commit and cache update. The detached
+    // worker's owned guard can still hold an Arc to the mutex after unlocking,
+    // so close redb explicitly before the test reopens the same file.
+    let disk = store.inner.writer.lock().await.take().unwrap();
+    let snapshot = store.snapshot();
+    disk.database.unwrap().close().unwrap();
+    snapshot
 }
 
 pub(crate) async fn pause_disk_writes(store: &Store) -> redb::WriteTransaction {
@@ -904,9 +909,7 @@ async fn cancelling_batch_waiters_and_the_writer_preserves_selected_work() {
     assert!(store.snapshot().is_empty());
     tx.abort().unwrap();
     follower.await.unwrap();
-    drop(store.inner.writer.lock().await);
-    assert_eq!(store.snapshot().len(), 2);
-    drop(store);
+    assert_eq!(snapshot_and_close(store).await.len(), 2);
     let store = Store::open(dir.path()).unwrap();
     assert_eq!(store.snapshot().len(), 2);
     assert_eq!(store.stats().pending, 2);
