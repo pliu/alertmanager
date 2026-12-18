@@ -1,4 +1,5 @@
-mod common;
+#[path = "support/http.rs"]
+mod http;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,7 @@ use axum::response::Response;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 
-use common::{NOW, app_and_router, decode, empty_ok, now, request};
+use http::{NOW, app_and_router, decode, empty_ok, now, request};
 
 const ALERTS: &str = "/api/v2/alerts";
 const DRY_RUN: &str = "/api/v2/alerts/dry-run";
@@ -131,12 +132,6 @@ async fn dry_run_reports_selector_errors_and_fallback_without_changing_metrics()
         BASIC,
         "route: {name: root, routes: [{name: high, selector: 'int(labels.port) > 80', receivers: {shared/db: target}}]}",
     );
-    async fn metrics(router: &Router) -> axum::body::Bytes {
-        let response = request(router, Method::GET, "/metrics", None, "").await;
-        axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap()
-    }
     let before = metrics(&router).await;
     let bad_port = json!({"port":"bad","alertname":"Down"});
     let high_port = json!({"port":"443","alertname":"Down"});
@@ -1026,4 +1021,47 @@ async fn nullable_alert_fields_and_generated_times_round_trip() {
         let alerts = get(&router, ALERTS, &[], StatusCode::OK).await;
         assert_eq!(alerts.as_array().unwrap().len(), remaining);
     }
+}
+
+async fn metrics(router: &Router) -> String {
+    let response = request(router, Method::GET, "/metrics", None, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn application_registries_do_not_share_alert_counters() {
+    let (_, first) = setup(BASIC);
+    let (_, second) = setup(BASIC);
+    empty_ok(post(&first, r#"[{"labels":{"a":"b"}}]"#).await).await;
+    let name = r#"alerts_received_total{status="firing"}"#;
+    assert_sample(&metrics(&first).await, name, 1);
+    assert_sample(&metrics(&second).await, name, 0);
+}
+
+#[tokio::test]
+async fn body_rejections_exclude_dry_runs_and_count_invalid_entries_separately() {
+    let (_, router) = setup(BASIC);
+    for (path, body) in [(DRY_RUN, "{}"), (ALERTS, "{}"), (ALERTS, "[{},false]")] {
+        let response = request(&router, Method::POST, path, Some("application/json"), body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let samples = metrics(&router).await;
+    assert_sample(
+        &samples,
+        r#"alert_batches_rejected_total{reason="body"}"#,
+        1,
+    );
+    assert_sample(&samples, "alerts_invalid_total", 2);
+}
+
+fn assert_sample(samples: &str, series: &str, value: u64) {
+    let expected = format!("alertmanager_{series} {value}");
+    assert!(
+        samples.lines().any(|line| line == expected),
+        "missing {expected}"
+    );
 }

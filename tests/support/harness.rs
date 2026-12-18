@@ -1,3 +1,4 @@
+#[path = "process.rs"]
 mod process;
 
 use std::fs::{self, OpenOptions};

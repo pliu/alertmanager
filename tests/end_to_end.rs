@@ -1,4 +1,5 @@
-mod support;
+#[path = "support/harness.rs"]
+mod harness;
 
 use std::time::{Duration, Instant};
 
@@ -6,7 +7,7 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use support::{ALERTS, Delivery, GROUP_INTERVAL, Harness, SILENCE, SILENCES, expect_status};
+use harness::{ALERTS, Delivery, GROUP_INTERVAL, Harness, SILENCE, SILENCES, expect_status};
 
 const PRIMARY: &str = "primary";
 const REPLACEMENT: &str = "replacement";

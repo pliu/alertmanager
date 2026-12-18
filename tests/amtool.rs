@@ -1,5 +1,6 @@
 #[allow(dead_code)]
-mod support;
+#[path = "support/harness.rs"]
+mod harness;
 
 use std::fs;
 use std::process::{Command, Output, Stdio};
@@ -14,7 +15,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-use support::{Harness, SILENCE, expect_status};
+use harness::{Harness, SILENCE, expect_status};
 
 const CONFIG: &str = r#"
 teams_dir: teams
@@ -795,7 +796,7 @@ async fn reports_api_json_errors_as_unquoted_messages() {
     let (server, url) = start_server().await;
     let response = expect_status(
         server
-            .get(support::ALERTS)
+            .get(harness::ALERTS)
             .query(&[("filter", r#"team="db""#)]),
         StatusCode::BAD_REQUEST,
     )

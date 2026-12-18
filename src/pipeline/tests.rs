@@ -1,7 +1,3 @@
-#[allow(dead_code)]
-#[path = "../../tests/common/mod.rs"]
-mod common;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
@@ -16,13 +12,76 @@ use crate::store::Store;
 use crate::time::Clock;
 use crate::{pipeline::App, server};
 use axum::Router;
-use axum::body::to_bytes;
-use axum::http::{Method, StatusCode, header::CONTENT_TYPE};
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header::CONTENT_TYPE};
+use axum::response::Response;
 use chrono::{DateTime, TimeDelta, Utc};
 use tokio::sync::Notify;
 use tokio::time::timeout;
+use tower::ServiceExt;
 
-use common::{decode, empty_ok, now, request};
+fn now() -> DateTime<Utc> {
+    "2026-01-01T10:00:00Z".parse().unwrap()
+}
+
+async fn request(router: &Router, method: Method, path: &str, body: impl Into<Body>) -> Response {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.into())
+        .unwrap();
+    router.clone().oneshot(request).await.unwrap()
+}
+
+async fn post(router: &Router, body: impl Into<Body>) -> Response {
+    request(router, Method::POST, "/api/v2/alerts", body).await
+}
+
+async fn empty_ok(response: Response) {
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    _events: tokio::sync::mpsc::Receiver<Arc<Notification>>,
+}
+
+fn pipeline(yaml: &str, teams: &[(&str, &str)]) -> (Fixture, Arc<App>, Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alertmanager.yml");
+    fs::write(&path, format!("teams_dir: teams\n{yaml}")).unwrap();
+    for (id, team) in teams {
+        let folder = dir.path().join("teams").join(id);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("alertmanager.yml"), team).unwrap();
+    }
+    let (queue, events) = crate::queue::in_memory(32.try_into().unwrap());
+    let app = Arc::new(App::new(
+        path.clone(),
+        config::load(&path).unwrap(),
+        Arc::new(Store::in_memory()),
+        Arc::new(crate::time::TokioClock::new(now())),
+        "http://localhost".parse().unwrap(),
+        RETENTION,
+        queue,
+    ));
+    let router = server::routes(app.clone());
+    (
+        Fixture {
+            _dir: dir,
+            _events: events,
+        },
+        app,
+        router,
+    )
+}
 
 const RETENTION: Duration = Duration::from_secs(3600);
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -45,7 +104,7 @@ struct Scrape {
 
 impl Scrape {
     async fn get(router: &Router) -> Self {
-        let response = request(router, Method::GET, "/metrics", None, "").await;
+        let response = request(router, Method::GET, "/metrics", "").await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[CONTENT_TYPE],
@@ -308,12 +367,9 @@ time_intervals:
         .await
         .unwrap();
     }
-    decode(
-        request(
+    assert_eq!(
+        post(
             &router,
-            Method::POST,
-            "/api/v2/alerts",
-            Some("application/json"),
             r#"[
                 {"labels":{"alertname":"plain","port":"bad"}},
                 {"labels":{"alertname":"source","port":"also bad"}},
@@ -327,13 +383,13 @@ time_intervals:
                 false
             ]"#,
         )
-        .await,
+        .await
+        .status(),
         StatusCode::BAD_REQUEST,
-    )
-    .await;
+    );
     for path in ["/api/v2/alerts", "/api/v2/alerts/groups"] {
         assert_eq!(
-            request(&router, Method::GET, path, None, "").await.status(),
+            request(&router, Method::GET, path, "").await.status(),
             StatusCode::OK
         );
     }
@@ -451,7 +507,7 @@ time_intervals:
 
     clock.0.store(10, Ordering::Relaxed);
     fs::write(&config_file, "route: {name: fallback, receivers: {}}").unwrap();
-    let reload = request(&router, Method::POST, "/-/reload", None, "").await;
+    let reload = request(&router, Method::POST, "/-/reload", "").await;
     assert_eq!(reload.status(), StatusCode::BAD_REQUEST);
     let failed_reload = Scrape::get(&router).await;
     let timestamp = "config_last_reload_success_timestamp_seconds";
@@ -477,7 +533,7 @@ time_intervals:
     }
 
     fs::write(&config_file, yaml).unwrap();
-    empty_ok(request(&router, Method::POST, "/-/reload", None, "").await).await;
+    empty_ok(request(&router, Method::POST, "/-/reload", "").await).await;
     let successful_reload = Scrape::get(&router).await;
     assert_eq!(
         failed_reload.samples["config_reload_preflight_duration_seconds_count"],
@@ -499,7 +555,7 @@ time_intervals:
     );
 
     app.shutdown().await;
-    let response = request(&router, Method::POST, "/-/reload", None, "").await;
+    let response = request(&router, Method::POST, "/-/reload", "").await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(app.config_status().await.1.is_none());
     let stopped = Scrape::get(&router).await;
@@ -509,65 +565,23 @@ time_intervals:
 }
 
 #[tokio::test]
-async fn application_registries_do_not_share_alert_counters() {
-    let build = || {
-        common::app_and_router(
-            "route: {name: fallback, receivers: {}}",
-            "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
-            Arc::new(Store::in_memory()),
-        )
-    };
-    let (_, first) = build();
-    let (_, second) = build();
-    empty_ok(
-        request(
-            &first,
-            Method::POST,
-            "/api/v2/alerts",
-            Some("application/json"),
-            r#"[{"labels":{"a":"b"}}]"#,
-        )
-        .await,
-    )
-    .await;
-    let name = r#"alerts_received_total{status="firing"}"#;
-    assert_eq!(Scrape::get(&first).await.samples[name], 1.0);
-    assert_eq!(Scrape::get(&second).await.samples[name], 0.0);
-}
-
-#[tokio::test]
 async fn staged_alerts_are_indexed_once_across_teams() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("alertmanager.yml");
-    fs::write(&path, "teams_dir: teams\nroute: {name: fallback, receivers: {}}\ninhibit_rules:\n- selector: 'int(source.labels.port) > 0 && target.labels.alertname == \"unused\"'").unwrap();
-    for id in ["one", "two"] {
-        let folder = dir.path().join("teams").join(id);
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(
-            folder.join("alertmanager.yml"),
-            "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: ops}}]}",
-        )
-        .unwrap();
-    }
-    let (queue, _events) = alertmanager::queue::in_memory(32.try_into().unwrap());
-    let app = Arc::new(App::new(
-        path.clone(),
-        config::load(&path).unwrap(),
-        Arc::new(Store::in_memory()),
-        Arc::new(TestClock::default()),
-        "http://localhost".parse().unwrap(),
-        RETENTION,
-        queue,
-    ));
-    let staged = app.runtime.resources.build(config::load(&path).unwrap());
+    let team =
+        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: ops}}]}";
+    let (_fixture, app, router) = pipeline(
+        r#"route: {name: fallback, receivers: {}}
+inhibit_rules:
+- selector: 'int(source.labels.port) > 0 && target.labels.alertname == "unused"'"#,
+        &[("one", team), ("two", team)],
+    );
+    let staged = app
+        .runtime
+        .resources
+        .build(config::load(&app.runtime.config_file).unwrap());
     app.runtime.begin_handoff(staged.clone()).await.unwrap();
-    let router = server::routes(app.clone());
     for name in ["a", "a", "b"] {
-        let response = request(
+        let response = post(
             &router,
-            Method::POST,
-            "/api/v2/alerts",
-            Some("application/json"),
             serde_json::json!([{"labels":{"alertname":name}}]).to_string(),
         )
         .await;
@@ -597,17 +611,16 @@ async fn staged_alerts_are_indexed_once_across_teams() {
 
 #[tokio::test]
 async fn concurrent_plans_publish_in_order_after_cancellation() {
-    let (app, router) = common::app_and_router(
+    let (_fixture, app, router) = pipeline(
         "route: {name: fallback, receivers: {}, group_by: [alertname], group_wait: 1h}",
-        "route: {name: root, routes: [{name: main, selector: 'int(labels.alertname) > 0', receivers: {}}]}",
-        Arc::new(Store::in_memory()),
+        &[(
+            "data",
+            "route: {name: root, routes: [{name: main, selector: 'int(labels.alertname) > 0', receivers: {}}]}",
+        )],
     );
     let post = |name, version| {
-        Box::pin(request(
+        Box::pin(post(
             &router,
-            Method::POST,
-            "/api/v2/alerts",
-            Some("application/json"),
             serde_json::json!([{"labels":{"alertname":name}, "annotations":{"version":version}}])
                 .to_string(),
         ))
@@ -664,19 +677,15 @@ async fn concurrent_plans_publish_in_order_after_cancellation() {
 
 #[tokio::test]
 async fn shutdown_rejects_a_planned_batch_before_publication() {
-    let (app, router) = common::app_and_router(
+    let (_fixture, app, router) = pipeline(
         "route: {name: fallback, receivers: {}}",
-        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
-        Arc::new(Store::in_memory()),
+        &[(
+            "data",
+            "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
+        )],
     );
     let gate = app.runtime.ingestion.pause_publication().await;
-    let mut post = Box::pin(request(
-        &router,
-        Method::POST,
-        "/api/v2/alerts",
-        Some("application/json"),
-        r#"[{"labels":{"alertname":"late"}}]"#,
-    ));
+    let mut post = Box::pin(post(&router, r#"[{"labels":{"alertname":"late"}}]"#));
     assert!(futures_util::poll!(&mut post).is_pending());
     app.begin_shutdown();
     drop(gate);
@@ -691,20 +700,14 @@ async fn shutdown_rejects_a_planned_batch_before_publication() {
 
 #[tokio::test(start_paused = true)]
 async fn queued_refresh_preserves_explicit_deadline() {
-    let (app, router) = common::app_and_router(
+    let (_fixture, app, router) = pipeline(
         "global: {resolve_timeout: 1s}\nroute: {name: fallback, receivers: {}, group_wait: 1h}",
-        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
-        Arc::new(Store::in_memory()),
+        &[(
+            "data",
+            "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
+        )],
     );
-    let post = |body| {
-        Box::pin(request(
-            &router,
-            Method::POST,
-            "/api/v2/alerts",
-            Some("application/json"),
-            body,
-        ))
-    };
+    let post = |body| Box::pin(post(&router, body));
     empty_ok(
         post(
             r#"[
@@ -751,10 +754,12 @@ async fn queued_refresh_preserves_explicit_deadline() {
 
 #[tokio::test]
 async fn shutdown_during_invalid_reload_preserves_validation_state() {
-    let (app, router) = common::app_and_router(
+    let (_fixture, app, router) = pipeline(
         "route: {name: fallback}",
-        "route: {name: root, routes: [{name: main, selector: 'true'}]}",
-        Arc::new(Store::in_memory()),
+        &[(
+            "data",
+            "route: {name: root, routes: [{name: main, selector: 'true'}]}",
+        )],
     );
     fs::write(&app.runtime.config_file, "invalid").unwrap();
     // Pin the read side so rejection cannot be published until shutdown.
@@ -773,27 +778,4 @@ async fn shutdown_during_invalid_reload_preserves_validation_state() {
         1.0
     );
     app.shutdown().await;
-}
-
-#[tokio::test]
-async fn body_rejections_exclude_dry_runs_and_count_invalid_entries_separately() {
-    let (_app, router) = common::app_and_router(
-        "route: {name: fallback, receivers: {}}",
-        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
-        Arc::new(Store::in_memory()),
-    );
-    for (path, body) in [
-        ("/api/v2/alerts/dry-run", "{}"),
-        ("/api/v2/alerts", "{}"),
-        ("/api/v2/alerts", "[{},false]"),
-    ] {
-        let response = request(&router, Method::POST, path, Some("application/json"), body).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-    let samples = Scrape::get(&router).await.samples;
-    assert_eq!(
-        samples[r#"alert_batches_rejected_total{reason="body"}"#],
-        1.0
-    );
-    assert_eq!(samples["alerts_invalid_total"], 2.0);
 }

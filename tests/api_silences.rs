@@ -1,4 +1,5 @@
-mod common;
+#[path = "support/http.rs"]
+mod http;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use common::{NOW, app_and_router, decode, empty_ok, now, request};
+use http::{NOW, app_and_router, decode, empty_ok, now, request};
 
 const SILENCES: &str = "/api/v2/silences";
 const SILENCE: &str = "/api/v2/silence";
