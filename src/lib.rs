@@ -8,7 +8,7 @@ mod blocking;
 pub mod config;
 mod diagnostics;
 pub mod dispatch;
-pub mod inhibition;
+mod inhibition;
 mod labels;
 mod metrics;
 pub mod notification;

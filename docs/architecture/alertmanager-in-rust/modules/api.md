@@ -58,7 +58,7 @@ Only `labels` is required. Unknown fields are ignored. A time that is absent, `n
 
 After applying defaults, the server rejects an end before the start. An end time from `resolve_timeout` sets `ends_at_defaulted`. Annotations with empty values are dropped.
 
-An alert is also invalid if it has no non-empty label or an empty label name. If the valid alerts would exceed `global.max_groups`, the entire batch is rejected with HTTP 503. Otherwise valid alerts are stored. If some are invalid, the response is 400 and lists the index and reason of each.
+Both ingestion and dry run accept null `annotations` and `generatorURL` as empty values. Generated alert timestamps have millisecond precision. An alert is also invalid if it has no non-empty label or an empty label name. If the valid alerts would exceed `global.max_groups`, the entire batch is rejected with HTTP 503. Otherwise valid alerts are stored. If some are invalid, the response is 400 and lists the index and reason of each.
 
 ### Previewing alerts
 

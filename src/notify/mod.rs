@@ -4,10 +4,9 @@ mod message;
 
 use std::{sync::Arc, time::Duration};
 
-pub use crate::dispatch::FlushError;
 use crate::{
     alerts::Alert,
-    dispatch::{Flush, Flusher},
+    dispatch::{Flush, FlushError, Flusher},
     notification::Notification,
     silences::Silences,
     store::{NotificationKey, NotificationLog},
@@ -19,7 +18,7 @@ pub use decision::{DecideInput, Decision, decide};
 use history::Update;
 use url::Url;
 
-pub struct Notifier {
+pub(crate) struct Notifier {
     metrics: crate::metrics::PublishMetrics,
     silences: Arc<Silences>,
     store: Arc<dyn NotificationLog>,

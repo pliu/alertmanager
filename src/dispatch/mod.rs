@@ -26,7 +26,7 @@ use crate::time::Clock;
 
 pub use router::{Route, Router};
 
-pub struct Dispatcher {
+pub(crate) struct Dispatcher {
     planner: planning::Planner,
     state: Arc<DispatchState>,
     mode: watch::Sender<DispatchMode>,
@@ -40,11 +40,11 @@ pub struct GroupView {
 }
 
 #[async_trait]
-pub trait Flusher: Send + Sync {
+pub(crate) trait Flusher: Send + Sync {
     async fn flush(&self, flush: Flush) -> Result<(), FlushError>;
 }
 
-pub struct Flush {
+pub(crate) struct Flush {
     /// Inhibition sources from the same publication as the group members.
     pub sources: Snapshot,
     pub group_key: String,
@@ -58,7 +58,7 @@ pub struct Flush {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct FlushError(pub String);
+pub(crate) struct FlushError(pub String);
 
 #[derive(Clone, Copy)]
 enum DispatchMode {
@@ -95,7 +95,8 @@ struct DispatchState {
 }
 
 impl Dispatcher {
-    pub fn new(router: Arc<Router>, notifier: Arc<dyn Flusher>, clock: Arc<dyn Clock>) -> Self {
+    #[cfg(test)]
+    fn new(router: Arc<Router>, notifier: Arc<dyn Flusher>, clock: Arc<dyn Clock>) -> Self {
         Self::with_inhibitor(router, notifier, clock, Inhibitor::new(vec![]))
     }
 
@@ -117,7 +118,8 @@ impl Dispatcher {
         }
     }
 
-    pub fn insert(&self, alert: Arc<Alert>) {
+    #[cfg(test)]
+    fn insert(&self, alert: Arc<Alert>) {
         self.publish(self.planner.route([alert]));
     }
 
@@ -144,6 +146,7 @@ impl Dispatcher {
         self.state.inhibitor.remove(removed);
     }
 
+    #[cfg(test)]
     fn publish(&self, batch: Batch<Arc<Alert>>) {
         self.publish_at(batch, self.state.clock.now());
     }
@@ -223,19 +226,10 @@ impl Dispatcher {
         self.state.groups().len()
     }
 
-    /// Stops all timers, gives running flushes up to `grace` to finish, and
-    /// returns the remaining alerts once per fingerprint.
-    pub async fn stop(&self, grace: Duration) -> Vec<Arc<Alert>> {
+    pub(crate) async fn stop(&self, grace: Duration) {
         self.begin_drain(grace);
         self.mode.closed().await;
-        let groups = std::mem::take(&mut *self.state.groups());
-        let mut alerts = Alerts::new();
-        for group in groups.into_values() {
-            for alert in group.alerts.into_values() {
-                keep_latest(&mut alerts, alert);
-            }
-        }
-        alerts.into_values().collect()
+        self.state.groups().clear();
     }
 }
 

@@ -155,7 +155,7 @@ async fn first_three_flushes_wait_from_group_creation_then_run_start_to_start() 
     assert_eq!(flushes.recv().await.unwrap().now, at(5));
     assert_eq!(flushes.recv().await.unwrap().now, at(13));
     assert_eq!(flushes.recv().await.unwrap().now, at(21));
-    assert_eq!(dispatcher.stop(Duration::ZERO).await.len(), 1);
+    assert_eq!(dispatcher.stop_and_collect(Duration::ZERO).await.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -165,7 +165,7 @@ async fn group_wait_preserves_durations_longer_than_tokio_sleep_caps() {
     dispatcher.insert(alert("resolved", 1, -2, 0));
 
     assert_eq!(flushes.recv().await.unwrap().now, at(WAIT as i64));
-    assert!(dispatcher.stop(seconds(1)).await.is_empty());
+    assert!(dispatcher.stop_and_collect(seconds(1)).await.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -176,7 +176,7 @@ async fn slow_flush_restarts_immediately_and_resets_the_schedule() {
     assert_eq!(flushes.recv().await.unwrap().now, at(1));
     assert_eq!(flushes.recv().await.unwrap().now, at(8));
     assert_eq!(flushes.recv().await.unwrap().now, at(10));
-    assert_eq!(dispatcher.stop(Duration::ZERO).await.len(), 1);
+    assert_eq!(dispatcher.stop_and_collect(Duration::ZERO).await.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -193,7 +193,7 @@ async fn cancels_flush_after_the_longer_of_the_interval_and_ten_seconds() {
         assert_eq!(retried.now, at(1 + limit));
         assert_eq!(retried.alerts[0].revision, 1);
         assert!(dispatcher.groups().is_empty());
-        assert!(dispatcher.stop(Duration::ZERO).await.is_empty());
+        assert!(dispatcher.stop_and_collect(Duration::ZERO).await.is_empty());
     }
 }
 
@@ -228,7 +228,7 @@ async fn failed_flush_keeps_alerts_and_success_removes_only_unchanged_resolved_a
     remaining.sort_unstable();
     assert_eq!(remaining, [3, 4]);
     assert_eq!(flushes.recv().await.unwrap().now, at(10));
-    let remaining = dispatcher.stop(Duration::ZERO).await;
+    let remaining = dispatcher.stop_and_collect(Duration::ZERO).await;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].revision, 4);
 }
@@ -255,7 +255,7 @@ async fn logs_flusher_panics_and_retries_the_group() {
         let logged = log.text();
         assert!(logged.lines().last().unwrap().contains(message));
         assert!(dispatcher.groups().is_empty());
-        assert!(dispatcher.stop(Duration::ZERO).await.is_empty());
+        assert!(dispatcher.stop_and_collect(Duration::ZERO).await.is_empty());
     }
     assert_eq!(log.text().matches("flusher panicked group_key=").count(), 2);
 }
@@ -268,7 +268,7 @@ async fn stop_keeps_the_result_of_a_flush_that_finishes_within_grace() {
     assert_eq!(flushes.recv().await.unwrap().now, at(1));
 
     let start = Instant::now();
-    let remaining = dispatcher.stop(seconds(6)).await;
+    let remaining = dispatcher.stop_and_collect(seconds(6)).await;
     assert_eq!(start.elapsed(), seconds(4));
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].revision, 2);
@@ -277,7 +277,7 @@ async fn stop_keeps_the_result_of_a_flush_that_finishes_within_grace() {
     assert!(dispatcher.groups().is_empty());
     dispatcher.insert(alert("ignored", 3, -1, 500));
     assert!(dispatcher.groups().is_empty());
-    assert!(dispatcher.stop(seconds(2)).await.is_empty());
+    assert!(dispatcher.stop_and_collect(seconds(2)).await.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -287,7 +287,7 @@ async fn stop_cancels_an_overdue_flush_at_the_shared_grace_deadline() {
     assert_eq!(flushes.recv().await.unwrap().now, at(1));
 
     let start = Instant::now();
-    let remaining = dispatcher.stop(seconds(3)).await;
+    let remaining = dispatcher.stop_and_collect(seconds(3)).await;
     assert_eq!(start.elapsed(), seconds(3));
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].revision, 1);
@@ -328,7 +328,7 @@ async fn routes_an_alert_to_two_groups_and_deduplicates_the_latest_revision_at_s
         assert_eq!(group.alerts.len(), 1);
         assert!(Arc::ptr_eq(&group.alerts[0], &latest));
     }
-    let remaining = dispatcher.stop(seconds(30)).await;
+    let remaining = dispatcher.stop_and_collect(seconds(30)).await;
     assert_eq!(remaining.len(), 1);
     assert!(Arc::ptr_eq(&remaining[0], &latest));
     tick(30).await;
@@ -440,7 +440,11 @@ fn concurrent_inserts_during_empty_group_removal_are_all_flushed() {
     }
     assert_eq!(observed, expected);
     assert!(dispatcher.groups().is_empty());
-    assert!(runtime.block_on(dispatcher.stop(Duration::ZERO)).is_empty());
+    assert!(
+        runtime
+            .block_on(dispatcher.stop_and_collect(Duration::ZERO))
+            .is_empty()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -682,4 +686,12 @@ async fn preflight_time_is_used_for_cache_admission() {
             .unwrap()
     );
     assert_eq!(replacement.planner.cached_count(), 0);
+}
+
+impl Dispatcher {
+    async fn stop_and_collect(&self, grace: Duration) -> Vec<Arc<Alert>> {
+        let (held, _) = self.drain(grace).await;
+        self.state.groups().clear();
+        held
+    }
 }

@@ -183,7 +183,8 @@ impl Silences {
     }
 
     /// Returns matching active silence IDs in ascending order.
-    pub fn silenced_by(&self, labels: &LabelSet, now: DateTime<Utc>) -> Vec<Uuid> {
+    #[cfg(test)]
+    fn silenced_by(&self, labels: &LabelSet, now: DateTime<Utc>) -> Vec<Uuid> {
         SilenceSnapshot {
             owner: self,
             now,

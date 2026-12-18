@@ -66,7 +66,7 @@ Labels whose names are not CEL identifiers, or are reserved words, need an index
 
 ### One deviation from standard CEL
 
-Reading a missing label gives `""` instead of an error. This applies to `labels.name` and `labels[expression]`. `has(labels.name)` and `"name" in labels` still report whether the label exists.
+Reading a missing label gives `""` instead of an error. This applies to `labels.name` and `labels[expression]`, including reads through compound expressions that return the label map. `has(labels.name)` and `"name" in labels` still report whether the label exists.
 
 ## Interactions
 

@@ -8,7 +8,7 @@ Finds the routes of an alert, collects alerts into groups and decides when a gro
 
 `planning.rs` owns the routing cache and builds ordered batches. `admission.rs` checks capacity and filters settled resolution replays. Ingestion publishes only through an admitted batch bound to the dispatcher that checked it. `mod.rs` maintains group membership and `scheduler.rs` runs timers and flushes.
 
-`handoff.rs` captures the latest revision per fingerprint and the ended members of each pending branch for reload preflight. The dispatcher merges live alerts into that map and restores pending resolutions from each saved group independently. During drain the replacement accepts updates with its timers stopped. Once the old timers exit, the final handoff copies deadlines and sorted fingerprints without retaining alert payloads. Reconciliation drops inherited resolutions that the old dispatcher has finished processing and preserves newer submissions before timers start.
+`handoff.rs` captures the latest revision per fingerprint and the ended members of each pending branch for reload preflight. The dispatcher uses the same bounded parallel planner as ingestion for live alerts. It restores pending resolutions from each saved group independently. Preflight holds exclusive access to the generation until the replacement is staged. A routing worker failure leaves the previous generation running and returns HTTP 503. During drain the replacement accepts updates with its timers stopped. Once the old timers exit, the final handoff copies deadlines and sorted fingerprints without retaining alert payloads. Reconciliation drops inherited resolutions that the old dispatcher has finished processing and preserves newer submissions before timers start.
 
 ## Interface
 
@@ -23,14 +23,10 @@ impl Router {
 
 pub use crate::config::RouteConfig as Route;
 
-pub struct Dispatcher;
+pub(crate) struct Dispatcher;
 impl Dispatcher {
-    pub fn new(router: Arc<Router>, notifier: Arc<dyn Flusher>, clock: Arc<dyn Clock>) -> Dispatcher;
-    pub fn insert(&self, alert: Arc<Alert>);
     pub fn groups(&self) -> Vec<GroupView>;
-    /// Stops all timers, waits up to `grace` for running flushes, cancels the
-    /// rest, and returns the alerts still held by groups, each one once.
-    pub async fn stop(&self, grace: Duration) -> Vec<Arc<Alert>>;
+    pub(crate) async fn stop(&self, grace: Duration);
 }
 
 pub struct GroupView {
@@ -42,10 +38,10 @@ pub struct GroupView {
 
 /// Implemented by notify. A trait, so that groups can be tested alone.
 #[async_trait]
-pub trait Flusher: Send + Sync {
+pub(crate) trait Flusher: Send + Sync {
     async fn flush(&self, flush: Flush) -> Result<(), FlushError>;
 }
-pub struct Flush {
+pub(crate) struct Flush {
     pub sources: Snapshot,
     pub group_key: String,
     pub group_labels: BTreeMap<String, String>,

@@ -71,13 +71,14 @@ The store is a map from fingerprint to `Arc<Alert>` behind one lock, which is ne
 
 | Existing alert | New alert | Result |
 |---|---|---|
-| Resolved | Any | The new alert as sent |
+| Resolved | Firing | Start a new firing. |
+| Resolved | Resolved | Ignore an older end or an unchanged replay. For the same end preserve the earlier start and allow corrected annotations or URL. |
 | Firing | Firing | Use the earlier `starts_at`. A defaulted deadline accepts the incoming deadline. An explicit deadline stays in effect until a later deadline replaces it. |
 | Firing | Resolved | Ignore a resolution ending strictly before the current start. Otherwise use the new alert with the earlier `starts_at`. |
 
 The chosen deadline keeps its source. An explicit deadline wins a tie. Repeated refreshes without `endsAt` can extend an explicit deadline but cannot shorten it. An accepted resolution takes effect immediately. An ignored replay preserves the original metadata and revision.
 
-An alert becomes resolved simply when its `ends_at` passes. There is no event for it. Whoever looks at an alert decides with one fixed `now`.
+An alert becomes resolved simply when its `ends_at` passes. A clock rollback cannot reopen an alert that ended by the time it was registered. There is no separate timer event for expiry. Whoever looks at an alert decides with one fixed `now`.
 
 ### Garbage collection
 

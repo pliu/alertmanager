@@ -31,7 +31,8 @@ struct IndexedRule {
 }
 
 impl Inhibitor {
-    pub fn new(rules: Vec<InhibitRule>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(rules: Vec<InhibitRule>) -> Self {
         Self::with_reporter(rules, Reporter::default())
     }
 
@@ -59,7 +60,8 @@ impl Inhibitor {
         }
     }
 
-    pub fn observe(&self, alert: &Arc<Alert>) {
+    #[cfg(test)]
+    pub(crate) fn observe(&self, alert: &Arc<Alert>) {
         self.apply(self.prepare([(alert, true)]));
     }
 
@@ -130,7 +132,12 @@ impl Inhibitor {
         }
     }
 
-    pub fn inhibited_by(&self, target: &LabelSet, now: DateTime<Utc>) -> Option<Fingerprint> {
+    #[cfg(test)]
+    pub(crate) fn inhibited_by(
+        &self,
+        target: &LabelSet,
+        now: DateTime<Utc>,
+    ) -> Option<Fingerprint> {
         self.snapshot().inhibited_by(target, now)
     }
 }

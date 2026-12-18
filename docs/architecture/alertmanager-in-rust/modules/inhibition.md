@@ -6,18 +6,7 @@ Decides whether an alert (the target) is muted because another alert (the source
 
 ## Interface
 
-```rust
-pub struct Inhibitor;
-impl Inhibitor {
-    pub fn new(rules: Vec<InhibitRule>) -> Inhibitor;
-    /// Adds or updates a possible source.
-    pub fn observe(&self, alert: &Arc<Alert>);
-    /// Removes alerts, unless a newer revision has been observed.
-    pub fn remove(&self, alerts: &[Arc<Alert>]);
-    /// The source that inhibits this alert, if any.
-    pub fn inhibited_by(&self, target: &LabelSet, now: DateTime<Utc>) -> Option<Fingerprint>;
-}
-```
+The internal `Inhibitor` separates selector evaluation in `prepare` from atomic index publication in `apply`. The dispatcher passes an immutable `Snapshot` to suppression evaluation, which queries `inhibited_by` using one fixed time. Keeping the snapshot in the flush request prevents a later batch from changing the source set for members already selected.
 
 ## Interactions
 

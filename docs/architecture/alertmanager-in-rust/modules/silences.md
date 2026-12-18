@@ -16,7 +16,7 @@ impl Silences {
     pub fn get(&self, id: Uuid) -> Option<Arc<Silence>>;
     pub fn list(&self) -> Vec<Arc<Silence>>;
     /// IDs of the active silences that match, in ascending order.
-    pub fn silenced_by(&self, labels: &LabelSet, now: DateTime<Utc>) -> Vec<Uuid>;
+    pub(crate) async fn snapshot(&self, now: DateTime<Utc>) -> SilenceSnapshot<'_>;
     /// Drops cached results for alerts that no longer exist.
     pub fn retain_cache(&self, existing: &HashSet<Fingerprint>);
 }
