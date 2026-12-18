@@ -1,3 +1,43 @@
+# Durable notification batching
+
+Both release builds used redb on the same local SSD on an Apple M4 Pro running macOS. The baseline was `b31f337`. Each pair ran sequentially with alternating order and a fresh data directory for each process. The table gives the median of six runs.
+
+| Workload | Before (ms) | Batched (ms) | Speedup |
+|---|---:|---:|---:|
+| 25 alerts, one group at a time | 9.56 | 9.66 | 0.99× |
+| 5,000 alerts, 20 groups | 455.63 | 176.85 | 2.58× |
+| 5,000 alerts, 200 groups | 3,492.62 | 371.17 | 9.41× |
+| 12,500 alerts, 500 groups | 8,597.90 | 750.95 | 11.45× |
+
+The isolated test used zero group wait and reported the median POST-to-output latency for 40 successive groups per run. It waited for the pending outbox count to reach zero between groups. Burst times span the first POST through the last queue event on stdout, including a 100 ms group wait. Four clients each sent a warm-up group before the measured burst. Every batch created a distinct group. The harness checked group membership and verified that the outbox drained after each run.
+
+Use the [benchmark harness](../scripts/alertmanager_check.py) to run the burst workloads on a deployment's storage. Set `TMPDIR` to a directory on that volume. Divide the total alert count by `observed_alerts_per_second` for the burst duration in seconds.
+
+```sh
+cargo build --release --locked --bins
+python3 scripts/alertmanager_check.py bench --batches 20 --batch-size 250
+python3 scripts/alertmanager_check.py bench --batches 200 --batch-size 25
+python3 scripts/alertmanager_check.py bench --batches 500 --batch-size 25
+```
+
+The measurements include the development queue. Broker latency, storage sync times and the number of groups ready together can change throughput substantially. The HTTP response still confirms acceptance in memory.
+
+<details>
+<summary>Individual timings in milliseconds</summary>
+
+| Groups | Version | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Run 6 |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | Before | 9.45 | 9.80 | 9.53 | 9.86 | 9.45 | 9.60 |
+| 1 | Batched | 9.79 | 9.94 | 9.58 | 9.55 | 9.64 | 9.67 |
+| 20 | Before | 476.84 | 454.09 | 457.18 | 445.30 | 457.61 | 449.94 |
+| 20 | Batched | 187.54 | 180.72 | 171.34 | 166.00 | 180.19 | 173.50 |
+| 200 | Before | 3425.22 | 3461.88 | 3547.02 | 3522.66 | 3510.91 | 3474.34 |
+| 200 | Batched | 374.48 | 369.36 | 368.33 | 372.97 | 382.64 | 365.41 |
+| 500 | Before | 8603.19 | 8670.07 | 8592.61 | 8620.83 | 8591.37 | 8540.60 |
+| 500 | Batched | 714.09 | 748.55 | 885.72 | 741.87 | 753.35 | 768.52 |
+
+</details>
+
 # Historical local webhook benchmark
 
 These results predate queue-only publishing. The current scripts measure Rust queue output on stdout and Go webhook arrival over HTTP. The team benchmark records acknowledgement counts and total reload time with memory before and after reload. Use the cited historical revisions for the original delivery and drain measurements.

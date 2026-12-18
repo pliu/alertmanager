@@ -777,3 +777,158 @@ async fn delete_sync_failure_retries_only_the_acknowledged_event() {
         );
     }
 }
+
+fn decision_for(key: &str) -> (NotificationEntry, Notification) {
+    let (mut entry, mut event) = decision();
+    event.group_key = key.into();
+    entry.key = NotificationKey::for_group(key.into());
+    (entry, event)
+}
+
+#[tokio::test]
+async fn concurrent_outbox_updates_share_syncs_and_reject_only_stale_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, countdown) = store_with_sync_fault(dir.path());
+    let (first, event) = decision();
+    let (other, other_event) = decision_for("other");
+    let (mut next, next_event) = decision();
+    next.updated_at += TimeDelta::seconds(1);
+
+    // Queue all requests before releasing the writer. One two-phase
+    // transaction uses two syncs regardless of the number of events.
+    let guard = store.inner.writer.lock().await;
+    countdown.store(100, Ordering::Relaxed);
+    let mut group = store.commit_notification(None, first.clone(), Some(event.clone()));
+    let mut stale = store.commit_notification(None, first.clone(), Some(decision().1));
+    let mut follow = store.commit_notification(
+        Some(Arc::new(first)),
+        next.clone(),
+        Some(next_event.clone()),
+    );
+    let mut independent = store.commit_notification(None, other.clone(), Some(other_event.clone()));
+    for request in [&mut group, &mut stale, &mut follow, &mut independent] {
+        assert!(futures_util::poll!(request).is_pending());
+    }
+    drop(guard);
+    let results = tokio::join!(group, stale, follow, independent);
+    assert_eq!(
+        results,
+        (Ok(()), Err(StoreError::StaleNotification), Ok(()), Ok(()))
+    );
+    assert_eq!(countdown.load(Ordering::Relaxed), 98);
+    assert_eq!(store.stats().pending, 3);
+    assert_eq!(store.notification(&next.key).as_deref(), Some(&next));
+    assert_eq!(store.notification(&other.key).as_deref(), Some(&other));
+    let heads = store.heads(&Default::default(), 10).await.unwrap().0;
+    assert_eq!(
+        heads,
+        [Arc::new(event.clone()), Arc::new(other_event.clone())]
+    );
+
+    let guard = store.inner.writer.lock().await;
+    let mut ack = store.acknowledge(&event);
+    let mut duplicate = store.acknowledge(&event);
+    let mut independent = store.acknowledge(&other_event);
+    for request in [&mut ack, &mut duplicate, &mut independent] {
+        assert!(futures_util::poll!(request).is_pending());
+    }
+    drop(guard);
+    tokio::try_join!(ack, duplicate, independent).unwrap();
+    assert_eq!(countdown.load(Ordering::Relaxed), 96);
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.stats().pending, 1);
+    assert_eq!(
+        store.heads(&Default::default(), 10).await.unwrap().0,
+        [Arc::new(next_event)]
+    );
+    assert_eq!(store.notification(&next.key).as_deref(), Some(&next));
+}
+
+#[tokio::test]
+async fn ambiguous_mixed_batch_recovers_all_changes_or_none() {
+    for fail_at in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, fault) = store_with_sync_fault(dir.path());
+        let (prior, old) = decision();
+        store
+            .commit_notification(None, prior, Some(old.clone()))
+            .await
+            .unwrap();
+        let (entry, new) = decision_for("new");
+        let (retired, _) = decision_for("retired");
+        let guard = store.inner.writer.lock().await;
+        fault.store(fail_at, Ordering::Relaxed);
+        let mut ack = store.acknowledge(&old);
+        let mut append = store.commit_notification(None, entry.clone(), Some(new.clone()));
+        let mut history = store.commit_notification(None, retired.clone(), None);
+        for request in [&mut ack, &mut append, &mut history] {
+            assert!(futures_util::poll!(request).is_pending());
+        }
+        drop(guard);
+        let (a, b, c) = tokio::join!(ack, append, history);
+        assert!(matches!(a, Err(StoreError::Io(_))));
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        let heads = store.heads(&Default::default(), 10).await.unwrap().0;
+        let committed = fail_at == 2;
+        assert_eq!(heads, [Arc::new(if committed { new } else { old })]);
+        for change in [entry, retired] {
+            assert_eq!(
+                store.notification(&change.key).as_deref(),
+                committed.then_some(&change)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_batch_waiters_and_the_writer_preserves_selected_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let tx = pause_disk_writes(&store).await;
+    let guard = store.inner.writer.lock().await;
+    let (skipped, _) = decision_for("cancelled");
+    cancel_pending(store.commit_notification(None, skipped, None));
+    let (first, event) = decision();
+    let (second, other) = decision_for("other");
+    let mut leader = store.commit_notification(None, first, Some(event));
+    let mut follower = store.commit_notification(None, second, Some(other));
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    drop(guard);
+    cancel_pending(leader);
+    assert!(store.snapshot().is_empty());
+    tx.abort().unwrap();
+    follower.await.unwrap();
+    drop(store.inner.writer.lock().await);
+    assert_eq!(store.snapshot().len(), 2);
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.snapshot().len(), 2);
+    assert_eq!(store.stats().pending, 2);
+}
+
+#[tokio::test]
+async fn a_burst_larger_than_the_batch_limit_drains_in_multiple_transactions() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let guard = store.inner.writer.lock().await;
+    let mut requests = Vec::new();
+    for i in 0..=batch::MAX_BATCH {
+        let (entry, event) = decision_for(&i.to_string());
+        let mut request = store.commit_notification(None, entry, Some(event));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        requests.push(request);
+    }
+    drop(guard);
+    // Only drive the first caller. The final request must still be waiting.
+    requests.remove(0).await.unwrap();
+    assert_eq!(store.stats().pending, batch::MAX_BATCH);
+    futures_util::future::try_join_all(requests).await.unwrap();
+    assert_eq!(store.stats().pending, batch::MAX_BATCH + 1);
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.stats().pending, batch::MAX_BATCH + 1);
+    assert_eq!(store.snapshot().len(), batch::MAX_BATCH + 1);
+}

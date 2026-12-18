@@ -1,3 +1,4 @@
+mod batch;
 mod disk;
 mod outbox;
 use crate::queue::Notification;
@@ -86,6 +87,13 @@ pub struct NotificationEntry {
 }
 
 impl NotificationEntry {
+    fn truncate_timestamps(&mut self) -> DateTime<Utc> {
+        self.notified_at = truncate_to_millis(self.notified_at);
+        self.updated_at = truncate_to_millis(self.updated_at);
+        self.expires_at = truncate_to_millis(self.expires_at);
+        self.expires_at
+    }
+
     pub(crate) fn knows(&self, fp: Fingerprint, now: DateTime<Utc>) -> bool {
         self.firing.contains(&fp) && self.valid_member(fp, now)
     }
@@ -134,17 +142,12 @@ impl Record {
                 record.expires_at = truncate_to_millis(record.expires_at);
                 record.expires_at
             }
-            Self::Notification(record) => {
-                record.notified_at = truncate_to_millis(record.notified_at);
-                record.updated_at = truncate_to_millis(record.updated_at);
-                record.expires_at = truncate_to_millis(record.expires_at);
-                record.expires_at
-            }
+            Self::Notification(record) => record.truncate_timestamps(),
         }
     }
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum StoreError {
     #[error("notification history changed before commit")]
     StaleNotification,
@@ -258,7 +261,7 @@ impl Store {
             inner: Arc::new(StoreInner {
                 state: RwLock::new(state),
                 writer: Arc::new(Mutex::new(Some(disk))),
-                changed: Default::default(),
+                ..StoreInner::default()
             }),
         })
     }
@@ -366,23 +369,11 @@ impl NotificationLog for Store {
             ));
         }
         self.inner
-            .update(move |store, database| {
-                let pending = {
-                    let state = store.state.read().unwrap();
-                    if state.notifications.get(&entry.key) != previous.as_ref() {
-                        return Err(StoreError::StaleNotification);
-                    }
-                    event
-                        .map(|event| state.outbox.next().map(|seq| (seq, event)))
-                        .transpose()?
-                };
-                let mut record = Record::Notification(entry);
-                record.truncate_timestamps();
-                if !store.commit(database, std::iter::once(record), pending)? {
-                    return Err(StoreError::StaleNotification);
-                }
-                Ok(())
-            })
+            .submit(batch::Write::Commit(Box::new(batch::Decision {
+                previous,
+                entry,
+                event,
+            })))
             .await
     }
 
@@ -431,6 +422,21 @@ struct State {
 }
 
 impl State {
+    fn apply(&mut self, writes: impl IntoIterator<Item = (Record, Vec<u8>)>) {
+        for (record, _) in writes {
+            match record {
+                Record::Silence(record) => {
+                    self.silences.insert(record.id, Arc::new(record));
+                    self.silence_revision += 1;
+                }
+                Record::Notification(record) => {
+                    self.notifications
+                        .insert(record.key.clone(), Arc::new(record));
+                }
+            }
+        }
+    }
+
     fn reconcile(&mut self, mut persisted: Self) {
         let changed_or_removed = self
             .silences
@@ -461,6 +467,7 @@ impl State {
 
 #[derive(Debug, Default)]
 struct StoreInner {
+    batch: std::sync::Mutex<batch::Queue>,
     changed: tokio::sync::Notify,
     state: RwLock<State>,
     writer: Arc<Mutex<Option<disk::Disk>>>,
@@ -472,6 +479,14 @@ impl StoreInner {
         operation: impl FnOnce(&Self, Option<&redb::Database>) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
         let guard = self.writer.clone().lock_owned().await;
+        self.update_locked(guard, operation).await
+    }
+
+    async fn update_locked<T: Send + 'static>(
+        self: &Arc<Self>,
+        guard: tokio::sync::OwnedMutexGuard<Option<disk::Disk>>,
+        operation: impl FnOnce(&Self, Option<&redb::Database>) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
         if guard.is_none() {
             let _guard = guard;
             return operation(self, None);
@@ -508,15 +523,6 @@ impl StoreInner {
         database: Option<&redb::Database>,
         records: impl ExactSizeIterator<Item = Record>,
     ) -> Result<bool, StoreError> {
-        self.commit(database, records, None)
-    }
-
-    fn commit(
-        &self,
-        database: Option<&redb::Database>,
-        records: impl ExactSizeIterator<Item = Record>,
-        pending: Option<(u64, Notification)>,
-    ) -> Result<bool, StoreError> {
         let mut writes = Vec::with_capacity(records.len());
         for record in records {
             let state = self.state.read().unwrap();
@@ -538,26 +544,9 @@ impl StoreInner {
             writes.push((record, json));
         }
         if let Some(database) = database {
-            disk::insert(database, &writes, pending.as_ref())?;
+            disk::write(database, &writes, &[], std::iter::empty())?;
         }
-        let mut state = self.state.write().unwrap();
-        if let Some((sequence, event)) = pending {
-            state.outbox.push(sequence, event, database.is_none());
-            self.changed.notify_one();
-        }
-        for (record, _) in writes {
-            match record {
-                Record::Silence(record) => {
-                    state.silences.insert(record.id, Arc::new(record));
-                    state.silence_revision += 1;
-                }
-                Record::Notification(record) => {
-                    state
-                        .notifications
-                        .insert(record.key.clone(), Arc::new(record));
-                }
-            }
-        }
+        self.state.write().unwrap().apply(writes);
         Ok(true)
     }
 

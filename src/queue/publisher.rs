@@ -63,10 +63,14 @@ pub(crate) async fn run(
             }
             tokio::select! {
                 Some(result) = active.join_next(), if !active.is_empty() => {
-                    let (id, retry) = result.expect("outbox publish task failed");
-                    busy.remove(&id);
-                    if let Some(delay) = retry {
-                        retries.insert(id, delay);
+                    // One durable commit can finish many acknowledgements.
+                    // Refill all available slots in the next outbox read.
+                    for result in std::iter::once(result).chain(std::iter::from_fn(|| active.try_join_next())) {
+                        let (id, retry) = result.expect("outbox publish task failed");
+                        busy.remove(&id);
+                        if let Some(delay) = retry {
+                            retries.insert(id, delay);
+                        }
                     }
                 }
                 _ = outbox.changed().notified(), if active.len() < CONCURRENCY => {}

@@ -53,9 +53,9 @@ pub(super) struct Index {
 }
 
 impl Index {
-    pub(super) fn next(&self) -> Result<u64, StoreError> {
+    pub(super) fn next(&self, offset: usize) -> Result<u64, StoreError> {
         self.last
-            .checked_add(1)
+            .checked_add(1 + offset as u64)
             .ok_or_else(|| StoreError::Corrupt("outbox sequence exhausted".into()))
     }
 
@@ -77,7 +77,7 @@ impl Index {
         self.count += 1;
     }
 
-    fn pop(&mut self, key: &str) {
+    pub(super) fn pop(&mut self, key: &str) {
         let group = self.groups.get_mut(key).unwrap();
         let item = group.pop_front().unwrap();
         let group_key = self.heads.remove(&(item.ready, item.sequence)).unwrap();
@@ -89,8 +89,12 @@ impl Index {
         self.count -= 1;
     }
 
-    fn head(&self, key: &str) -> Option<&Item> {
-        self.groups.get(key)?.front()
+    pub(super) fn head_sequence(&self, key: &str, id: Uuid) -> Option<u64> {
+        self.groups
+            .get(key)?
+            .front()
+            .filter(|item| item.id == id)
+            .map(|item| item.sequence)
     }
 }
 
@@ -164,22 +168,10 @@ impl Outbox for Store {
     }
 
     async fn acknowledge(&self, event: &Notification) -> Result<(), StoreError> {
-        let key = event.group_key.clone();
-        let id = event.id;
         self.inner
-            .update(move |store, db| {
-                let sequence = {
-                    let state = store.state.read().unwrap();
-                    let Some(item) = state.outbox.head(&key).filter(|item| item.id == id) else {
-                        return Ok(());
-                    };
-                    item.sequence
-                };
-                if let Some(db) = db {
-                    disk::acknowledge(db, sequence)?;
-                }
-                store.state.write().unwrap().outbox.pop(&key);
-                Ok(())
+            .submit(super::batch::Write::Ack {
+                key: event.group_key.clone(),
+                id: event.id,
             })
             .await
     }

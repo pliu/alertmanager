@@ -280,23 +280,15 @@ pub(super) fn read_events(
     .collect()
 }
 
-pub(super) fn acknowledge(database: &Database, sequence: u64) -> Result<(), StoreError> {
-    let tx = begin_write(database)?;
-    tx.open_table(OUTBOX)
-        .map_err(io_error)?
-        .remove(sequence)
-        .map_err(io_error)?;
-    tx.commit().map_err(io_error)
-}
-
 fn notification_key(key: &NotificationKey) -> Result<String, StoreError> {
     serde_json::to_string(&[&key.group_key, &key.receiver, &key.integration]).map_err(corrupt)
 }
 
-pub(super) fn insert(
+pub(super) fn write<'a>(
     database: &Database,
-    writes: &[(Record, Vec<u8>)],
-    pending: Option<&(u64, Notification)>,
+    writes: impl IntoIterator<Item = &'a (Record, Vec<u8>)>,
+    pending: &[(u64, Notification)],
+    acknowledged: impl ExactSizeIterator<Item = u64>,
 ) -> Result<(), StoreError> {
     let tx = begin_write(database)?;
     for (record, json) in writes {
@@ -309,16 +301,20 @@ pub(super) fn insert(
             .insert(key.as_str(), json.as_slice())
             .map_err(io_error)?;
     }
-    if let Some((sequence, event)) = pending {
-        let bytes = super::encode(event)?;
-        if tx
-            .open_table(OUTBOX)
-            .map_err(io_error)?
-            .insert(*sequence, bytes.as_slice())
-            .map_err(io_error)?
-            .is_some()
-        {
-            return Err(corrupt("outbox sequence already exists"));
+    if !pending.is_empty() || acknowledged.len() > 0 {
+        let mut outbox = tx.open_table(OUTBOX).map_err(io_error)?;
+        for sequence in acknowledged {
+            outbox.remove(sequence).map_err(io_error)?;
+        }
+        for (sequence, event) in pending {
+            let bytes = super::encode(event)?;
+            if outbox
+                .insert(*sequence, bytes.as_slice())
+                .map_err(io_error)?
+                .is_some()
+            {
+                return Err(corrupt("outbox sequence already exists"));
+            }
         }
     }
     tx.commit().map_err(io_error)
