@@ -17,33 +17,19 @@ pub struct PairSelector {
     joins: Vec<(String, String)>,
     source_filter: Option<IdedExpr>,
     target_filter: Option<IdedExpr>,
-    #[cfg(test)]
-    residual: Option<IdedExpr>,
 }
 
 impl PairSelector {
     pub fn compile(source: &str) -> Result<Self, SelectorError> {
         let (mut expression, info, depth) = prepare(source, LabelScope::Pair)?;
         let mut joins = Vec::new();
-        // A rule whose root is a disjunction stays in the residual class.
+        // A top-level disjunction has no required conjuncts to index.
         let mut parts = if binary_args(&expression, operators::LOGICAL_OR).is_some() {
-            PartialExpressions {
-                #[cfg(test)]
-                residual: Some(expression.clone()),
-                ..Default::default()
-            }
+            PartialExpressions::default()
         } else {
             split(&expression, &mut joins)
         };
-        for part in [
-            &mut parts.source,
-            &mut parts.target,
-            #[cfg(test)]
-            &mut parts.residual,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for part in [&mut parts.source, &mut parts.target].into_iter().flatten() {
             guard_value(part);
         }
         guard_value(&mut expression);
@@ -58,8 +44,6 @@ impl PairSelector {
             joins,
             source_filter: parts.source,
             target_filter: parts.target,
-            #[cfg(test)]
-            residual: parts.residual,
         })
     }
 
@@ -90,16 +74,6 @@ impl PairSelector {
                 target: Some(target.label_map()),
             },
         )
-    }
-
-    /// Conjuncts that are neither joins nor exclusive to one alert.
-    #[cfg(test)]
-    pub(super) fn residual_matches(
-        &self,
-        source: &LabelSet,
-        target: &LabelSet,
-    ) -> Result<bool, EvalError> {
-        self.part_matches(self.residual.as_ref(), &PairLabels::new(source, target))
     }
 
     /// Evaluate the full expression with CEL's conjunction and error semantics.
@@ -151,8 +125,6 @@ impl VariableResolver for PairLabels<'_> {
 struct PartialExpressions {
     source: Option<IdedExpr>,
     target: Option<IdedExpr>,
-    #[cfg(test)]
-    residual: Option<IdedExpr>,
 }
 
 fn split(node: &IdedExpr, joins: &mut Vec<(String, String)>) -> PartialExpressions {
@@ -162,8 +134,6 @@ fn split(node: &IdedExpr, joins: &mut Vec<(String, String)>) -> PartialExpressio
         return PartialExpressions {
             source: conjunction(node.id, left.source, right.source),
             target: conjunction(node.id, left.target, right.target),
-            #[cfg(test)]
-            residual: conjunction(node.id, left.residual, right.residual),
         };
     }
 
@@ -177,9 +147,6 @@ fn split(node: &IdedExpr, joins: &mut Vec<(String, String)>) -> PartialExpressio
         ) {
             (true, false) => &mut parts.source,
             (false, true) => &mut parts.target,
-            #[cfg(test)]
-            _ => &mut parts.residual,
-            #[cfg(not(test))]
             _ => return parts,
         };
         *part = Some(node.clone());

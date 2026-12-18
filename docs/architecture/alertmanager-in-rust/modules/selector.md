@@ -119,6 +119,6 @@ The rewritten tree is split at its top-level `&&` operators, recursively. Each p
 | Join | `==` between one literal-named label of `source` and one of `target`, in either order |
 | Source only | Refers to `source` but not `target` |
 | Target only | Refers to `target` but not `source` |
-| Residual | Everything else, including parts that refer to neither |
+| Full expression only | Everything else, including parts that refer to neither |
 
-Compilation extracts joins and the two single-alert filters. Tests build a residual expression to check that splitting the selector preserves its meaning. Production evaluates the filters and the full expression. Only evaluation of the entire expression establishes a match within the shared iteration and value budgets. A class without parts matches everything. An expression with a top-level `||` is a single residual part, which is correct but slow.
+Compilation extracts required label equalities and single-alert filters. They can exclude candidate pairs. Only evaluation of the full expression establishes a match within the shared iteration and value budgets. A top-level `||` skips extraction. Tests check that every matching pair passes the extracted filters and joins.

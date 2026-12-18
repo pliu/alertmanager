@@ -373,7 +373,6 @@ fn pair_selector_splits_the_overview_rule() {
     assert_eq!(selector.source_matches(&warning), Ok(false));
     assert_eq!(selector.target_matches(&warning), Ok(true));
     assert_eq!(selector.target_matches(&critical), Ok(false));
-    assert_eq!(selector.residual_matches(&warning, &critical), Ok(true));
     assert_eq!(selector.matches(&critical, &warning), Ok(true));
     assert_eq!(selector.matches(&warning, &critical), Ok(false));
     assert_eq!(selector.matches(&critical, &other_cluster), Ok(false));
@@ -410,7 +409,6 @@ fn pair_selector_recognizes_literal_joins_and_other_conjuncts() {
     assert_eq!(selector.source_matches(&unequal), Ok(false));
     assert_eq!(selector.target_matches(&equal), Ok(true));
     assert_eq!(selector.target_matches(&unequal), Ok(false));
-    assert_eq!(selector.residual_matches(&unequal, &equal), Ok(false));
     assert_eq!(selector.matches(&empty, &empty), Ok(false));
 
     let join = PairSelector::compile("source.labels.a == target.labels.b").unwrap();
@@ -418,7 +416,6 @@ fn pair_selector_recognizes_literal_joins_and_other_conjuncts() {
     assert_eq!(empty.get("a"), empty.get("b"));
     assert_eq!(join.source_matches(&empty), Ok(true));
     assert_eq!(join.target_matches(&empty), Ok(true));
-    assert_eq!(join.residual_matches(&equal, &empty), Ok(true));
     assert_eq!(join.matches(&empty, &empty), Ok(true));
 
     for (expression, expected) in [
@@ -431,7 +428,7 @@ fn pair_selector_recognizes_literal_joins_and_other_conjuncts() {
         assert_eq!(selector.source_matches(&equal), Ok(true), "{expression}");
         assert_eq!(selector.target_matches(&empty), Ok(true), "{expression}");
         assert_eq!(
-            selector.residual_matches(&equal, &equal),
+            selector.matches(&equal, &equal),
             Ok(expected),
             "{expression}"
         );
@@ -462,11 +459,6 @@ fn pair_selector_does_not_split_inside_other_operators_or_macros() {
         assert_eq!(selector.source_matches(&source), Ok(true), "{expression}");
         assert_eq!(selector.target_matches(&target), Ok(true), "{expression}");
         assert_eq!(
-            selector.residual_matches(&source, &target),
-            Ok(expected),
-            "{expression}"
-        );
-        assert_eq!(
             selector.matches(&source, &target),
             Ok(expected),
             "{expression}"
@@ -483,7 +475,6 @@ fn pair_selector_does_not_split_inside_other_operators_or_macros() {
     assert_eq!(selector.source_matches(&target), Ok(false));
     assert_eq!(selector.target_matches(&target), Ok(true));
     assert_eq!(selector.target_matches(&source), Ok(false));
-    assert_eq!(selector.residual_matches(&target, &source), Ok(true));
 }
 
 #[test]
@@ -512,29 +503,38 @@ fn pair_selector_rejects_invalid_variables_and_results() {
 fn pair_selector_reports_runtime_errors_in_full_and_partial_checks() {
     let empty = LabelSet::empty();
     let with_a = labels(&[("a", "text")]);
-    for expression in [
-        "has(source.labels.a) ? source.labels.a : false",
-        "has(target.labels.a) ? target.labels.a : false",
-        "has(source.labels.a) ? target.labels.a : false",
+    for (expression, source_error, target_error) in [
+        (
+            "has(source.labels.a) ? source.labels.a : false",
+            true,
+            false,
+        ),
+        (
+            "has(target.labels.a) ? target.labels.a : false",
+            false,
+            true,
+        ),
+        (
+            "has(source.labels.a) ? target.labels.a : false",
+            false,
+            false,
+        ),
     ] {
         let selector = PairSelector::compile(expression).unwrap();
-        let partial_errors: Vec<_> = [
-            selector.source_matches(&with_a),
-            selector.target_matches(&with_a),
-            selector.residual_matches(&with_a, &with_a),
-        ]
-        .into_iter()
-        .filter_map(Result::err)
-        .collect();
-        assert_eq!(partial_errors.len(), 1, "{expression}");
-        for error in [
-            &partial_errors[0],
-            &selector.matches(&with_a, &with_a).unwrap_err(),
+        for (result, should_err) in [
+            (selector.source_matches(&with_a), source_error),
+            (selector.target_matches(&with_a), target_error),
+            (selector.matches(&with_a, &with_a), true),
         ] {
-            assert!(
-                error.message.contains("must return a boolean"),
-                "{expression}: {error}"
-            );
+            if should_err {
+                let error = result.unwrap_err();
+                assert!(
+                    error.message.contains("must return a boolean"),
+                    "{expression}: {error}"
+                );
+            } else {
+                assert_eq!(result, Ok(true), "{expression}");
+            }
         }
     }
 
@@ -558,7 +558,7 @@ fn pair_selector_reports_runtime_errors_in_full_and_partial_checks() {
 }
 
 #[test]
-fn pair_selector_partial_checks_agree_with_the_full_expression() {
+fn pair_selector_prefilters_never_exclude_a_full_match() {
     let label_sets = [
         LabelSet::empty(),
         labels(&[
@@ -605,10 +605,9 @@ fn pair_selector_partial_checks_agree_with_the_full_expression() {
                     .all(|(s, t)| source.get(s) == target.get(t));
                 let source_matches = selector.source_matches(source).unwrap();
                 let target_matches = selector.target_matches(target).unwrap();
-                let residual_matches = selector.residual_matches(source, target).unwrap();
-                assert_eq!(
-                    selector.matches(source, target),
-                    Ok(joins_equal && source_matches && target_matches && residual_matches),
+                assert!(
+                    !selector.matches(source, target).unwrap()
+                        || (joins_equal && source_matches && target_matches),
                     "{expression}, source {source:?}, target {target:?}",
                 );
             }
