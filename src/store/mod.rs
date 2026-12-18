@@ -169,7 +169,7 @@ impl Store {
         Ok(Self {
             inner: Arc::new(StoreInner {
                 state: RwLock::new(state),
-                writer: Arc::new(Mutex::new(Some(disk))),
+                disk: Some(RwLock::new(disk)),
                 ..StoreInner::default()
             }),
         })
@@ -337,13 +337,19 @@ struct StoreInner {
     batch: std::sync::Mutex<batch::Queue>,
     changed: tokio::sync::Notify,
     state: RwLock<State>,
-    writer: Arc<Mutex<Option<disk::Disk>>>,
+    writer: Arc<Mutex<()>>,
+    // Ordinary redb reads and writes share the handle. Only recovery replaces it.
+    disk: Option<RwLock<disk::Disk>>,
 }
 
 impl StoreInner {
     async fn settle(self: &Arc<Self>) -> Result<(), StoreError> {
         let guard = self.writer.clone().lock_owned().await;
-        if guard.as_ref().is_some_and(|disk| disk.needs_reopen) {
+        if self
+            .disk
+            .as_ref()
+            .is_some_and(|slot| slot.read().unwrap().needs_reopen)
+        {
             self.update_locked(guard, |_, db| db.map(|_| ())).await?;
         }
         Ok(())
@@ -360,7 +366,7 @@ impl StoreInner {
 
     async fn update_locked<T: Send + 'static>(
         self: &Arc<Self>,
-        guard: tokio::sync::OwnedMutexGuard<Option<disk::Disk>>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         operation: impl FnOnce(
             &Self,
             Result<Option<&redb::Database>, StoreError>,
@@ -368,7 +374,7 @@ impl StoreInner {
         + Send
         + 'static,
     ) -> Result<T, StoreError> {
-        if guard.is_none() {
+        if self.disk.is_none() {
             let _guard = guard;
             return operation(self, Ok(None));
         }
@@ -378,23 +384,25 @@ impl StoreInner {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             // Drop the worker's store reference before releasing the writer lock.
-            let mut guard = guard;
+            let _guard = guard;
             let store = store;
-            let disk = guard.as_mut().expect("redb writer has a disk");
-            let recovered = match disk.recover() {
-                Ok(state) => state,
-                Err(err) => return operation(&store, Err(err)),
-            };
-            if let Some(persisted) = recovered {
-                // A failed commit may have reached disk. Read back its actual
-                // outcome before evaluating the next merge or purge.
+            let slot = store.disk.as_ref().unwrap();
+            if slot.read().unwrap().needs_reopen {
+                let mut disk = slot.write().unwrap();
+                let persisted = match disk.recover() {
+                    Ok(state) => state,
+                    Err(err) => return operation(&store, Err(err)),
+                };
+                // Keep reads excluded until both the handle and index agree.
                 store.state.write().unwrap().reconcile(persisted);
                 store.changed.notify_one();
             }
+            let disk = slot.read().unwrap();
             let database = disk.database.as_ref().expect("recovered database is open");
             let result = operation(&store, Ok(Some(database)));
             if matches!(&result, Err(StoreError::Io(_))) {
-                disk.needs_reopen = true;
+                drop(disk);
+                slot.write().unwrap().needs_reopen = true;
                 store.changed.notify_one();
             }
             result

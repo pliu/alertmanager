@@ -20,6 +20,9 @@ pub struct OutboxStats {
 #[async_trait]
 pub trait Outbox: Send + Sync {
     fn stats(&self) -> OutboxStats;
+    fn is_empty(&self) -> bool {
+        self.stats().pending == 0
+    }
     fn changed(&self) -> &Notify;
     /// Defer only this group. Retry timing is process-local.
     fn defer(&self, event: &Notification, until: Instant);
@@ -124,6 +127,10 @@ impl Index {
 
 #[async_trait]
 impl Outbox for Store {
+    fn is_empty(&self) -> bool {
+        self.inner.state.read().unwrap().outbox.count == 0
+    }
+
     fn stats(&self) -> OutboxStats {
         let state = self.inner.state.read().unwrap();
         let index = &state.outbox;
@@ -151,36 +158,30 @@ impl Outbox for Store {
         skip: &HashSet<Uuid>,
         limit: usize,
     ) -> Result<(Vec<Arc<Notification>>, Option<Instant>), StoreError> {
+        if self.inner.disk.is_none() {
+            return self.inner.read_heads(None, skip, limit);
+        }
+        let store = self.inner.clone();
+        let excluded = skip.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let disk = store.disk.as_ref().unwrap().read().unwrap();
+            if disk.needs_reopen {
+                return None;
+            }
+            // An acknowledgement can remove a selected row before begin_read.
+            // Retry under the writer to distinguish this race from corruption.
+            store
+                .read_heads(disk.database.as_ref(), &excluded, limit)
+                .ok()
+        })
+        .await
+        .map_err(|error| StoreError::Io(error.to_string()))?;
+        if let Some(result) = result {
+            return Ok(result);
+        }
         let skip = skip.clone();
         self.inner
-            .update(move |store, db| {
-                let state = store.state.read().unwrap();
-                let index = &state.outbox;
-                let now = Instant::now();
-                let mut wake = None;
-                let selected = index
-                    .heads
-                    .values()
-                    .map(|key| &index.groups[key][0])
-                    .filter(|item| !skip.contains(&item.id))
-                    .take_while(|item| {
-                        if item.ready > now {
-                            wake = Some(item.ready);
-                            return false;
-                        }
-                        true
-                    })
-                    .take(limit);
-                let events = match db {
-                    Some(db) => {
-                        let keys: Vec<_> = selected.map(|item| (item.sequence, item.id)).collect();
-                        drop(state);
-                        disk::read_events(db, keys.into_iter())?
-                    }
-                    None => selected.map(|item| item.memory.clone().unwrap()).collect(),
-                };
-                Ok((events, wake))
-            })
+            .update(move |store, db| store.read_heads(db, &skip, limit))
             .await
     }
 
@@ -191,5 +192,43 @@ impl Outbox for Store {
                 id: event.id,
             })
             .await
+    }
+}
+
+type Heads = (Vec<Arc<Notification>>, Option<Instant>);
+
+impl super::StoreInner {
+    fn read_heads(
+        &self,
+        db: Option<&redb::Database>,
+        skip: &HashSet<Uuid>,
+        limit: usize,
+    ) -> Result<Heads, StoreError> {
+        let state = self.state.read().unwrap();
+        let index = &state.outbox;
+        let now = Instant::now();
+        let mut wake = None;
+        let selected = index
+            .heads
+            .values()
+            .map(|key| &index.groups[key][0])
+            .filter(|item| !skip.contains(&item.id))
+            .take_while(|item| {
+                if item.ready > now {
+                    wake = Some(item.ready);
+                    return false;
+                }
+                true
+            })
+            .take(limit);
+        let events = match db {
+            Some(db) => {
+                let keys: Vec<_> = selected.map(|item| (item.sequence, item.id)).collect();
+                drop(state);
+                disk::read_events(db, keys.into_iter())?
+            }
+            None => selected.map(|item| item.memory.clone().unwrap()).collect(),
+        };
+        Ok((events, wake))
     }
 }

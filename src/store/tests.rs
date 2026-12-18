@@ -290,17 +290,19 @@ async fn cancelling_callers_keeps_disk_and_memory_in_sync() {
 }
 
 async fn close_disk(store: &Store) {
-    // The writer lock waits for the commit and cache update. The detached
-    // worker's owned guard can still hold an Arc to the mutex after unlocking,
-    // so close redb explicitly before the test reopens the same file.
-    let disk = store.inner.writer.lock().await.take().unwrap();
-    disk.database.unwrap().close().unwrap();
+    let _guard = store.inner.writer.lock().await;
+    let mut disk = store.inner.disk.as_ref().unwrap().write().unwrap();
+    disk.database.take().unwrap().close().unwrap();
 }
 
 pub(crate) async fn pause_disk_writes(store: &Store) -> redb::WriteTransaction {
-    let guard = store.inner.writer.lock().await;
-    guard
+    let _guard = store.inner.writer.lock().await;
+    store
+        .inner
+        .disk
         .as_ref()
+        .unwrap()
+        .read()
         .unwrap()
         .database
         .as_ref()
@@ -372,7 +374,7 @@ fn store_with_sync_fault(data_dir: &Path) -> (Store, Arc<AtomicUsize>) {
         .unwrap();
     let store = Store {
         inner: Arc::new(StoreInner {
-            writer: Arc::new(Mutex::new(Some(disk::Disk::new(path, database)))),
+            disk: Some(RwLock::new(disk::Disk::new(path, database))),
             ..StoreInner::default()
         }),
     };
@@ -871,8 +873,8 @@ async fn recovery_preserves_backoff_for_the_same_head_only() {
     // A committed removal followed by a reopen before the cache catches
     // up must not transfer the old head's deadline to its successor.
     {
-        let mut guard = store.inner.writer.lock().await;
-        let disk = guard.as_mut().unwrap();
+        let _guard = store.inner.writer.lock().await;
+        let mut disk = store.inner.disk.as_ref().unwrap().write().unwrap();
         disk::write(disk.database.as_ref().unwrap(), &[], &[], [1].into_iter()).unwrap();
         disk.needs_reopen = true;
     }
@@ -885,15 +887,17 @@ async fn recovery_preserves_backoff_for_the_same_head_only() {
 async fn failed_reopen_reports_the_original_error_to_every_batch_member() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    let mut guard = store.inner.writer.lock().await;
-    let disk = guard.as_mut().unwrap();
-    let tx = disk.database.as_ref().unwrap().begin_write().unwrap();
-    tx.open_table(disk::META)
-        .unwrap()
-        .insert("version", 99)
-        .unwrap();
-    tx.commit().unwrap();
-    disk.needs_reopen = true;
+    let guard = store.inner.writer.lock().await;
+    {
+        let mut disk = store.inner.disk.as_ref().unwrap().write().unwrap();
+        let tx = disk.database.as_ref().unwrap().begin_write().unwrap();
+        tx.open_table(disk::META)
+            .unwrap()
+            .insert("version", 99)
+            .unwrap();
+        tx.commit().unwrap();
+        disk.needs_reopen = true;
+    }
     let (entry, event) = decision();
     let mut leader = store.commit_notification(None, entry, None);
     let mut peer = store.acknowledge(&event);
@@ -902,4 +906,25 @@ async fn failed_reopen_reports_the_original_error_to_every_batch_member() {
     drop(guard);
     let expected = Err(StoreError::UnsupportedVersion(99));
     assert_eq!(tokio::join!(leader, peer), (expected.clone(), expected));
+}
+
+#[tokio::test]
+async fn committed_heads_are_readable_while_a_writer_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let (entry, event) = decision();
+    store
+        .commit_notification(None, entry, Some(event.clone()))
+        .await
+        .unwrap();
+    let _guard = store.inner.writer.lock().await;
+    let heads = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        store.heads(&Default::default(), 1),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .0;
+    assert_eq!(*heads[0], event);
 }

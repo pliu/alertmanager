@@ -47,11 +47,11 @@ pub(crate) async fn run(
         _ = &mut worker => return,
         result = stop => if result.is_err() { return; },
     }
-    if outbox.stats().pending != 0 {
+    if !outbox.is_empty() {
         // Any incomplete attempts remain on disk. A broker outage cannot
         // hold shutdown open indefinitely.
         let wait = async {
-            while outbox.stats().pending != 0 {
+            while !outbox.is_empty() {
                 sleep(Duration::from_millis(10)).await;
             }
         };
@@ -67,9 +67,7 @@ async fn publish_ready(
     queue: &Arc<dyn NotificationQueue>,
     metrics: &PublishMetrics,
 ) -> Result<(), tokio::task::JoinError> {
-    // Acknowledgements and reads both acquire the store writer lock.
-    // Poll each attempt independently so a queued writer cannot stall
-    // behind a read awaiting the same lock.
+    // Independent groups can publish and acknowledge concurrently.
     let mut active = JoinSet::new();
     let mut busy = HashSet::new();
     let mut retries = HashMap::new();

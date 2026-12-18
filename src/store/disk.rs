@@ -38,10 +38,8 @@ impl Disk {
         }
     }
 
-    pub(super) fn recover(&mut self) -> Result<Option<State>, StoreError> {
-        if !self.needs_reopen {
-            return Ok(None);
-        }
+    pub(super) fn recover(&mut self) -> Result<State, StoreError> {
+        debug_assert!(self.needs_reopen);
 
         // Keep the file locked until the retry. If reopen fails, the next
         // writer retries recovery without using the poisoned handle.
@@ -50,7 +48,7 @@ impl Disk {
         let state = load(&database)?;
         self.database = Some(database);
         self.needs_reopen = false;
-        Ok(Some(state))
+        Ok(state)
     }
 }
 
