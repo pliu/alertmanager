@@ -268,7 +268,7 @@ pub(super) fn read_events(
 }
 
 pub(super) fn write_silence(database: &Database, silence: &Silence) -> Result<(), StoreError> {
-    let json = super::encode(silence)?;
+    let json = encode(silence)?;
     let tx = begin_write(database)?;
     tx.open_table(SILENCES)
         .map_err(io_error)?
@@ -279,12 +279,13 @@ pub(super) fn write_silence(database: &Database, silence: &Silence) -> Result<()
 
 pub(super) fn write<'a>(
     database: &Database,
-    writes: impl IntoIterator<Item = &'a (NotificationEntry, Vec<u8>)>,
+    writes: impl IntoIterator<Item = &'a NotificationEntry>,
     pending: &[(u64, Notification)],
     acknowledged: impl ExactSizeIterator<Item = u64>,
 ) -> Result<(), StoreError> {
     let tx = begin_write(database)?;
-    for (record, json) in writes {
+    for record in writes {
+        let json = encode(record)?;
         tx.open_table(NOTIFICATIONS)
             .map_err(io_error)?
             .insert(record.group_key.as_str(), json.as_slice())
@@ -296,7 +297,7 @@ pub(super) fn write<'a>(
             outbox.remove(sequence).map_err(io_error)?;
         }
         for (sequence, event) in pending {
-            let bytes = super::encode(event)?;
+            let bytes = encode(event)?;
             if outbox
                 .insert(*sequence, bytes.as_slice())
                 .map_err(io_error)?
@@ -484,4 +485,8 @@ mod tests {
             Err(StoreError::Io(message)) if message.contains("injected failure opening the data directory")
         ));
     }
+}
+
+fn encode(record: &impl serde::Serialize) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec(record).map_err(|error| StoreError::Corrupt(error.to_string()))
 }

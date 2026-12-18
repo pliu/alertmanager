@@ -553,6 +553,30 @@ fn decision() -> (NotificationEntry, Notification) {
 }
 
 #[tokio::test]
+async fn notification_versions_must_advance_at_disk_precision() {
+    let store = Store::in_memory();
+    let (history, event) = decision();
+    store
+        .commit_notification(None, history.clone(), None)
+        .await
+        .unwrap();
+    let mut equal = history.clone();
+    equal.updated_at += TimeDelta::microseconds(999);
+    equal.notified_at += TimeDelta::seconds(1);
+    assert_eq!(
+        store
+            .commit_notification(Some(Arc::new(history.clone())), equal, Some(event))
+            .await,
+        Err(StoreError::StaleNotification)
+    );
+    assert_eq!(
+        store.notification(&history.group_key).as_deref(),
+        Some(&history)
+    );
+    assert_eq!(store.stats().pending, 0);
+}
+
+#[tokio::test]
 async fn sync_failure_cannot_split_history_from_its_outbox_event() {
     for fail_at in [1, 2] {
         let dir = tempfile::tempdir().unwrap();

@@ -136,6 +136,7 @@ pub trait NotificationLog: Send + Sync {
     /// discarding resolutions, including decisions that do not write.
     async fn settle_notifications(&self) -> Result<(), StoreError>;
     /// Commit a decision only if it still describes the history we read.
+    /// updated_at must advance at millisecond precision.
     /// History and the optional immutable event must become visible together.
     async fn commit_notification(
         &self,
@@ -445,26 +446,4 @@ impl StoreInner {
         }
         Ok(count)
     }
-}
-
-fn winning_json<T: Serialize>(
-    incoming: &T,
-    current: Option<&T>,
-    updated_at: impl Fn(&T) -> DateTime<Utc>,
-) -> Result<Option<Vec<u8>>, StoreError> {
-    if let Some(current) = current {
-        match updated_at(incoming).cmp(&updated_at(current)) {
-            std::cmp::Ordering::Less => return Ok(None),
-            std::cmp::Ordering::Equal => {
-                let json = encode(incoming)?;
-                return Ok((json > encode(current)?).then_some(json));
-            }
-            std::cmp::Ordering::Greater => {}
-        }
-    }
-    encode(incoming).map(Some)
-}
-
-fn encode(record: &impl Serialize) -> Result<Vec<u8>, StoreError> {
-    serde_json::to_vec(record).map_err(|error| StoreError::Corrupt(error.to_string()))
 }

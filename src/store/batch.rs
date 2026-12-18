@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::{NotificationEntry, State, StoreError, StoreInner, disk, winning_json};
+use super::{NotificationEntry, State, StoreError, StoreInner, disk};
 use crate::notification::Notification;
 
 pub(super) const MAX_BATCH: usize = 128;
@@ -133,7 +133,7 @@ fn writer_stopped(error: impl std::fmt::Display) -> StoreError {
 
 #[derive(Default)]
 struct Batch {
-    histories: BTreeMap<String, (NotificationEntry, Vec<u8>)>,
+    histories: BTreeMap<String, NotificationEntry>,
     events: Vec<(u64, Notification)>,
     acknowledged: BTreeMap<String, u64>,
 }
@@ -156,20 +156,19 @@ impl Batch {
                 // A second decision for the same group must see the first
                 // one's history, even though neither is visible to readers yet.
                 let current = match self.histories.get(&entry.group_key) {
-                    Some((staged, _)) => Some(staged),
+                    Some(staged) => Some(staged),
                     None => state.notifications.get(&entry.group_key).map(Arc::as_ref),
                 };
-                if current != previous.as_deref() {
+                if current != previous.as_deref()
+                    || current.is_some_and(|old| entry.updated_at <= old.updated_at)
+                {
                     return Err(StoreError::StaleNotification);
                 }
-                let json = winning_json(&entry, current, |entry| entry.updated_at)?
-                    .ok_or(StoreError::StaleNotification)?;
                 if let Some(event) = event {
                     let sequence = state.outbox.next(self.events.len())?;
                     self.events.push((sequence, event));
                 }
-                self.histories
-                    .insert(entry.group_key.clone(), (entry, json));
+                self.histories.insert(entry.group_key.clone(), entry);
             }
         }
         Ok(())
@@ -198,7 +197,7 @@ impl Batch {
         state.notifications.extend(
             self.histories
                 .into_iter()
-                .map(|(key, (entry, _))| (key, Arc::new(entry))),
+                .map(|(key, entry)| (key, Arc::new(entry))),
         );
         if changed {
             store.changed.notify_one();

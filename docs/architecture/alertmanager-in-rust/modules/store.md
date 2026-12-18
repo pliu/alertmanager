@@ -71,7 +71,7 @@ pub enum StoreError { StaleNotification, Locked, UnsupportedVersion(u32), Corrup
 
 ### Local updates
 
-Silences use a single-record write. Creates require an unused ID. Edits require the same unexpired version and a later `updated_at`. Notification history uses a later timestamp or, on ties, the greater JSON encoding in byte order.
+Silences use a single-record write. Creates require an unused ID. Edits require the same unexpired version and a later `updated_at`. Notification history requires the exact previous record and a strictly later `updated_at` at millisecond precision.
 
 Expiration by silence ID recovers any ambiguous write and checks the latest end time under the same writer lock. Even a successful no-op expiration checks recovered state.
 
