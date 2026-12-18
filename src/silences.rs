@@ -167,38 +167,11 @@ impl Silences {
         self.inner.store.silences()
     }
 
-    /// Returns matching active silence IDs in ascending order.
-    #[cfg(test)]
-    fn silenced_by(&self, labels: &LabelSet, now: DateTime<Utc>) -> Vec<Uuid> {
-        SilenceSnapshot {
-            owner: self,
-            now,
-            cache: self.inner.snapshot(now),
-        }
-        .matches(labels)
-    }
-
     pub(crate) async fn snapshot(&self, now: DateTime<Utc>) -> SilenceSnapshot<'_> {
-        let cache = if let Some(cache) = self.inner.current(now) {
-            cache
-        } else {
-            let _refresh = self.inner.refreshing.lock().await;
-            if let Some(cache) = self.inner.current(now) {
-                return SilenceSnapshot {
-                    owner: self,
-                    now,
-                    cache,
-                };
-            }
-            let inner = self.inner.clone();
-            crate::blocking::offload(move || inner.snapshot(now))
-                .await
-                .expect("silence cache refresh failed")
-        };
         SilenceSnapshot {
             owner: self,
             now,
-            cache,
+            cache: self.inner.snapshot(now).await,
         }
     }
 
@@ -253,29 +226,36 @@ impl SilenceSnapshot<'_> {
 }
 
 impl Inner {
-    fn current(&self, now: DateTime<Utc>) -> Option<Arc<MatchCache>> {
-        let cache = self.cache.read().unwrap().clone();
-        cache
-            .valid(self.store.silence_revision(), now)
-            .then_some(cache)
+    async fn snapshot(self: &Arc<Self>, now: DateTime<Utc>) -> Arc<MatchCache> {
+        let cached = self.cache.read().unwrap().clone();
+        if cached.valid(self.store.silence_revision(), now) {
+            return cached;
+        }
+
+        // Another reader may have refreshed while we waited.
+        let _refresh = self.refreshing.lock().await;
+        let previous = self.cache.read().unwrap().clone();
+        let revision = self.store.silence_revision();
+        if previous.valid(revision, now) {
+            return previous;
+        }
+
+        // A cancelled caller can leave its worker running. Only the caller
+        // holding the refresh lock can publish the result.
+        let inner = self.clone();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let next = crate::blocking::offload(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                previous.refresh(inner.store.as_ref(), &inner.selectors, revision, now)
+            })
+        })
+        .await
+        .expect("silence cache refresh failed");
+        let next = Arc::new(next);
+        *self.cache.write().unwrap() = next.clone();
+        next
     }
 
-    fn snapshot(&self, now: DateTime<Utc>) -> Arc<MatchCache> {
-        loop {
-            let previous = self.cache.read().unwrap().clone();
-            let revision = self.store.silence_revision();
-            if previous.valid(revision, now) {
-                return previous;
-            }
-            let next =
-                Arc::new(previous.refresh(self.store.as_ref(), &self.selectors, revision, now));
-            let mut cache = self.cache.write().unwrap();
-            if Arc::ptr_eq(&previous, &cache) {
-                *cache = next.clone();
-                return next;
-            }
-        }
-    }
     async fn set(
         &self,
         input: SilenceInput,

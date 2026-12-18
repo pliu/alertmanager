@@ -88,7 +88,7 @@ Otherwise the store creates a silence with a new ID and ends the previous unexpi
 
 ### Matching
 
-- Readers share an immutable snapshot of pending and active silences. A revision change, expiry or clock rewind across an expiry triggers a refresh outside the shared write lock. Unchanged selectors retain their sequence numbers. New selectors and returning silences receive fresh numbers.
+- Readers share an immutable snapshot of pending and active silences. A revision change, expiry or clock rewind across an expiry triggers a refresh. A blocking worker builds the snapshot outside the cache write lock. Only the caller holding the refresh lock can publish it, so a cancelled refresh cannot overwrite a newer snapshot. Unchanged selectors retain their sequence numbers. New selectors and returning silences receive fresh numbers.
 - For each alert fingerprint, a separate lock protects the matching sequence numbers and the highest sequence number checked. Only newer silences are evaluated. This is valid because neither an alert's labels nor a silence's selector can change.
 - Each lookup filters cached matches by current state. Retained expired history stays out of the matching loop.
 - If a stored selector no longer compiles, for example after a change of version, the silence is still listed but matches nothing. This is logged once as an error.

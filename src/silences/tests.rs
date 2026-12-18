@@ -343,17 +343,29 @@ async fn pending_active_and_expired_boundaries_apply_to_cached_matches() {
 
     tokio::time::advance(Duration::from_micros(1_999_543)).await;
     assert_eq!(state(&record, clock.now()), SilenceState::Pending);
-    assert!(silences.silenced_by(&prod, clock.now()).is_empty());
+    assert!(
+        silences
+            .snapshot(clock.now())
+            .await
+            .matches(&prod)
+            .is_empty()
+    );
     tokio::time::advance(Duration::from_nanos(211)).await;
     assert_eq!(clock.now(), at(2));
     assert_eq!(state(&record, clock.now()), SilenceState::Active);
-    assert_eq!(silences.silenced_by(&prod, clock.now()), [id]);
+    assert_eq!(silences.snapshot(clock.now()).await.matches(&prod), [id]);
     tokio::time::advance(Duration::from_nanos(999_999_999)).await;
-    assert_eq!(silences.silenced_by(&prod, clock.now()), [id]);
+    assert_eq!(silences.snapshot(clock.now()).await.matches(&prod), [id]);
     tokio::time::advance(Duration::from_nanos(1)).await;
     assert_eq!(clock.now(), at(3));
     assert_eq!(state(&record, clock.now()), SilenceState::Expired);
-    assert!(silences.silenced_by(&prod, clock.now()).is_empty());
+    assert!(
+        silences
+            .snapshot(clock.now())
+            .await
+            .matches(&prod)
+            .is_empty()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -362,8 +374,8 @@ async fn cached_alerts_pick_up_store_edits_and_retain_only_existing_alerts() {
     let prod = labels("prod");
     let dev = labels("dev");
     let first = silences.set(input()).await.unwrap();
-    assert_eq!(silences.silenced_by(&prod, at(0)), [first]);
-    assert!(silences.silenced_by(&dev, at(0)).is_empty());
+    assert_eq!(silences.snapshot(at(0)).await.matches(&prod), [first]);
+    assert!(silences.snapshot(at(0)).await.matches(&dev).is_empty());
 
     let second = silences.set(input()).await.unwrap();
     let third = Uuid::new_v4();
@@ -377,7 +389,7 @@ async fn cached_alerts_pick_up_store_edits_and_retain_only_existing_alerts() {
     );
     let mut expected = [first, second, third];
     expected.sort_unstable();
-    assert_eq!(silences.silenced_by(&prod, at(0)), expected);
+    assert_eq!(silences.snapshot(at(0)).await.matches(&prod), expected);
 
     silences.retain_cache(&HashSet::from([prod.fingerprint()]));
     {
@@ -391,9 +403,9 @@ async fn cached_alerts_pick_up_store_edits_and_retain_only_existing_alerts() {
 
     silences.expire(second).await.unwrap();
     let remaining: Vec<_> = expected.into_iter().filter(|id| *id != second).collect();
-    assert_eq!(silences.silenced_by(&prod, at(0)), remaining);
+    assert_eq!(silences.snapshot(at(0)).await.matches(&prod), remaining);
     assert_eq!(store.purge(at(3720)).await.unwrap(), 3);
-    assert!(silences.silenced_by(&prod, at(3720)).is_empty());
+    assert!(silences.snapshot(at(3720)).await.matches(&prod).is_empty());
     let cache = silences.inner.cache.read().unwrap();
     let alerts = silences.inner.alerts.lock().unwrap();
     assert!(cache.silences.is_empty());
@@ -417,7 +429,7 @@ async fn direct_extension_applies_to_an_alert_first_checked_after_the_old_end() 
         .await
         .unwrap();
     let prod = labels("prod");
-    assert!(silences.silenced_by(&prod, at(10)).is_empty());
+    assert!(silences.snapshot(at(10)).await.matches(&prod).is_empty());
 
     let mut extended = (*silences.get(id).unwrap()).clone();
     extended.ends_at = at(20);
@@ -429,8 +441,8 @@ async fn direct_extension_applies_to_an_alert_first_checked_after_the_old_end() 
             .await
             .unwrap()
     );
-    assert_eq!(silences.silenced_by(&prod, at(11)), [id]);
-    assert_eq!(silences.silenced_by(&prod, at(12)), [id]);
+    assert_eq!(silences.snapshot(at(11)).await.matches(&prod), [id]);
+    assert_eq!(silences.snapshot(at(12)).await.matches(&prod), [id]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -455,7 +467,13 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
             .unwrap()
     );
     let prod = labels("prod");
-    assert!(silences.silenced_by(&prod, clock.now()).is_empty());
+    assert!(
+        silences
+            .snapshot(clock.now())
+            .await
+            .matches(&prod)
+            .is_empty()
+    );
 
     tokio::time::advance(Duration::from_secs(61)).await;
     let mut extended = (*silences.get(runtime_error).unwrap()).clone();
@@ -476,7 +494,13 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
             .await
             .unwrap()
     );
-    assert!(silences.silenced_by(&prod, clock.now()).is_empty());
+    assert!(
+        silences
+            .snapshot(clock.now())
+            .await
+            .matches(&prod)
+            .is_empty()
+    );
     assert_eq!(silences.list().len(), 2);
     let captured = log.text();
     assert_eq!(captured.lines().count(), 2, "{captured}");
@@ -493,7 +517,7 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
 }
 
 #[derive(Default)]
-struct PausedMergeStore {
+struct PausedCommitStore {
     memory: Store,
     fail_end: bool,
     pause_extensions: bool,
@@ -503,7 +527,7 @@ struct PausedMergeStore {
 }
 
 #[async_trait]
-impl SilenceStore for PausedMergeStore {
+impl SilenceStore for PausedCommitStore {
     fn silence(&self, id: Uuid) -> Option<Arc<Silence>> {
         self.memory.silence(id)
     }
@@ -557,7 +581,7 @@ impl SilenceStore for PausedMergeStore {
 
 #[tokio::test(start_paused = true)]
 async fn cancelled_replacement_still_ends_the_old_silence() {
-    let store = Arc::new(PausedMergeStore::default());
+    let store = Arc::new(PausedCommitStore::default());
     let clock = Arc::new(TokioClock::new(start()));
     let silences = Arc::new(Silences::new(store.clone(), clock, RETENTION));
     let first = silences.set(input()).await.unwrap();
@@ -576,14 +600,14 @@ async fn cancelled_replacement_still_ends_the_old_silence() {
         .await
         .unwrap();
     let prod = labels("prod");
-    assert_eq!(silences.silenced_by(&prod, at(0)), [first]);
+    assert_eq!(silences.snapshot(at(0)).await.matches(&prod), [first]);
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     store.resume.notify_one();
     tokio::time::timeout(Duration::from_secs(1), store.committed.notified())
         .await
         .unwrap();
-    let remaining = silences.silenced_by(&prod, at(0));
+    let remaining = silences.snapshot(at(0)).await.matches(&prod);
     assert_eq!(remaining.len(), 1);
     assert_ne!(remaining[0], first);
     assert_eq!(silences.get(first).unwrap().ends_at, at(0));
@@ -591,7 +615,7 @@ async fn cancelled_replacement_still_ends_the_old_silence() {
 
 #[tokio::test(start_paused = true)]
 async fn replacement_returns_the_end_error_and_keeps_only_original() {
-    let store = Arc::new(PausedMergeStore {
+    let store = Arc::new(PausedCommitStore {
         fail_end: true,
         ..Default::default()
     });
@@ -611,13 +635,16 @@ async fn replacement_returns_the_end_error_and_keeps_only_original() {
         result,
         Err(StoreError::Io("simulated end failure".into()).into())
     );
-    assert_eq!(silences.silenced_by(&labels("prod"), at(0)), [first]);
+    assert_eq!(
+        silences.snapshot(at(0)).await.matches(&labels("prod")),
+        [first]
+    );
     assert_eq!(silences.get(first).unwrap().ends_at, at(120));
 }
 
 #[tokio::test(start_paused = true)]
 async fn in_place_extension_applies_to_an_alert_checked_while_the_write_is_pending() {
-    let store = Arc::new(PausedMergeStore {
+    let store = Arc::new(PausedCommitStore {
         pause_extensions: true,
         ..Default::default()
     });
@@ -646,10 +673,16 @@ async fn in_place_extension_applies_to_an_alert_checked_while_the_write_is_pendi
         .unwrap();
     tokio::time::advance(Duration::from_millis(10)).await;
     let prod = labels("prod");
-    assert!(silences.silenced_by(&prod, clock.now()).is_empty());
+    assert!(
+        silences
+            .snapshot(clock.now())
+            .await
+            .matches(&prod)
+            .is_empty()
+    );
     store.resume.notify_one();
     assert_eq!(caller.await.unwrap().unwrap(), id);
-    assert_eq!(silences.silenced_by(&prod, clock.now()), [id]);
+    assert_eq!(silences.snapshot(clock.now()).await.matches(&prod), [id]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -659,11 +692,11 @@ async fn expired_history_does_not_accumulate_per_alert() {
         silences.set(input()).await.unwrap();
     }
     let prod = labels("prod");
-    assert_eq!(silences.silenced_by(&prod, at(0)).len(), 32);
-    assert!(silences.silenced_by(&prod, at(120)).is_empty());
+    assert_eq!(silences.snapshot(at(0)).await.matches(&prod).len(), 32);
+    assert!(silences.snapshot(at(120)).await.matches(&prod).is_empty());
     assert!(silences.inner.cache.read().unwrap().silences.is_empty());
     assert_eq!(silences.list().len(), 32);
-    assert_eq!(silences.silenced_by(&prod, at(119)).len(), 32);
+    assert_eq!(silences.snapshot(at(119)).await.matches(&prod).len(), 32);
 }
 
 #[tokio::test(start_paused = true)]
