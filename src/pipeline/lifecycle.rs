@@ -27,6 +27,35 @@ struct Pipelines {
     rejected_reload: Option<Arc<[String]>>,
 }
 
+// Only a completed drain can supply the schedules used to activate a replacement.
+pub(super) struct Handoff {
+    previous: Arc<Pipeline>,
+    replacement: Arc<Pipeline>,
+}
+
+struct Drained {
+    replacement: Arc<Pipeline>,
+    deadlines: crate::dispatch::Deadlines,
+}
+
+impl Handoff {
+    async fn drain(self) -> Drained {
+        Drained {
+            deadlines: self.previous.dispatcher.finish_drain().await,
+            replacement: self.replacement,
+        }
+    }
+}
+
+impl Drained {
+    fn activate(self, pipelines: &mut Pipelines) -> Arc<Pipeline> {
+        self.replacement.dispatcher.activate(&self.deadlines);
+        pipelines.active = self.replacement.clone();
+        pipelines.rejected_reload = None;
+        self.replacement
+    }
+}
+
 impl Pipelines {
     fn new(active: Arc<Pipeline>) -> Self {
         Self {
@@ -190,21 +219,19 @@ impl PipelineRuntime {
         .await
         .expect("configuration loader panicked")?;
 
-        let current = self.begin_handoff(replacement.clone()).await?;
+        let handoff = self.begin_handoff(replacement).await?;
         // Wait for local decisions only. Queue publication spans generations.
-        let deadlines = current.dispatcher.finish_drain().await;
-        {
+        let drained = handoff.drain().await;
+        let replacement = {
             let _generation = self.ingestion.exclusive().await;
             let mut pipelines = self.pipelines.write().await;
             pipelines.staged = None;
             let _running = self.ensure_running()?;
             self.resources
                 .metrics
-                .config_loaded(&replacement.config, self.resources.clock.now());
-            replacement.dispatcher.activate(&deadlines);
-            pipelines.active = replacement.clone();
-            pipelines.rejected_reload = None;
-        }
+                .config_loaded(&drained.replacement.config, self.resources.clock.now());
+            drained.activate(&mut pipelines)
+        };
         log_config_warnings(&replacement.config);
         let report = &replacement.config.report;
         if report.is_partial() {
@@ -218,7 +245,7 @@ impl PipelineRuntime {
     pub(super) async fn begin_handoff(
         &self,
         replacement: Arc<Pipeline>,
-    ) -> Result<Arc<Pipeline>, ReloadError> {
+    ) -> Result<Handoff, ReloadError> {
         let _generation = self.ingestion.exclusive().await;
         self.ensure_running()?;
         let _preflight = self.resources.metrics.preflight.start_timer();
@@ -235,8 +262,11 @@ impl PipelineRuntime {
         let mut pipelines = self.pipelines.write().await;
         let _running = self.ensure_running()?;
         current.dispatcher.begin_drain(SHUTDOWN_GRACE);
-        pipelines.staged = Some(replacement);
-        Ok(current)
+        pipelines.staged = Some(replacement.clone());
+        Ok(Handoff {
+            previous: current,
+            replacement,
+        })
     }
 }
 

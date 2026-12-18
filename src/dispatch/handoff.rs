@@ -27,22 +27,17 @@ impl Group {
             first: self.initial_wake.is_some(),
             next: self.next_flush,
             interval: self.route.group_interval,
-            members: self.alerts.keys().copied().collect(),
+            members: self.members.keys().copied().collect(),
         }
     }
 
-    fn reconcile(
-        &mut self,
-        saved: Option<&Schedule>,
-        inherited_through: u64,
-        now: DateTime<Utc>,
-    ) -> bool {
-        self.alerts.retain(|fp, alert| {
-            alert.revision > inherited_through
-                || alert.is_firing(now)
+    fn reconcile(&mut self, saved: Option<&Schedule>, now: DateTime<Utc>) -> bool {
+        self.members.retain(|fp, member| {
+            !member.inherited
+                || member.alert.is_firing(now)
                 || saved.is_some_and(|d| d.members.binary_search(fp).is_ok())
         });
-        if self.alerts.is_empty() {
+        if self.members.is_empty() {
             return false;
         }
         if let Some(d) = saved {
@@ -64,7 +59,7 @@ impl Group {
             };
         }
         if let Some(wake) = &self.initial_wake
-            && self.alerts.values().any(|a| self.overdue(a, now))
+            && self.alerts().any(|a| self.overdue(a, now))
         {
             wake.notify_one();
         }
@@ -86,14 +81,9 @@ impl Dispatcher {
         }
         // Preflight has its own empty route cache. Reuse the bounded planner
         // without holding the old dispatcher's group lock across worker tasks.
-        // Include ended revisions so activation can distinguish inherited
-        // resolutions from updates accepted during the drain.
-        let inherited_through = latest.values().map(|a| a.revision).max().unwrap_or(0);
         let live = latest.into_values().filter(|a| a.is_firing(now)).collect();
         let batch = self.planner.plan(live).await?;
-        self.mode
-            .send_replace(DispatchMode::Staged { inherited_through });
-        self.publish_at(batch, now);
+        self.apply_batch(batch, now, true);
         self.restore_pending(pending);
         Ok(())
     }
@@ -105,7 +95,7 @@ impl Dispatcher {
         let mut pending = Vec::new();
         for (key, group) in self.state.groups().iter() {
             let mut ended = Vec::new();
-            for alert in group.alerts.values() {
+            for alert in group.alerts() {
                 keep_latest(&mut latest, alert.clone());
                 if !alert.is_firing(now) {
                     ended.push(alert.clone());
@@ -145,7 +135,7 @@ impl Dispatcher {
                 let target = Target::new(Arc::clone(route), &alert.labels);
                 if target.key == key {
                     let group = self.group_for(&mut groups, &target, false);
-                    keep_latest(&mut group.alerts, alert);
+                    group.insert(alert, true);
                 }
             }
         }
@@ -184,14 +174,10 @@ impl Dispatcher {
     pub(crate) fn activate(&self, deadlines: &Deadlines) {
         let mut groups = self.state.groups();
         let now = self.state.clock.now();
-        let DispatchMode::Staged { inherited_through } =
-            self.mode.send_replace(DispatchMode::Running)
-        else {
-            unreachable!("only staged dispatchers can be activated");
-        };
+        self.mode.send_replace(DispatchMode::Running);
         groups.retain(|key, group| {
             let saved = deadlines.get(key);
-            if !group.reconcile(saved, inherited_through, now) {
+            if !group.reconcile(saved, now) {
                 return false;
             }
             self.start_group(key, group);
@@ -216,20 +202,20 @@ fn reconciliation_retains_only_pending_live_and_new_members_without_starting_tim
         labels: BTreeMap::new(),
         initial_wake: Some(Arc::default()),
         route: router.find(&pending.labels).pop().unwrap(),
-        alerts: Alerts::new(),
+        members: BTreeMap::new(),
     };
-    keep_latest(&mut group.alerts, pending.clone());
+    group.insert(pending.clone(), true);
     let mut saved = group.schedule();
-    for member in [&delivered, &live, &new] {
-        keep_latest(&mut group.alerts, member.clone());
-    }
+    group.insert(delivered.clone(), true);
+    group.insert(live.clone(), true);
+    group.insert(new.clone(), false);
     saved.first = false;
     saved.next = Some(Instant::now() + Duration::from_secs(20));
-    assert!(group.reconcile(Some(&saved), 3, at(3)));
+    assert!(group.reconcile(Some(&saved), at(3)));
     assert_eq!(group.next_flush, saved.next);
     assert!(group.initial_wake.is_none());
-    assert!(!group.alerts.contains_key(&delivered.labels.fingerprint()));
+    assert!(!group.members.contains_key(&delivered.labels.fingerprint()));
     for kept in [pending, live, new] {
-        assert!(group.alerts.contains_key(&kept.labels.fingerprint()));
+        assert!(group.members.contains_key(&kept.labels.fingerprint()));
     }
 }

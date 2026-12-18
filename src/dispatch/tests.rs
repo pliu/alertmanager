@@ -111,13 +111,26 @@ fn scripted(
     Arc<ScriptedFlusher>,
     mpsc::UnboundedReceiver<Flush>,
 ) {
+    let result = staged(route, steps);
+    result.0.activate(&Deadlines::new());
+    result
+}
+
+fn staged(
+    route: RouteConfig,
+    steps: impl Into<VecDeque<Step>>,
+) -> (
+    Dispatcher,
+    Arc<ScriptedFlusher>,
+    mpsc::UnboundedReceiver<Flush>,
+) {
     let (started, receiver) = mpsc::unbounded_channel();
     let flusher = Arc::new(ScriptedFlusher {
         steps: Mutex::new(steps.into()),
         started,
         active: AtomicUsize::new(0),
     });
-    let dispatcher = Dispatcher::new(
+    let dispatcher = Dispatcher::staged(
         Arc::new(Router::from_roots(
             &route,
             std::iter::empty(),
@@ -125,6 +138,7 @@ fn scripted(
         )),
         flusher.clone(),
         Arc::new(TokioClock::new(EPOCH)),
+        Inhibitor::new(vec![]),
     );
     (dispatcher, flusher, receiver)
 }
@@ -458,7 +472,7 @@ async fn repeated_reloads_cannot_postpone_first_notification() {
         tick(3).await;
         assert!(flushes.try_recv().is_err());
         let old = dispatcher;
-        (dispatcher, _, flushes) = scripted(route(10, 20), []);
+        (dispatcher, _, flushes) = staged(route(10, 20), []);
         dispatcher.reload_from(&old, Duration::ZERO).await;
     }
     let flush = flushes.recv().await.unwrap();
@@ -478,7 +492,7 @@ async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
     assert_eq!(initial.alerts.len(), 2);
     assert!(initial.alerts[0].is_firing(initial.now));
     tick(2).await;
-    let (next, _, mut flushes) = scripted(route(5, 20), []);
+    let (next, _, mut flushes) = staged(route(5, 20), []);
     next.reload_from(&dispatcher, seconds(1)).await;
     let _ = flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(20));
@@ -505,7 +519,7 @@ async fn reload_retries_an_interrupted_flush_immediately() {
     let (dispatcher, _, mut flushes) = scripted(route(0, 300), [Step::Hang]);
     dispatcher.insert(alert("page", 1, 0, 30));
     flushes.recv().await.unwrap();
-    let (next, _, mut flushes) = scripted(route(0, 300), []);
+    let (next, _, mut flushes) = staged(route(0, 300), []);
     next.reload_from(&dispatcher, seconds(5)).await;
     flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(5));
@@ -520,7 +534,7 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
             .route([alert("done", 1, -5, 0), alert("updated", 2, -5, 0)]),
     );
     sent.recv().await.unwrap();
-    let (next, _, mut flushes) = scripted(route(0, 30), []);
+    let (next, _, mut flushes) = staged(route(0, 30), []);
     next.stage_from(&old, Vec::new(), EPOCH).await.unwrap();
     // An exact replay is already covered by the old flush. A metadata
     // correction is a new revision that the old dispatcher never saw.
@@ -529,6 +543,9 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
     Arc::make_mut(&mut corrected).generator_url = "corrected".into();
     next.insert(corrected);
     next.insert(alert("new", 5, -5, 0));
+    // This member was last seen on a different branch before the drain.
+    // Its stored revision predates both inherited members.
+    next.insert(alert("replayed", 1, -5, 0));
     old.begin_drain(seconds(5));
     let after = old.finish_drain().await;
     assert!(after.is_empty());
@@ -536,13 +553,13 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
     next.activate(&after);
     let sent = flushes.recv().await.unwrap();
     let revisions: BTreeSet<_> = sent.alerts.iter().map(|a| a.revision).collect();
-    assert_eq!(revisions, BTreeSet::from([4, 5]));
+    assert_eq!(revisions, BTreeSet::from([1, 4, 5]));
     next.stop(Duration::ZERO).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn staged_group_wait_starts_at_ingestion_and_elapsed_wait_fires_on_activation() {
-    let (next, _, mut flushes) = scripted(route(3, 30), []);
+    let (next, _, mut flushes) = staged(route(3, 30), []);
     let (old, _, _) = scripted(route(3, 30), []);
     next.stage_from(&old, vec![], EPOCH).await.unwrap();
     tick(1).await;
@@ -605,7 +622,7 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
 
     // The same workload through reload must select the
     // same branches, including fallback and repeated fingerprints.
-    let (mut replacement, _, _) = scripted(route(30, 60), []);
+    let (mut replacement, _, _) = staged(route(30, 60), []);
     replacement.planner.router = dispatcher.planner.router.clone();
     let live: Vec<_> = batch
         .iter()
@@ -643,7 +660,7 @@ async fn changing_the_interval_never_restarts_the_initial_wait() {
         let (old, _, mut sent) = scripted(route(1, 20), []);
         old.insert(alert("old", 1, -100, 100));
         sent.recv().await.unwrap();
-        let (new, _, mut sent) = scripted(route(1, new_interval), []);
+        let (new, _, mut sent) = staged(route(1, new_interval), []);
         new.reload_from(&old, seconds(2)).await;
         sent.recv().await.unwrap();
         assert_eq!(start.elapsed(), seconds(expected));
@@ -656,7 +673,7 @@ async fn preflight_time_determines_which_routes_are_cached() {
     let mut root = route(30, 60);
     root.receivers.insert("slack".into(), "ops".into());
     let (old, _, _) = scripted(root.clone(), []);
-    let (replacement, _, _) = scripted(root, []);
+    let (replacement, _, _) = staged(root, []);
     old.insert(alert("A", 1, 0, 1));
     // Preflight t=1 classified the alert as ended. The clock now reads t=0.
     replacement.stage_from(&old, vec![], at(1)).await.unwrap();

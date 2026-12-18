@@ -4,8 +4,7 @@ mod prediction;
 mod router;
 mod scheduler;
 
-#[cfg(test)]
-use handoff::Deadlines;
+pub(crate) use handoff::Deadlines;
 pub(crate) use planning::{Batch, MatchMap, Matches};
 pub use prediction::{Prediction, RouteError};
 
@@ -60,12 +59,18 @@ pub(crate) struct FlushError(pub String);
 
 #[derive(Clone, Copy)]
 enum DispatchMode {
-    Staged { inherited_through: u64 },
+    Staged,
     Running,
     Stopping { deadline: Option<Instant> },
 }
 
 type Alerts = BTreeMap<Fingerprint, Arc<Alert>>;
+
+struct Member {
+    alert: Arc<Alert>,
+    // A replay can have an old revision but be new to this particular group.
+    inherited: bool,
+}
 
 struct Group {
     /// Only the initial group_wait can be shortened by an overdue alert.
@@ -73,10 +78,25 @@ struct Group {
     next_flush: Option<Instant>,
     labels: BTreeMap<String, String>,
     route: Arc<Route>,
-    alerts: Alerts,
+    members: BTreeMap<Fingerprint, Member>,
 }
 
 impl Group {
+    fn insert(&mut self, alert: Arc<Alert>, inherited: bool) {
+        let fp = alert.labels.fingerprint();
+        if self
+            .members
+            .get(&fp)
+            .is_none_or(|old| old.alert.revision < alert.revision)
+        {
+            self.members.insert(fp, Member { alert, inherited });
+        }
+    }
+
+    fn alerts(&self) -> impl Iterator<Item = &Arc<Alert>> {
+        self.members.values().map(|member| &member.alert)
+    }
+
     fn overdue(&self, alert: &Alert, now: DateTime<Utc>) -> bool {
         alert.is_firing(now)
             && (now - alert.starts_at)
@@ -95,10 +115,12 @@ struct DispatchState {
 impl Dispatcher {
     #[cfg(test)]
     fn new(router: Arc<Router>, notifier: Arc<dyn Flusher>, clock: Arc<dyn Clock>) -> Self {
-        Self::with_inhibitor(router, notifier, clock, Inhibitor::new(vec![]))
+        let dispatcher = Self::staged(router, notifier, clock, Inhibitor::new(vec![]));
+        dispatcher.activate(&Deadlines::new());
+        dispatcher
     }
 
-    pub(crate) fn with_inhibitor(
+    pub(crate) fn staged(
         router: Arc<Router>,
         notifier: Arc<dyn Flusher>,
         clock: Arc<dyn Clock>,
@@ -112,7 +134,7 @@ impl Dispatcher {
                 notifier,
                 clock,
             }),
-            mode: watch::Sender::new(DispatchMode::Running),
+            mode: watch::Sender::new(DispatchMode::Staged),
         }
     }
 
@@ -154,6 +176,10 @@ impl Dispatcher {
     }
 
     pub(crate) fn publish_at(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
+        self.apply_batch(batch, now, false);
+    }
+
+    fn apply_batch(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>, inherited: bool) {
         self.planner.cache_routes(&batch, now);
         let edits = self
             .state
@@ -162,7 +188,7 @@ impl Dispatcher {
         let mut groups = self.state.groups();
         let running = match *self.mode.borrow() {
             DispatchMode::Stopping { .. } => return,
-            DispatchMode::Staged { .. } => false,
+            DispatchMode::Staged => false,
             DispatchMode::Running => true,
         };
         // Timer snapshots take this same lock. CEL evaluation stays outside it.
@@ -173,13 +199,13 @@ impl Dispatcher {
                 // A slow branch can still hold a pending resolution after
                 // AlertStore garbage collection forgot its revision.
                 if group
-                    .alerts
+                    .members
                     .get(&alert.labels.fingerprint())
-                    .is_some_and(|old| alert.repeats_resolution(old, now))
+                    .is_some_and(|old| alert.repeats_resolution(&old.alert, now))
                 {
                     continue;
                 }
-                keep_latest(&mut group.alerts, alert.clone());
+                group.insert(alert.clone(), inherited);
                 if running
                     && let Some(wake) = &group.initial_wake
                     && group.overdue(&alert, now)
@@ -202,7 +228,7 @@ impl Dispatcher {
                 next_flush: Instant::now().checked_add(target.route.group_wait),
                 labels: target.labels.clone(),
                 route: target.route.clone(),
-                alerts: BTreeMap::new(),
+                members: BTreeMap::new(),
             };
             if running {
                 self.start_group(&target.key, &group);
@@ -228,7 +254,7 @@ impl Dispatcher {
                 key: key.clone(),
                 labels: group.labels.clone(),
                 route: Arc::clone(&group.route),
-                alerts: group.alerts.values().cloned().collect(),
+                alerts: group.alerts().cloned().collect(),
             })
             .collect()
     }

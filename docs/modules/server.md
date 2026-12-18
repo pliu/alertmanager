@@ -106,7 +106,7 @@ sequenceDiagram
 - Preflight uses one timestamp to classify alerts across all groups and route the replacements. Preflight and handoff count an ended alert only in groups that still hold it. A grace interruption makes the group due immediately. Accepted events keep their original routing and membership. The inhibitor only receives live sources.
 - During drain, incoming requests use the replacement's defaults, routes and inhibition rules. The HTTP API shows these changes immediately. The Rust `App::active_pipeline()` accessor still returns the active delivery pipeline until activation.
 - Ingestion writes directly into the replacement groups. There is no separate reload queue or fingerprint budget.
-- Each replacement group keeps its latest revision per fingerprint. After drain, it drops inherited resolutions that the old pipeline finished. Newer revisions survive this check because the old pipeline never saw them. New group timers start once the old dispatcher has stopped. The publisher can continue sending earlier committed events throughout the handoff.
+- Each replacement group keeps its latest revision per fingerprint. After drain, it drops inherited resolutions that the old pipeline finished. Each group tracks which members it inherited. Submissions added during drain survive this check even when a replay reuses an older revision. New group timers start once the old dispatcher has stopped. The publisher can continue sending earlier committed events throughout the handoff.
 - Shutdown during drain prevents activation. Alerts accepted during handoff are volatile, like other in-memory alerts.
 - Flags cannot be reloaded.
 

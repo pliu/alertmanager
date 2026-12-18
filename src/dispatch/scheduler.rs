@@ -51,7 +51,7 @@ impl DispatchState {
                     group_key: key.clone(),
                     group_labels: group.labels.clone(),
                     route: Arc::clone(&group.route),
-                    alerts: group.alerts.values().cloned().collect(),
+                    alerts: group.alerts().cloned().collect(),
                     now: self.clock.now(),
                 };
                 (started_at, flush)
@@ -75,13 +75,13 @@ impl DispatchState {
             group.next_flush = next_flush;
             if matches!(result, FlushResult::Completed) {
                 for (fingerprint, revision) in resolved {
-                    if let Entry::Occupied(entry) = group.alerts.entry(fingerprint)
-                        && entry.get().revision == revision
+                    if let Entry::Occupied(entry) = group.members.entry(fingerprint)
+                        && entry.get().alert.revision == revision
                     {
                         entry.remove();
                     }
                 }
-                if group.alerts.is_empty() {
+                if group.members.is_empty() {
                     groups.remove(&key);
                     return;
                 }

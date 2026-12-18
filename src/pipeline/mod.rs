@@ -113,6 +113,7 @@ impl App {
             notifier,
         });
         let pipeline = resources.build(config);
+        pipeline.dispatcher.activate(&Default::default());
         let runtime = Arc::new(PipelineRuntime::new(config_file, resources, pipeline));
         let maintenance = tokio::spawn(maintenance::maintain(
             Arc::downgrade(&runtime),
@@ -185,12 +186,8 @@ impl PipelineResources {
         let router = Arc::new(Router::configured(&config, self.metrics.reporter.clone()));
         let inhibitor =
             Inhibitor::with_reporter(config.inhibit_rules.clone(), self.metrics.reporter.clone());
-        let dispatcher = Dispatcher::with_inhibitor(
-            router,
-            self.notifier.clone(),
-            self.clock.clone(),
-            inhibitor,
-        );
+        let dispatcher =
+            Dispatcher::staged(router, self.notifier.clone(), self.clock.clone(), inhibitor);
         Arc::new(Pipeline { config, dispatcher })
     }
 }

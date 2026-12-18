@@ -103,6 +103,9 @@ impl App {
         // Turn pins the generation and publication order through the last write.
         self.runtime
             .update_incoming(|pipeline| {
+                if pipeline.is_draining() {
+                    return Err(ShuttingDown);
+                }
                 // Apply every update in input order. Only the final revision of
                 // each fingerprint should reach the dispatcher and inhibitor.
                 let mut latest = BTreeMap::new();
@@ -113,8 +116,9 @@ impl App {
                 pipeline
                     .dispatcher
                     .publish_at(latest.into_values().collect(), turn.now);
+                Ok(())
             })
             .await
-            .ok_or(ShuttingDown)
+            .ok_or(ShuttingDown)?
     }
 }
