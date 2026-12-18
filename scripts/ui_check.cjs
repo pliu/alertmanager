@@ -82,7 +82,27 @@ async function check(page, base, root) {
   await page.click("button.apply");
   await page.locator('.freshness[data-stale="false"]').waitFor();
   assert.equal(await group.getAttribute("aria-expanded"), "true");
+  let previewRequests = 0;
+  const countPreviews = request => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/v2/alerts" && url.searchParams.has("filter")) previewRequests++;
+  };
+  page.on("request", countPreviews);
   await page.locator(".alert-action").click();
+  const selector = page.locator("#silence-selector");
+  const prefill = await selector.inputValue();
+  await selector.fill('labels.service == "payments"');
+  // Wait beyond the former automatic preview delay.
+  await page.waitForTimeout(750);
+  assert.equal(previewRequests, 0);
+  await page.getByRole("button", { name: "Preview matches" }).click();
+  const matches = page.getByRole("list", { name: "Matching alerts" });
+  await matches.waitFor();
+  assert.match(await matches.innerText(), /ApiDown/);
+  assert.equal(previewRequests, 1);
+  page.off("request", countPreviews);
+  await selector.fill(prefill);
+  await matches.waitFor({ state: "detached" });
   await page.fill("#silence-creator", "browser test");
   await page.fill("#silence-comment", "Maintenance");
   await page.click('button[type="submit"]');

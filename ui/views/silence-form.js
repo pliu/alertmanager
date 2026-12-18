@@ -87,7 +87,7 @@ export function SilenceForm({ silence, stale = false, selector: prefill = "", co
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(null);
   const [submitted, setSubmitted] = useState(false);
-  const previewWork = useRef({});
+  const previewRequest = useRef(null);
   const saveRequest = useRef(null);
   const form = useRef(null);
 
@@ -130,20 +130,14 @@ export function SilenceForm({ silence, stale = false, selector: prefill = "", co
     });
   }
 
-  function stopPreview() {
-    clearTimeout(previewWork.current.timer);
-    previewWork.current.request?.abort();
-    previewWork.current = {};
-  }
-
   async function runPreview() {
-    stopPreview();
+    previewRequest.current?.abort();
     if (!selector.trim()) {
       setPreview({ error: { status: 400, message: "Enter a CEL selector to preview." } });
       return;
     }
     const controller = new AbortController();
-    previewWork.current.request = controller;
+    previewRequest.current = controller;
     setPreview({ loading: true });
     const result = await requestApi(`alerts?${new URLSearchParams({ filter: selector })}`, {
       signal: controller.signal,
@@ -151,15 +145,14 @@ export function SilenceForm({ silence, stale = false, selector: prefill = "", co
     if (!controller.signal.aborted) setPreview(result);
   }
 
-  useLayoutEffect(() => {
-    setPreview({});
-    if (selector.trim()) previewWork.current.timer = setTimeout(runPreview, 500);
-    return stopPreview;
-  }, [selector]);
-
-  useLayoutEffect(() => () => saveRequest.current?.abort(), []);
+  useLayoutEffect(() => () => {
+    previewRequest.current?.abort();
+    saveRequest.current?.abort();
+  }, []);
 
   function updateSelector(event) {
+    previewRequest.current?.abort();
+    setPreview({});
     setSaveError(null);
     setSelector(event.currentTarget.value);
   }
