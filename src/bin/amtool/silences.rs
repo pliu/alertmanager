@@ -21,15 +21,19 @@ pub(super) async fn run(
 ) -> Result {
     match command {
         Silence::Query {
+            team,
             pending,
             expired,
             created_by,
             quiet,
         } => {
-            let query = [
+            let mut query = vec![
                 ("pending", if pending { "true" } else { "false" }),
                 ("expired", if expired { "true" } else { "false" }),
             ];
+            if let Some(team) = &team {
+                query.push(("team", team.name()));
+            }
             let mut silences: Vec<SilenceView> = api.get(&["silences"], &query).await?;
             if let Some(author) = created_by {
                 silences.retain(|silence| silence.created_by == author);
@@ -45,6 +49,7 @@ pub(super) async fn run(
                     out,
                     [
                         "ID",
+                        "Team",
                         "State",
                         "Start time",
                         "End time",
@@ -55,6 +60,7 @@ pub(super) async fn run(
                     silences.iter().map(|silence| {
                         [
                             silence.id.as_str(),
+                            silence.team.name(),
                             silence.status.state.as_str(),
                             silence.starts_at.as_str(),
                             silence.ends_at.as_str(),

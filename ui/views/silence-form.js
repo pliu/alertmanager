@@ -1,6 +1,7 @@
 import { html, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
 import { requestApi } from "../api.js";
 import { calculateEnd, formatDuration, parseDuration } from "./duration.js";
+import { TeamSelect } from "./team-select.js";
 import { apiTime } from "./status.js";
 
 const creatorKey = "alertmanager.silence.creator";
@@ -78,7 +79,8 @@ function Field({ id, label, error, hint, children }) {
   `;
 }
 
-export function SilenceForm({ silence, stale = false, selector: prefill = "", comment: initialComment = "", onSaved }) {
+export function SilenceForm({ silence, initialTeam = "", stale = false, selector: prefill = "", comment: initialComment = "", onSaved }) {
+  const [team, setTeam] = useState(silence?.team ?? initialTeam);
   const [selector, setSelector] = useState(silence?.selector ?? prefill);
   const [createdBy, setCreatedBy] = useState(() => silence?.createdBy ?? rememberedCreator());
   const [comment, setComment] = useState(silence?.comment ?? initialComment);
@@ -104,6 +106,7 @@ export function SilenceForm({ silence, stale = false, selector: prefill = "", co
   const endInput = timing.basis === "end" ? timing.end : end === null ? "" : localInput(end);
 
   const errors = {
+    team: team ? null : "Choose a team or the general fallback.",
     selector: !selector.trim() ? "Enter a CEL selector." : null,
     start: start === null ? "Enter a valid local start time." : null,
     duration: timing.basis === "duration" && (parsedDuration === null || parsedDuration <= 0)
@@ -139,7 +142,7 @@ export function SilenceForm({ silence, stale = false, selector: prefill = "", co
     const controller = new AbortController();
     previewRequest.current = controller;
     setPreview({ loading: true });
-    const result = await requestApi(`alerts?${new URLSearchParams({ filter: selector })}`, {
+    const result = await requestApi(`alerts?${new URLSearchParams({ team, filter: selector })}`, {
       signal: controller.signal,
     });
     if (!controller.signal.aborted) setPreview(result);
@@ -181,6 +184,7 @@ export function SilenceForm({ silence, stale = false, selector: prefill = "", co
       method: "POST",
       signal: controller.signal,
       body: {
+        team,
         id: silence?.id,
         expectedUpdatedAt: silence?.updatedAt,
         selector,
@@ -194,7 +198,8 @@ export function SilenceForm({ silence, stale = false, selector: prefill = "", co
     saveRequest.current = null;
     setSaving(false);
     if (error) {
-      const field = error.message.startsWith("selector:") ? "selector"
+      const field = error.message.startsWith("team:") ? "team"
+        : error.message.startsWith("selector:") ? "selector"
         : error.message.startsWith("ends_at") ? "end" : null;
       setSaveError({ ...error, field });
       return;
@@ -212,14 +217,25 @@ export function SilenceForm({ silence, stale = false, selector: prefill = "", co
     <div class="page-heading"><h1>${silence ? "Edit silence" : "New silence"}</h1></div>
     ${stale && html`<p class="error" role="alert">This silence has changed or ended. Copy your draft before reloading or creating a new silence.</p>`}
     <form class="panel silence-form" ref=${form} noValidate onSubmit=${save}>
-      ${silence && html`<p>Only the end time and comment can change. Create a new silence for a different selector or start time.</p>`}
+      ${silence && html`<p>Only the end time and comment can change. Create a new silence for a different team, selector or start time.</p>`}
+      <${Field} id="silence-team" label="Team" error=${fieldError("team")}
+        hint="Applies to matching alerts on every node owned by this team.">
+        ${attributes => silence
+          ? html`<input ...${attributes} readOnly value=${team === "shared" ? "General fallback" : team} />`
+          : html`<${TeamSelect} ...${attributes} required team=${team} onChange=${next => {
+              previewRequest.current?.abort();
+              setPreview({});
+              setSaveError(null);
+              setTeam(next);
+            }} />`}
+      </${Field}>
       <${Field} id="silence-selector" label="CEL selector"
         error=${fieldError("selector") || (preview.error?.status === 400 ? preview.error.message : null)}>
         ${attributes => html`<textarea ...${attributes} readOnly=${!!silence} rows="3" spellcheck=${false} required
           placeholder='labels.alertname == "InstanceDown"' value=${selector} onInput=${updateSelector}></textarea>`}
       </${Field}>
       <div class="selector-preview">
-        <button class="button button-small" type="button" onClick=${runPreview}>Preview matches</button>
+        <button class="button button-small" type="button" disabled=${!team} onClick=${runPreview}>Preview matches</button>
         <div role="status">
           ${preview.loading && html`<p>Loading preview…</p>`}
           ${preview.data && html`<p>${preview.data.length} matching ${preview.data.length === 1 ? "alert" : "alerts"}${preview.data.length > 20 ? " (showing the first 20)" : ""}</p>`}

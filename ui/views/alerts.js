@@ -17,7 +17,7 @@ function Labels({ labels, onLabel }) {
   `;
 }
 
-function Alert({ alert, onLabel }) {
+function Alert({ alert, team, onLabel }) {
   const { state, silencedBy, inhibitedBy, mutedBy } = alert.status;
   const source = alert.generatorURL;
   const stateLabel = state === "suppressed"
@@ -29,7 +29,7 @@ function Alert({ alert, onLabel }) {
       <div class="alert-header">
         <h4>${alert.labels.instance || alert.labels.alertname || alert.fingerprint}</h4>
         <span class="state" data-state=${state}>${stateLabel}</span>
-        <a class="button button-small alert-action" href=${newSilenceAddress(selectorForLabels(alert.labels))}>Silence alert</a>
+        <a class="button button-small alert-action" href=${newSilenceAddress({ team, selector: selectorForLabels(alert.labels) })}>Silence alert</a>
       </div>
       <${Labels} labels=${alert.labels} onLabel=${onLabel} />
       ${Object.keys(alert.annotations).length > 0 && html`
@@ -108,14 +108,14 @@ function Group({ group, open, onToggle, onLabel, updatedAt }) {
               ${suppressed > 0 && ` · ${suppressed} suppressed`}
             </p>
           </div>
-          <a class="button button-small" href=${newSilenceAddress(selectorForLabels(group.labels))}>Silence group</a>
+          <a class="button button-small" href=${newSilenceAddress({ team: group.team ?? "shared", selector: selectorForLabels(group.labels) })}>Silence group</a>
         </div>
         <${Labels} labels=${group.labels} onLabel=${onLabel} />
       </div>
       ${open && html`
         <ul class="group-alerts" aria-label="Alerts">
           ${group.alerts.map(alert => html`
-            <${Alert} key=${alert.fingerprint} alert=${alert} onLabel=${onLabel} />
+            <${Alert} key=${alert.fingerprint} alert=${alert} team=${group.team ?? "shared"} onLabel=${onLabel} />
           `)}
         </ul>
       `}
@@ -193,7 +193,7 @@ export function Alerts({ onApply, ...options }) {
   return html`
     <div class="page-heading">
       <h1>Alerts</h1>
-      <a class="button apply" href=${newSilenceAddress()}>New silence</a>
+      <a class="button apply" href=${newSilenceAddress({ team })}>New silence</a>
     </div>
     ${groups && updatedAt && html`
       <p class="freshness" data-stale=${String(Boolean(stale))} role="status">

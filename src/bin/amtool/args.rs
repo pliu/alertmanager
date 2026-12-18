@@ -55,6 +55,8 @@ pub(super) enum Command {
 #[derive(Subcommand)]
 pub(super) enum Alert {
     Query {
+        #[arg(long)]
+        team: Option<alertmanager::config::Scope>,
         selector: Option<String>,
         #[arg(long, value_name = "REGEX")]
         receiver: Option<String>,
@@ -80,6 +82,8 @@ pub(super) enum Alert {
 #[derive(Subcommand)]
 pub(super) enum Silence {
     Query {
+        #[arg(long)]
+        team: Option<alertmanager::config::Scope>,
         #[arg(long)]
         pending: bool,
         #[arg(long)]

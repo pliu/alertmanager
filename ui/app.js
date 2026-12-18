@@ -1,27 +1,9 @@
 import { html, render, useLayoutEffect, useState } from "./vendor/htm-preact.js";
-import { useApiResource } from "./api.js";
+import { TeamSelect } from "./views/team-select.js";
 import { Alerts } from "./views/alerts.js";
 import { SilenceForm } from "./views/silence-form.js";
 import { Silence, Silences, silenceAddress } from "./views/silences.js";
 import { Status } from "./views/status.js";
-
-function TeamPicker({ team, onChange }) {
-  const { data: teams, error } = useApiResource("teams");
-  return html`
-    <label class="team-picker">
-      <span>Team</span>
-      <select aria-label="Team" value=${team} onChange=${event => onChange(event.currentTarget.value)}>
-        <option value="">All teams</option>
-        <option value="shared">General fallback</option>
-        ${team && team !== "shared" && !teams?.includes(team) && html`
-          <option value=${team}>${team}${teams ? " (unavailable)" : ""}</option>
-        `}
-        ${teams?.map(id => html`<option key=${id} value=${id}>${id}</option>`)}
-        ${error && html`<option disabled>Could not refresh teams</option>`}
-      </select>
-    </label>
-  `;
-}
 
 function App() {
   const [address, setAddress] = useState(() => location.hash);
@@ -78,10 +60,10 @@ function App() {
       view = html`<${Status} key=${team} team=${team} />`;
       break;
     case "/silences":
-      view = html`<${Silences} state=${query.get("state")} />`;
+      view = html`<${Silences} key=${team} team=${team} state=${query.get("state")} />`;
       break;
     case "/silences/new":
-      view = html`<${SilenceForm} key=${fragment} selector=${query.get("selector") ?? ""}
+      view = html`<${SilenceForm} key=${fragment} initialTeam=${team} selector=${query.get("selector") ?? ""}
         comment=${query.get("comment") ?? ""} onSaved=${showSilence} />`;
       break;
     default:
@@ -106,11 +88,13 @@ function App() {
         </a>
         <nav class="site-nav" aria-label="Main">
           <a href=${"#/alerts" + teamSearch} aria-current=${path === "/alerts" ? "page" : null}>Alerts</a>
-          <a href="#/silences" aria-current=${path === "/silences" || path.startsWith("/silences/") ? "page" : null}>Silences</a>
+          <a href=${"#/silences" + teamSearch} aria-current=${path === "/silences" || path.startsWith("/silences/") ? "page" : null}>Silences</a>
           <a href=${"#/status" + teamSearch} aria-current=${path === "/status" ? "page" : null}>Status</a>
         </nav>
-        ${(path === "/alerts" || path === "/status") && html`
-          <${TeamPicker} team=${team} onChange=${changeTeam} />
+        ${(path === "/alerts" || path === "/status" || path === "/silences") && html`
+          <label class="team-picker"><span>Team</span>
+            <${TeamSelect} aria-label="Team" team=${team} onChange=${changeTeam} />
+          </label>
         `}
       </div>
     </header>

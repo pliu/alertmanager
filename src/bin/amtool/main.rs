@@ -159,6 +159,7 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
 async fn alerts(api: &Api, output: Output, command: Alert, out: &mut impl Write) -> Result {
     match command {
         Alert::Query {
+            team,
             selector,
             receiver,
             silenced,
@@ -169,6 +170,9 @@ async fn alerts(api: &Api, output: Output, command: Alert, out: &mut impl Write)
             let mut query = Vec::new();
             if !silenced && !inhibited {
                 query.extend([("silenced", "false"), ("inhibited", "false")]);
+            }
+            if let Some(team) = &team {
+                query.push(("team", team.name()));
             }
             if let Some(selector) = &selector {
                 query.push(("filter", selector));

@@ -226,7 +226,7 @@ a { color: var(--accent); }
   outline-offset: 3px;
 }
 
-button, input, textarea {
+button, input, textarea, select {
   font: inherit;
   color: inherit;
 }
@@ -352,6 +352,7 @@ button { cursor: pointer; }
 }
 
 .field input,
+.field select,
 .field textarea {
   display: block;
   width: 100%;

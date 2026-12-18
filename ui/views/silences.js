@@ -5,8 +5,9 @@ import { LocalTime } from "./status.js";
 
 const states = { active: "Active", pending: "Pending", expired: "Expired" };
 
-export function newSilenceAddress(selector = "", comment = "") {
+export function newSilenceAddress({ team, selector, comment }) {
   const query = new URLSearchParams();
+  if (team) query.set("team", team);
   if (selector) query.set("selector", selector);
   if (comment) query.set("comment", comment);
   return query.size ? `#/silences/new?${query}` : "#/silences/new";
@@ -41,6 +42,7 @@ function SilenceCard({ silence, onEnd, detail = false }) {
         <span class="state" data-state=${state}>${states[state]}</span>
       </div>
       <dl>
+        <dt>Team</dt><dd>${silence.team === "shared" ? "General fallback" : silence.team}</dd>
         <dt>Selector</dt><dd><code>${selector}</code></dd>
         <dt>Creator</dt><dd>${createdBy}</dd>
         <dt>Start</dt><dd><${LocalTime} value=${startsAt} /></dd>
@@ -49,10 +51,10 @@ function SilenceCard({ silence, onEnd, detail = false }) {
       </dl>
       <div class="silence-actions">
         ${state === "expired"
-          ? html`<a class="button button-small" href=${newSilenceAddress(selector, comment)}>Create again</a>`
+          ? html`<a class="button button-small" href=${newSilenceAddress(silence)}>Create again</a>`
           : html`
             <a class="button button-small" href=${`${address}/edit`}>Edit</a>
-            <a class="button button-small" href=${newSilenceAddress(selector, comment)}>Copy to new silence</a>
+            <a class="button button-small" href=${newSilenceAddress(silence)}>Copy to new silence</a>
             <button class="button button-small danger" type="button" disabled=${ending}
               onClick=${end}>${ending ? "Ending…" : "End silence"}</button>
           `}
@@ -69,23 +71,24 @@ function LoadingSilences({ loading, error }) {
   `;
 }
 
-export function Silences({ state }) {
+export function Silences({ state, team }) {
   const selected = Object.hasOwn(states, state) ? state : "active";
-  return html`<${SilenceList} key=${selected} selected=${selected} />`;
+  return html`<${SilenceList} team=${team} key=${selected} selected=${selected} />`;
 }
 
-function SilenceList({ selected }) {
+function SilenceList({ selected, team }) {
   const query = new URLSearchParams(Object.keys(states).map(state => [state, state === selected]));
+  if (team) query.set("team", team);
   const { data, error, loading, reload } = useApiResource(`silences?${query}`);
 
   return html`
     <div class="page-heading">
       <h1>Silences</h1>
-      <a class="button apply" href=${newSilenceAddress()}>New silence</a>
+      <a class="button apply" href=${newSilenceAddress({ team })}>New silence</a>
     </div>
     <nav class="tabs" aria-label="Silence state">
         ${Object.entries(states).map(([state, label]) => html`
-          <a key=${state} href=${`#/silences?state=${state}`}
+          <a key=${state} href=${`#/silences?${new URLSearchParams(team ? { state, team } : { state })}`}
             aria-current=${selected === state ? "page" : null}>${label}</a>
         `)}
     </nav>

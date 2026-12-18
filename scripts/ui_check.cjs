@@ -85,11 +85,15 @@ async function check(page, base, root) {
   let previewRequests = 0;
   const countPreviews = request => {
     const url = new URL(request.url());
-    if (url.pathname === "/api/v2/alerts" && url.searchParams.has("filter")) previewRequests++;
+    if (url.pathname === "/api/v2/alerts" && url.searchParams.has("filter")) {
+      assert.equal(url.searchParams.get("team"), "payments");
+      previewRequests++;
+    }
   };
   page.on("request", countPreviews);
   await page.locator(".alert-action").click();
   const selector = page.locator("#silence-selector");
+  assert.equal(await page.inputValue("#silence-team"), "payments");
   const prefill = await selector.inputValue();
   await selector.fill('labels.service == "payments"');
   // Wait beyond the former automatic preview delay.
@@ -106,18 +110,27 @@ async function check(page, base, root) {
   await page.fill("#silence-creator", "browser test");
   await page.fill("#silence-comment", "Maintenance");
   await page.click('button[type="submit"]');
+  await page.locator(".silence-card").getByText("payments", { exact: true }).waitFor();
+  await page.getByRole("link", { name: "Copy to new silence" }).click();
+  assert.equal(await page.inputValue("#silence-team"), "payments");
+  await page.selectOption("#silence-team", "platform");
+  await page.goto(base + "/#/silences?team=platform");
+  await page.getByText("No active silences.").waitFor();
+  await picker.selectOption("payments");
   await page.locator(".silence-card").waitFor();
-  await page.click('.site-nav a[href="#/alerts"]');
-  await page.locator(".empty").waitFor();
+  await page.goto(base + "/#/alerts");
+  await owners.filter({ hasText: "Team platform" }).waitFor();
+  assert.equal(await owners.count(), 1);
   await page.locator(".filters-toggle").click();
   await page.getByLabel("Show silenced").check();
   const suppressed = owners.filter({ hasText: "1 suppressed" });
-  await suppressed.nth(1).waitFor();
-  assert.equal(await suppressed.count(), 2);
+  await suppressed.waitFor();
+  assert.match(await suppressed.innerText(), /Team payments/);
+  assert.equal(await owners.count(), 2);
   const list = async () => (await page.request.get(base + "/api/v2/silences")).json();
   const [{ id }] = await list();
   await page.goto(base + "/#/silences/" + id + "/edit");
-  for (const field of ["selector", "start", "creator"]) {
+  for (const field of ["team", "selector", "start", "creator"]) {
     assert.equal(await page.locator("#silence-" + field).isEditable(), false);
   }
   await page.fill("#silence-comment", "Unsaved draft");

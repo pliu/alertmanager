@@ -155,7 +155,15 @@ async fn adds_and_queries_alerts_and_reports_status_and_config() {
         0,
     );
 
-    let simple = check(run(&url, &["alert", "query"]), 0);
+    let shared = check(
+        run(
+            &url,
+            &["alert", "query", "--team", "shared", "--output", "json"],
+        ),
+        0,
+    );
+    assert_eq!(json_output(&shared), json!([]));
+    let simple = check(run(&url, &["alert", "query", "--team", "data"]), 0);
     assert!(stdout(&simple).contains("DatabaseDown"));
     assert!(stdout(&simple).contains("active"));
     assert!(stdout(&simple).contains("primary = unavailable"));
@@ -279,7 +287,7 @@ async fn manages_silences_and_expires_all_ids_from_quiet_query() {
                 "silence",
                 "add",
                 "--team",
-                "data",
+                "shared",
                 r#"labels.team == "web""#,
                 "--comment",
                 "Other",
@@ -297,6 +305,12 @@ async fn manages_silences_and_expires_all_ids_from_quiet_query() {
     assert!(stdout(&simple).contains(other));
     assert!(!stdout(&simple).contains(pending));
 
+    let selected = check(
+        run(&url, &["silence", "query", "--team", "shared", "--quiet"]),
+        0,
+    );
+    assert_eq!(stdout(&selected).trim(), other);
+    assert!(stdout(&simple).contains("data"));
     let get_silence = |id| server.get(&format!("{SILENCE}/{id}"));
     let before: Value = expect_status(get_silence(active), StatusCode::OK)
         .await
@@ -328,6 +342,7 @@ async fn manages_silences_and_expires_all_ids_from_quiet_query() {
         .json()
         .await
         .unwrap();
+    assert_eq!(updated["team"], "data");
     assert_eq!(updated["startsAt"], before["startsAt"]);
     assert_eq!(updated["comment"], "Active");
     let active_end = updated["endsAt"]
