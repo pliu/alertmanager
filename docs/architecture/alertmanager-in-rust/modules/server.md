@@ -11,7 +11,7 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 | `--config-file` | `alertmanager.yml` | Configuration file |
 | `--notification-queue-capacity` | `1024` | Positive event capacity of the in-memory queue subscription writing JSON lines to stdout |
 | `--data-dir` | `data` | Folder for the store |
-| `--retention` | `120h` | How long expired silences and notification records are kept; must be positive |
+| `--retention` | `120h` | Positive retention for expired silences and minimum retention for notification history. Each history write also covers twice the longer of the group and repeat intervals. |
 | `--listen-address` | `0.0.0.0:9093` | Address and port |
 | `--external-url` | `http://<hostname>:<port>` | Address of this server in notifications |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
@@ -100,10 +100,10 @@ sequenceDiagram
   R->>N: reconcile inherited revisions and start timers
 ```
 
-- Validate the configuration and check capacity before the old pipeline stops. A rejected reload leaves the active pipeline in place. A single publisher owns the queue across generations. A slow queue does not delay reload.
+- Validate the configuration and check capacity before the old pipeline stops. A rejected reload leaves the active pipeline in place. All generations share one notifier and one outbox publisher. Each generation owns its routes, groups and inhibitor. A slow queue does not delay reload.
 - The replacement reroutes the latest firing revision of each alert. It also restores ended members on their original group keys if those keys still exist. A newer firing on another branch cannot erase a pending resolution.
 - For the same group, even after a receiver map edit, the dispatcher preserves the running interval deadline when the interval is unchanged. An interval edit takes the earlier of the saved deadline and one new interval from activation. During the initial wait it takes the earlier of the saved and fresh deadlines. Repeated reloads cannot indefinitely delay the first delivery. The server rejects a reload if the new group limit cannot accommodate existing alerts.
-- Preflight and handoff count an ended alert only in groups that still hold it. A grace interruption makes the group due immediately. Accepted events keep their original routing and membership. The inhibitor only receives live sources.
+- Preflight uses one timestamp to classify alerts across all groups and route the replacements. Preflight and handoff count an ended alert only in groups that still hold it. A grace interruption makes the group due immediately. Accepted events keep their original routing and membership. The inhibitor only receives live sources.
 - During drain, incoming requests use the replacement's defaults, routes, inhibition rules and group limit. The HTTP API shows these changes immediately. The Rust `App::active_pipeline()` accessor still returns the active delivery pipeline until activation.
 - Ingestion writes directly into the replacement groups. A batch that would exceed `global.max_groups` returns HTTP 503 before any member of the batch is stored. There is no separate reload queue or fingerprint budget.
 - Each replacement group keeps its latest revision per fingerprint. After drain, it drops inherited resolutions that the old pipeline finished. Newer revisions survive this check because the old pipeline never saw them. New group timers start once the old dispatcher has stopped. The publisher can continue sending earlier committed events throughout the handoff.

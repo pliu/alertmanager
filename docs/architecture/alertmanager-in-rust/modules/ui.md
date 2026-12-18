@@ -38,7 +38,7 @@ Alerts and Status share a team selector in the header. The selection travels in 
 
 The Routing node picker uses `GET /api/v2/routes` with the selected team. All nodes shows groups from the whole team and is restored whenever the team changes. A single node shows only direct groups, excluding descendants. The URL stores the qualified node name. All teams shows qualified names in the picker to distinguish identically named nodes.
 
-A team selection limits the alert groups and their totals to that routing tree. Status shows the effective tree, each node’s receiver map and referenced time intervals. All teams lists applied, retained, skipped and removed teams. A rejected reload shows a separate warning above the active configuration. The latest errors replace older diagnostics on screen. A filtered view links to the full error list. The next accepted reload clears the warning. Silences remain global.
+A team selection limits the alert groups and their totals to that routing tree. Status shows the effective tree, each node’s receiver map and referenced time intervals. All teams lists applied, retained, skipped and removed teams. A rejected reload shows a separate warning above the active configuration. The latest errors replace older diagnostics on screen. A filtered view links to the full error list. The next accepted reload clears the warning. If the selected team returns HTTP 404, Status clears its cached configuration. A transient refresh failure leaves the last known configuration visible with a stale label. Silences remain global.
 
 ### Alerts
 

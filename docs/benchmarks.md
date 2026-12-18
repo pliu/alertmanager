@@ -1,3 +1,20 @@
+# Alert lifecycle and reload fixes
+
+Compared release builds of `954139f` and `1e41b16` on the same local SSD. Each workload ran six times per binary with alternating order and fresh disk-backed redb stores.
+
+| Alerts | Groups | Baseline (ms) | Updated (ms) | Change | Updated POST p95 (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 25 | 1 | 9.17 | 8.96 | -2.3% | 1.36 |
+| 5,000 | 20 | 171.36 | 169.13 | -1.3% | 3.31 |
+| 5,000 | 200 | 338.67 | 339.05 | +0.1% | 0.77 |
+| 12,500 | 500 | 687.12 | 694.27 | +1.0% | 0.53 |
+
+The [paired outbox benchmark](../scripts/outbox_bench.py) checks group membership and waits for the outbox to drain. Times are medians from the first POST through the last stdout event. The single-group run uses the median of 40 isolated submissions with zero wait. Bursts use four clients and a 100 ms group wait. The last column gives the median of the per-run POST p95 values. Ranges overlap at every size. For 500 groups the baseline ranged from 645 to 742 ms and the updated build from 654 to 740 ms.
+
+The [team benchmark](../scripts/team_bench.py) also ran six pairs with 100 matching teams, 25 alerts and ten refreshes before a reload that increased the group limit by one. Each run verified 100 distinct groups and 100 acknowledged publications. Median reload time went from 13.84 to 13.40 ms and median peak process memory from 25.82 to 25.51 MiB. Both builds completed reloads in 10–15 ms. These small samples do not establish a speedup.
+
+The measurements cover local firing events and reloads. They exclude broker latency and downstream delivery. They also do not isolate the cost of waiting for pending store writes before skipping unchanged notifications or admitting resolutions with a group limit. The [outbox read contention measurements](#outbox-read-contention) below explain why reads still share the writer lock during database recovery.
+
 # Notification correctness and routing changes
 
 The baseline was `d9d3dc1`, which already batches durable writes. The second binary includes the fixes for resolution history, reloads, inhibition snapshots, recovery and group scheduling. Both used release builds on the same local SSD. Each workload ran six times per binary, alternating which ran first. Every process used a fresh data directory with a disk-backed `state.redb`.
