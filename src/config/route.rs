@@ -61,6 +61,10 @@ pub struct RouteConfig {
 }
 
 impl RouteConfig {
+    pub(crate) fn scope(&self) -> super::Scope {
+        super::Scope::for_team(self.team.as_ref())
+    }
+
     pub(crate) fn into_fallback(mut self) -> Arc<Self> {
         self.assign_ids(None);
         Arc::new(self)

@@ -7,7 +7,7 @@ mod scheduler;
 #[cfg(test)]
 use handoff::Deadlines;
 pub use planning::Receiver;
-pub(crate) use planning::{Batch, ReceiverMap};
+pub(crate) use planning::{Batch, MatchMap};
 pub use prediction::{Prediction, RouteError, Target};
 
 use std::collections::BTreeMap;
@@ -136,11 +136,8 @@ impl Dispatcher {
     pub(crate) fn preview(&self, labels: &crate::alerts::LabelSet) -> Prediction {
         self.planner.router.predict(labels)
     }
-    pub(crate) fn receivers<'a>(
-        &self,
-        alerts: impl Iterator<Item = &'a Arc<Alert>>,
-    ) -> ReceiverMap {
-        self.planner.receivers(alerts)
+    pub(crate) fn matches_for<'a>(&self, alerts: impl Iterator<Item = &'a Arc<Alert>>) -> MatchMap {
+        self.planner.matches_for(alerts)
     }
 
     pub(crate) fn collect(

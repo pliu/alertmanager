@@ -117,14 +117,20 @@ async fn repeats_a_firing_notification_without_resubmission() {
 }
 
 #[tokio::test]
-async fn silence_created_through_the_api_suppresses_publications_until_expired() {
-    let mut server = start().await;
+async fn a_silence_only_blocks_its_team_even_with_identical_destinations() {
+    let mut server = Harness::new().await;
+    server.configure(PRIMARY, NO_REPEAT, "");
+    server.write_team("other", "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: shared/primary}}]}");
+    server.start().await;
     let id = silence(&server).await;
     server.ingest(&[alert("muted")]).await;
+    let first = expect_delivery(&mut server, PRIMARY, "firing", &["muted"]).await;
+    assert_eq!(first.body["team"], "other");
     server.expect_quiet().await;
 
     expect_status(server.delete(&format!("{SILENCE}/{id}")), StatusCode::OK).await;
-    expect_delivery(&mut server, PRIMARY, "firing", &["muted"]).await;
+    let resumed = expect_delivery(&mut server, PRIMARY, "firing", &["muted"]).await;
+    assert_eq!(resumed.body["team"], "test");
 }
 
 #[tokio::test]

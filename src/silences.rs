@@ -203,14 +203,6 @@ pub(crate) struct SilenceSnapshot<'a> {
 }
 
 impl SilenceSnapshot<'_> {
-    pub(crate) fn matching_ids(&self, labels: &LabelSet) -> Vec<Uuid> {
-        self.cache
-            .teams
-            .keys()
-            .flat_map(|team| self.matches(team, labels))
-            .collect()
-    }
-
     pub(crate) fn matches(&self, scope: &Scope, labels: &LabelSet) -> Vec<Uuid> {
         let Some(team) = self.cache.teams.get(scope) else {
             return Vec::new();

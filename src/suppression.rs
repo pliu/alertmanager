@@ -1,6 +1,7 @@
 //! Alert-level suppression is independent of the route's time windows.
 use crate::{
     alerts::{Fingerprint, LabelSet},
+    config::Scope,
     inhibition::Snapshot,
     silences::{SilenceSnapshot, Silences},
 };
@@ -62,14 +63,30 @@ impl<'a> Evaluation<'a> {
         self.now
     }
 
-    pub fn suppressed(&self, labels: &LabelSet) -> bool {
-        !self.silences.matching_ids(labels).is_empty()
-            || self.inhibitor.inhibited_by(labels, self.now).is_some()
+    pub(crate) fn inhibited_by(&self, labels: &LabelSet) -> Option<Fingerprint> {
+        self.inhibitor.inhibited_by(labels, self.now)
     }
-    pub fn explain(&self, labels: &LabelSet) -> Causes {
-        Causes {
-            silenced_by: self.silences.matching_ids(labels),
-            inhibited_by: self.inhibitor.inhibited_by(labels, self.now),
+
+    pub(crate) fn suppressed(&self, labels: &LabelSet, team: &Scope) -> bool {
+        !self.silences.matches(team, labels).is_empty() || self.inhibited_by(labels).is_some()
+    }
+
+    /// An alert is silenced only when every selected destination is silenced.
+    /// Do not expose partial silence IDs as causes of aggregate suppression.
+    pub(crate) fn silenced_by(
+        &self,
+        labels: &LabelSet,
+        teams: impl Iterator<Item = Scope>,
+    ) -> Vec<Uuid> {
+        let mut ids = Vec::new();
+        for team in teams {
+            let matches = self.silences.matches(&team, labels);
+            if matches.is_empty() {
+                return Vec::new();
+            }
+            ids.extend(matches);
         }
+        ids.sort_unstable();
+        ids
     }
 }

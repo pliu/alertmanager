@@ -7,8 +7,8 @@ use axum::http::StatusCode;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::value::RawValue;
 
-use crate::alerts::{Alert, LabelSet};
-use crate::config::Config;
+use crate::alerts::{Alert, Fingerprint, LabelSet};
+use crate::config::{Config, Scope};
 use crate::pipeline::App;
 use crate::suppression::{AlertState, Causes, Evaluation};
 use crate::time::{checked_add_rfc3339, rfc3339_millis, truncate_to_millis};
@@ -181,12 +181,22 @@ pub(super) async fn list(
         if i > 0 && i % 64 == 0 {
             tokio::task::yield_now().await;
         }
-        let Some(receivers) = snapshot.receivers.get(&alert.labels.fingerprint()) else {
+        let Some(matches) = snapshot.matches_by_alert.get(&alert.labels.fingerprint()) else {
             continue;
         };
-        if query.matches_receivers(receivers.iter().map(|r| &r.name))
-            && let Some(common) = Common::evaluate(alert, receivers, &evaluation, &query)
-            && let Some(view) = common.view(alert, &query, &[])
+        let mut teams = matches
+            .teams()
+            .filter(|(_, targets)| {
+                query.matches_route(&targets[0].route)
+                    && query
+                        .matches_receivers(targets.iter().flat_map(|t| t.route.receivers.keys()))
+            })
+            .map(|(team, _)| team)
+            .peekable();
+        if teams.peek().is_some()
+            && let Some(common) =
+                Common::evaluate(alert, matches.receivers(&query.team), &evaluation, &query)
+            && let Some(view) = common.view(alert, &query, &evaluation, teams, &[])
         {
             result.push(view);
         }
@@ -204,8 +214,7 @@ pub(super) async fn groups(
     let now = evaluation.now();
     groups.sort_unstable_by(|a, b| (&a.labels, &a.key).cmp(&(&b.labels, &b.key)));
     let mut result = Vec::new();
-    // A single alert can appear in many team groups. Its suppression causes
-    // and receiver list are common to every route in this response.
+    // Label filters and inhibition are global. Silences depend on the owner.
     let mut common = HashMap::new();
     let mut scanned = 0usize;
     for group in groups
@@ -224,12 +233,22 @@ pub(super) async fn groups(
             }
             let fp = alert.labels.fingerprint();
             let alert_data = common.entry(fp).or_insert_with(|| {
-                Common::evaluate(alert, snapshot.receivers.get(&fp)?, &evaluation, &query)
+                Common::evaluate(
+                    alert,
+                    snapshot.matches_by_alert.get(&fp)?.receivers(&query.team),
+                    &evaluation,
+                    &query,
+                )
             });
-            if let Some(view) = alert_data
-                .as_ref()
-                .and_then(|data| data.view(alert, &query, &muted_by))
-            {
+            if let Some(view) = alert_data.as_ref().and_then(|data| {
+                data.view(
+                    alert,
+                    &query,
+                    &evaluation,
+                    std::iter::once(group.route.scope()),
+                    &muted_by,
+                )
+            }) {
                 alerts.push(view);
             }
         }
@@ -269,25 +288,36 @@ impl AlertStatus {
 }
 
 struct Common {
-    causes: Causes,
+    inhibited_by: Option<Fingerprint>,
     receivers: Arc<[Receiver]>,
 }
 
 impl Common {
     fn evaluate(
         alert: &Alert,
-        receivers: &Arc<[Receiver]>,
+        receivers: Arc<[Receiver]>,
         evaluation: &Evaluation<'_>,
         query: &AlertQuery,
     ) -> Option<Self> {
         query.matches_labels(&alert.labels).then(|| Self {
-            causes: evaluation.explain(&alert.labels),
-            receivers: receivers.clone(),
+            inhibited_by: evaluation.inhibited_by(&alert.labels),
+            receivers,
         })
     }
 
-    fn view(&self, alert: &Alert, query: &AlertQuery, muted_by: &[String]) -> Option<AlertView> {
-        let status = AlertStatus::new(&self.causes, muted_by);
+    fn view(
+        &self,
+        alert: &Alert,
+        query: &AlertQuery,
+        evaluation: &Evaluation<'_>,
+        teams: impl Iterator<Item = Scope>,
+        muted_by: &[String],
+    ) -> Option<AlertView> {
+        let causes = Causes {
+            inhibited_by: self.inhibited_by,
+            silenced_by: evaluation.silenced_by(&alert.labels, teams),
+        };
+        let status = AlertStatus::new(&causes, muted_by);
         status.included(query).then(|| AlertView {
             labels: alert.labels.as_map().clone(),
             annotations: alert.annotations.clone(),

@@ -2,14 +2,14 @@
 use super::{App, Pipeline};
 use crate::alerts::Alert;
 use crate::config::Config;
-use crate::dispatch::{GroupView, ReceiverMap, Route};
+use crate::dispatch::{GroupView, MatchMap, Route};
 use crate::suppression::Evaluation;
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
 pub(crate) struct Routed<T> {
     pub items: Vec<T>,
-    pub receivers: ReceiverMap,
+    pub matches_by_alert: MatchMap,
 }
 
 impl App {
@@ -25,8 +25,11 @@ impl App {
     pub(crate) async fn alert_snapshot(&self) -> (Routed<Arc<Alert>>, Evaluation<'_>) {
         self.snapshot(|pipeline, now| {
             let items = self.alerts().firing(now);
-            let receivers = pipeline.dispatcher.receivers(items.iter());
-            Routed { items, receivers }
+            let matches_by_alert = pipeline.dispatcher.matches_for(items.iter());
+            Routed {
+                items,
+                matches_by_alert,
+            }
         })
         .await
     }
@@ -37,20 +40,33 @@ impl App {
     ) -> (Routed<GroupView>, Evaluation<'_>) {
         self.snapshot(|pipeline, _| {
             let items = pipeline.dispatcher.groups_matching(matches);
-            let receivers = pipeline
+            let matches_by_alert = pipeline
                 .dispatcher
-                .receivers(items.iter().flat_map(|g| &g.alerts));
-            Routed { items, receivers }
+                .matches_for(items.iter().flat_map(|g| &g.alerts));
+            Routed {
+                items,
+                matches_by_alert,
+            }
         })
         .await
     }
 
-    pub(crate) async fn metrics_snapshot(&self) -> ((Vec<Arc<Alert>>, usize), Evaluation<'_>) {
-        self.snapshot(|pipeline, now| (self.alerts().firing(now), pipeline.group_count()))
-            .await
+    pub(crate) async fn metrics_snapshot(&self) -> ((Routed<Arc<Alert>>, usize), Evaluation<'_>) {
+        self.snapshot(|pipeline, now| {
+            let items = self.alerts().firing(now);
+            let matches_by_alert = pipeline.dispatcher.matches_for(items.iter());
+            (
+                Routed {
+                    items,
+                    matches_by_alert,
+                },
+                pipeline.group_count(),
+            )
+        })
+        .await
     }
 
-    // Pin receiver lists and inhibition alongside the alerts. GC can retire
+    // Pin route matches and inhibition alongside the alerts. GC can retire
     // their fingerprints while we await silences outside the publication lock.
     async fn snapshot<T>(
         &self,

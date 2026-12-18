@@ -76,9 +76,10 @@ impl Notifier {
             return classified;
         }
         let evaluation = Evaluation::new(&self.silences, flush.now, flush.sources.clone()).await;
+        let team = flush.route.scope();
         for batch in flush.alerts.chunks(64) {
             for alert in batch {
-                let muted = evaluation.suppressed(&alert.labels);
+                let muted = evaluation.suppressed(&alert.labels, &team);
                 match (alert.is_firing(flush.now), muted) {
                     (true, false) => classified.firing.push(alert.clone()),
                     (false, false) => classified.resolved.push(alert.clone()),

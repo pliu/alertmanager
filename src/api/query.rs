@@ -10,7 +10,7 @@ use crate::selector::{Selector, SelectorCache};
 use super::error::ApiError;
 
 pub(super) struct AlertQuery {
-    team: TeamFilter,
+    pub(super) team: TeamFilter,
     node: Option<String>,
     filters: Vec<Arc<Selector>>,
     receiver: Option<Regex>,

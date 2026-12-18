@@ -569,13 +569,14 @@ async fn staged_alerts_are_indexed_once_across_teams() {
     let (groups, _) = app.group_snapshot(|_| true).await;
     assert_eq!(alerts.items.len(), 2);
     assert_eq!(groups.items.len(), 2);
-    assert_eq!(groups.receivers.len(), 2);
+    assert_eq!(groups.matches_by_alert.len(), 2);
     for alert in alerts.items {
         let fp = alert.labels.fingerprint();
-        let receivers = &alerts.receivers[&fp];
+        let matches = &alerts.matches_by_alert[&fp];
+        let receivers = matches.receivers(&crate::config::TeamFilter::All);
         assert_eq!(receivers.len(), 1);
         assert_eq!(receivers[0].name, "slack");
-        assert!(Arc::ptr_eq(receivers, &groups.receivers[&fp]));
+        assert!(Arc::ptr_eq(matches, &groups.matches_by_alert[&fp]));
     }
     app.shutdown().await;
 }

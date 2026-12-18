@@ -90,11 +90,16 @@ async fn scrape(State(app): State<Arc<App>>) -> Response {
     let ((firing, groups), evaluation) = app.metrics_snapshot().await;
     let now = evaluation.now();
     let mut alerts = [0; 2];
-    for (i, alert) in firing.into_iter().enumerate() {
+    for (i, alert) in firing.items.into_iter().enumerate() {
         if i > 0 && i % 64 == 0 {
             tokio::task::yield_now().await;
         }
-        let suppressed = evaluation.suppressed(&alert.labels);
+        let Some(matches) = firing.matches_by_alert.get(&alert.labels.fingerprint()) else {
+            continue;
+        };
+        let suppressed = matches
+            .teams()
+            .all(|(team, _)| evaluation.suppressed(&alert.labels, &team));
         alerts[usize::from(suppressed)] += 1;
     }
     let mut silences = [0; SilenceState::ALL.len()];

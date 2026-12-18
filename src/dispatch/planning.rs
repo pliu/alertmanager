@@ -1,6 +1,7 @@
 //! Plan each fingerprint once per batch and cache firing routes.
 use super::{Router, Target};
 use crate::alerts::{Alert, Fingerprint, LabelSet};
+use crate::config::{Scope, TeamFilter};
 use chrono::{DateTime, Utc};
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
@@ -20,7 +21,7 @@ pub struct Receiver {
     pub name: String,
 }
 
-pub(crate) type ReceiverMap = HashMap<Fingerprint, Arc<[Receiver]>>;
+pub(crate) type MatchMap = HashMap<Fingerprint, Arc<Matches>>;
 
 pub(crate) struct Matches {
     pub(super) targets: Vec<Target>,
@@ -30,19 +31,41 @@ pub(crate) struct Matches {
 impl Matches {
     fn new(router: &Router, labels: &LabelSet) -> Self {
         let routes = router.find(labels);
-        let mut seen = HashSet::new();
-        let receivers = routes
-            .iter()
-            .flat_map(|route| route.receivers.keys())
-            .filter(|name| seen.insert(name.as_str()))
-            .map(|name| Receiver { name: name.clone() })
-            .collect();
+        let receivers = receiver_names(routes.iter().map(Arc::as_ref));
         let targets = routes
             .into_iter()
             .map(|route| Target::new(route, labels))
             .collect();
         Self { targets, receivers }
     }
+
+    // The router visits each team tree once, so its targets are contiguous.
+    pub(crate) fn teams(&self) -> impl Iterator<Item = (Scope, &[Target])> {
+        self.targets
+            .chunk_by(|a, b| a.route.team == b.route.team)
+            .map(|targets| (targets[0].route.scope(), targets))
+    }
+
+    pub(crate) fn receivers(&self, filter: &TeamFilter) -> Arc<[Receiver]> {
+        if matches!(filter, TeamFilter::All) {
+            return self.receivers.clone();
+        }
+        receiver_names(
+            self.targets
+                .iter()
+                .map(|t| t.route.as_ref())
+                .filter(|route| filter.matches(route.team.as_ref())),
+        )
+    }
+}
+
+fn receiver_names<'a>(routes: impl Iterator<Item = &'a super::Route>) -> Arc<[Receiver]> {
+    let mut seen = HashSet::new();
+    routes
+        .flat_map(|route| route.receivers.keys())
+        .filter(|name| seen.insert(name.as_str()))
+        .map(|name| Receiver { name: name.clone() })
+        .collect()
 }
 
 /// Keep the matched routes attached to the alerts in input order.
@@ -87,18 +110,15 @@ impl Planner {
         self.routes.read().unwrap().len()
     }
 
-    pub(super) fn receivers<'a>(
-        &self,
-        alerts: impl Iterator<Item = &'a Arc<Alert>>,
-    ) -> ReceiverMap {
+    pub(super) fn matches_for<'a>(&self, alerts: impl Iterator<Item = &'a Arc<Alert>>) -> MatchMap {
         let routes = self.routes.read().unwrap();
-        let mut result = ReceiverMap::new();
+        let mut result = MatchMap::new();
         for alert in alerts {
             let fp = alert.labels.fingerprint();
             if let std::collections::hash_map::Entry::Vacant(entry) = result.entry(fp)
                 && let Some(matches) = routes.get(&fp)
             {
-                entry.insert(matches.receivers.clone());
+                entry.insert(matches.clone());
             }
         }
         result
