@@ -50,13 +50,16 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 |---|---|
 | [selector](modules/selector.md) | Compiles and evaluates CEL expressions over labels |
 | [alerts](modules/alerts.md) | Alert and label types, fingerprints, in-memory alert store |
-| [config](modules/config.md) | Loads general and team files and validates time intervals |
-| [store](modules/store.md) | Persists silences and notification records with merge rules |
+| [config](modules/config.md) | Loads general and team files and compiles the routing trees and time intervals |
+| [store](modules/store.md) | Persists silences, notification history and the local outbox |
 | [silences](modules/silences.md) | Silence lifecycle and matching |
 | [inhibition](modules/inhibition.md) | Decides whether one alert mutes another |
 | [dispatch](modules/dispatch.md) | Routing tree, alert groups and their timers |
 | [notify](modules/notify.md) | Muting, deduplication and atomic notification commits |
-| [queue](modules/notify.md#publishing-interface) | Outbox publisher, queue interface, event schema and bounded in-memory subscriptions |
+| [notification](modules/notify.md#publishing-interface) | Immutable event shared by the notifier, store and queue |
+| [publisher](modules/notify.md#publishing-interface) | Reads pending events, publishes to the queue and records acknowledgements or retries |
+| [queue](modules/notify.md#publishing-interface) | Queue interface and bounded in-memory subscriptions |
+| [pipeline](modules/server.md#ingestion) | Coordinates ingestion, consistent snapshots, maintenance and configuration changes |
 | [api](modules/api.md) | HTTP API |
 | [ui](modules/ui.md) | Web UI, static files in `ui/` embedded in the server binary |
 | [cli](modules/cli.md) | The `amtool` binary, `src/bin/amtool/main.rs` |
@@ -98,9 +101,9 @@ flowchart LR
 ```
 
 - `selector` is used by `config`, `silences`, `inhibition`, `dispatch` and `api`. Both `selector` and `alerts` use the CEL label map from `labels`.
-- `config` produces one immutable `Config`. `pipeline` builds the configuration-dependent parts from it, including the routing trees, inhibitor, dispatcher and notifier. Together they are called the **pipeline**. A reload replaces the whole pipeline.
+- `config` produces one immutable `Config`. Each pipeline shares its compiled nodes with its dispatcher. Reload replaces the pipeline while one publisher continues draining committed events.
 - The alert store, the state store and silences live for the whole process and survive reloads.
-- The pipeline computes route matches once per fingerprint. Its `ingest` function writes to the alert store, then the inhibitor, then the dispatcher.
+- The dispatcher caches routes by fingerprint for the life of a configuration. Once the dispatcher admits a batch, the pipeline publishes the alert revisions. Dispatch updates inhibition sources and group membership together.
 
 ### From alert to notification
 
@@ -140,7 +143,7 @@ sequenceDiagram
 
 ### Labels never change
 
-A selector sees only labels, and labels are an alert's identity. An alert's route and the silences that match it are therefore fixed for its lifetime, so both can be cached by fingerprint. Only time and the arrival of new silences or source alerts can change whether an alert is muted.
+Selectors see only labels. A routing plan stays valid for a fingerprint until the configuration changes. Silence matches are cached by fingerprint and silence revision. Time windows and active inhibition sources are evaluated for each snapshot.
 
 ### State
 

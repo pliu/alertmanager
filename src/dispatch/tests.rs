@@ -135,6 +135,17 @@ async fn tick(s: u64) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn zero_group_wait_does_not_round_up_to_the_next_timer_tick() {
+    let (dispatcher, _, mut flushes) = scripted(route(0, 5), []);
+    advance(Duration::from_micros(100)).await;
+    let start = Instant::now();
+    dispatcher.insert(alert("fresh", 1, 0, 500));
+    flushes.recv().await.unwrap();
+    assert_eq!(Instant::now(), start);
+    dispatcher.stop(Duration::ZERO).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn first_three_flushes_wait_from_group_creation_then_run_start_to_start() {
     let (dispatcher, _, mut flushes) = scripted(route(5, 8), [Step::SuccessAfter(3)]);
     dispatcher.insert(alert("fresh", 1, 0, 500));

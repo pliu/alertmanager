@@ -152,6 +152,9 @@ async fn wait_for_initial_wake(wake: Option<Arc<Notify>>) {
 
 async fn wait_until(deadline: Option<Instant>) {
     match deadline {
+        // An elapsed deadline (including group_wait: 0s) is ready now.
+        // Registering a timer can round it up to the next millisecond.
+        Some(deadline) if deadline <= Instant::now() => (),
         Some(deadline) => sleep_until(deadline).await,
         None => pending().await,
     }

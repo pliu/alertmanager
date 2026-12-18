@@ -75,7 +75,7 @@ pub enum StoreError { StaleNotification, Locked, UnsupportedVersion(u32), Corrup
 ## Interactions
 
 - `silences` reads and writes `Silence` records. `notify` reads and writes `NotificationEntry` records.
-- `server` opens the store before anything else and calls `purge` every 15 minutes.
+- `server` opens the store after validating the configuration. Pipeline maintenance calls `purge` every 15 minutes.
 - A later clustering layer can implement `StateStore` by wrapping `Store`. It would forward each record merged locally to its peers and call `merge` on the inner store for received ones. Callers would not change.
 
 ## Behavior
@@ -105,6 +105,7 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 
 - On first open, a valid version 1 database gains an empty outbox and advances to version 2 in one transaction. A version 1 binary will reject this file. Back up before upgrading.
 - Startup reads each pending event to rebuild the ordered index. Only metadata stays in memory between publication attempts. The publisher loads complete group heads from disk. The in-memory test store holds complete events.
+- Before skipping a resolution or filtering one at capacity, `settle_notifications` waits for selected writes and recovers an ambiguous transaction. This covers a firing transaction that completed after a timer cancelled its caller.
 - `commit_notification` compares the previous history against recovered state before committing. A stale decision fails without appending an event. Notification history and any new event are committed in one transaction. The publisher removes a row only after a matching acknowledgement. Group history expiry, silence expiry and configuration reload never delete pending events.
 - An idle writer starts a notification transaction immediately. Under load it takes up to 128 waiting decisions and acknowledgements together. It checks each decision against recovered history and earlier accepted changes in the batch. A stale decision fails independently. Duplicate acknowledgements remove the matching group head at most once.
 - The writer uses immediate durability and two-phase commit for the entire batch. It publishes all accepted history and outbox changes under one cache write lock after commit. Cancelling a waiting request removes it from the queue. Once selected, the blocking worker finishes the transaction even if callers cancel.

@@ -1,3 +1,53 @@
+# Notification correctness and routing changes
+
+The baseline was `d9d3dc1`, which already batches durable writes. The second binary includes the fixes for resolution history, reloads, inhibition snapshots, recovery and group scheduling. Both used release builds on the same local SSD. Each workload ran six times per binary, alternating which ran first. Every process used a fresh data directory with a disk-backed `state.redb`.
+
+| Alerts | Groups | Baseline (ms) | Updated (ms) | Change | Updated POST p95 (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 25 | 1 | 9.63 | 9.59 | -0.4% | 1.25 |
+| 5,000 | 20 | 172.38 | 175.25 | +1.7% | 3.77 |
+| 5,000 | 200 | 370.12 | 372.70 | +0.7% | 0.95 |
+| 12,500 | 500 | 784.10 | 758.11 | -3.3% | 0.53 |
+
+The single-group workload reports median latency from POST to queue output over 40 successive groups with zero group wait. Each group drained before the next POST. Burst times span the first POST through the last queue event with four clients and a 100 ms group wait. The POST column reports the median of the six per-run 95th percentiles. Each run warmed up the server, verified every group's membership and waited for the outbox to drain.
+
+The timing ranges overlap at every size. An initial run exposed about 1 ms of extra latency with zero group wait. The scheduler now handles elapsed deadlines immediately, avoiding a rounding delay from registering an expired timer. The table includes that fix. These workloads measure firing notifications through the local stdout queue. They exclude broker latency, downstream delivery, resolution storms and storage failures.
+
+Build the baseline binary in a separate checkout and pass both paths to the [paired benchmark](../scripts/outbox_bench.py). Run from the updated checkout. Set `TMPDIR` to test another volume.
+
+```sh
+cargo build --release --locked --bin alertmanager
+python3 -B scripts/outbox_bench.py /path/to/baseline/alertmanager target/release/alertmanager
+```
+
+<details>
+<summary>Individual timings in milliseconds</summary>
+
+| Groups | Version | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Run 6 |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | Before | 9.85 | 9.89 | 9.63 | 9.63 | 9.57 | 9.60 |
+| 1 | After | 9.43 | 9.55 | 9.53 | 9.63 | 9.74 | 9.64 |
+| 20 | Before | 169.57 | 175.76 | 171.51 | 180.17 | 173.24 | 166.81 |
+| 20 | After | 179.06 | 174.93 | 182.34 | 175.57 | 174.50 | 166.82 |
+| 200 | Before | 357.97 | 360.97 | 362.66 | 378.98 | 377.59 | 383.46 |
+| 200 | After | 362.81 | 361.97 | 382.47 | 372.21 | 383.10 | 373.18 |
+| 500 | Before | 755.89 | 784.59 | 846.32 | 783.62 | 796.42 | 705.69 |
+| 500 | After | 761.95 | 705.72 | 818.30 | 754.27 | 764.71 | 745.03 |
+
+</details>
+
+## Outbox read contention
+
+A separate instrumented release build timed each call to `Outbox::heads` in the same bursts. The columns are medians of six runs. Each run summed time waiting for the writer lock and time selecting, reading and decoding ready events. Measurements included empty reads from the start of the burst through drain, with a 30 ms settling period. The paired benchmark above runs without instrumentation.
+
+| Groups | Calls | Waiting for writer (ms) | Selecting and reading (ms) | First POST to last output (ms) |
+|---:|---:|---:|---:|---:|
+| 20 | 6 | 51.59 | 7.81 | 173.58 |
+| 200 | 28 | 137.45 | 9.71 | 365.63 |
+| 500 | 66 | 309.91 | 25.02 | 759.27 |
+
+The publisher spends substantial time waiting for the writer. That time overlaps commits that make events available, so it cannot be counted as potential savings. The current implementation keeps the pending index, redb snapshot and database recovery under one lock. A concurrent read experiment would need to pin a consistent index and database generation across reopen and verify UUIDs before publishing. Compare total output and drain times under the same load before adopting that change.
+
 # Durable notification batching
 
 Both release builds used redb on the same local SSD on an Apple M4 Pro running macOS. The baseline was `b31f337`. Each pair ran sequentially with alternating order and a fresh data directory for each process. The table gives the median of six runs.
