@@ -84,11 +84,18 @@ impl StoreInner {
         };
         let result = self
             .update_locked(guard, move |store, db| {
-                store.flush_batch(db, requests.into_iter().map(|(_, request)| request))
+                let requests = requests.into_iter().map(|(_, request)| request);
+                match db {
+                    Ok(db) => store.flush_batch(db, requests),
+                    Err(error) => {
+                        for (_, reply) in requests {
+                            let _ = reply.send(Err(error.clone()));
+                        }
+                        Err(error)
+                    }
+                }
             })
             .await;
-        // A failure during recovery can stop the worker before staging.
-        // Otherwise each caller gets its own validation or commit result.
         reply
             .try_recv()
             .unwrap_or_else(|error| result.and(Err(writer_stopped(error))))

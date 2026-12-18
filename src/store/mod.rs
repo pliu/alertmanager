@@ -363,7 +363,9 @@ impl NotificationLog for Store {
     async fn settle_notifications(&self) -> Result<(), StoreError> {
         let guard = self.inner.writer.clone().lock_owned().await;
         if guard.as_ref().is_some_and(|disk| disk.needs_reopen) {
-            self.inner.update_locked(guard, |_, _| Ok(())).await?;
+            self.inner
+                .update_locked(guard, |_, db| db.map(|_| ()))
+                .await?;
         }
         Ok(())
     }
@@ -463,6 +465,7 @@ impl State {
             .filter(|id| !self.silences.contains_key(id))
             .count();
         persisted.silence_revision = self.silence_revision + (changed_or_removed + added) as u64;
+        persisted.outbox.restore_backoff(&self.outbox);
         *self = persisted;
     }
 
@@ -493,17 +496,23 @@ impl StoreInner {
         operation: impl FnOnce(&Self, Option<&redb::Database>) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
         let guard = self.writer.clone().lock_owned().await;
-        self.update_locked(guard, operation).await
+        self.update_locked(guard, move |store, db| operation(store, db?))
+            .await
     }
 
     async fn update_locked<T: Send + 'static>(
         self: &Arc<Self>,
         guard: tokio::sync::OwnedMutexGuard<Option<disk::Disk>>,
-        operation: impl FnOnce(&Self, Option<&redb::Database>) -> Result<T, StoreError> + Send + 'static,
+        operation: impl FnOnce(
+            &Self,
+            Result<Option<&redb::Database>, StoreError>,
+        ) -> Result<T, StoreError>
+        + Send
+        + 'static,
     ) -> Result<T, StoreError> {
         if guard.is_none() {
             let _guard = guard;
-            return operation(self, None);
+            return operation(self, Ok(None));
         }
 
         // Once scheduled, the blocking work owns the lock through both the
@@ -514,14 +523,18 @@ impl StoreInner {
             let mut guard = guard;
             let store = store;
             let disk = guard.as_mut().expect("redb writer has a disk");
-            if let Some(persisted) = disk.recover()? {
+            let recovered = match disk.recover() {
+                Ok(state) => state,
+                Err(err) => return operation(&store, Err(err)),
+            };
+            if let Some(persisted) = recovered {
                 // A failed commit may have reached disk. Read back its actual
                 // outcome before evaluating the next merge or purge.
                 store.state.write().unwrap().reconcile(persisted);
                 store.changed.notify_one();
             }
             let database = disk.database.as_ref().expect("recovered database is open");
-            let result = operation(&store, Some(database));
+            let result = operation(&store, Ok(Some(database)));
             if matches!(&result, Err(StoreError::Io(_))) {
                 disk.needs_reopen = true;
                 store.changed.notify_one();

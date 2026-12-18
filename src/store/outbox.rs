@@ -89,6 +89,30 @@ impl Index {
         self.count -= 1;
     }
 
+    pub(super) fn restore_backoff(&mut self, old: &Self) {
+        let now = Instant::now();
+        for (key, group) in &old.groups {
+            let head = &group[0];
+            if head.ready > now {
+                self.defer(key, head.id, head.ready);
+            }
+        }
+    }
+
+    fn defer(&mut self, group_key: &str, id: Uuid, until: Instant) {
+        let Some(head) = self
+            .groups
+            .get_mut(group_key)
+            .and_then(|group| group.front_mut())
+            .filter(|head| head.id == id)
+        else {
+            return;
+        };
+        let key = self.heads.remove(&(head.ready, head.sequence)).unwrap();
+        head.ready = until;
+        self.heads.insert((until, head.sequence), key);
+    }
+
     pub(super) fn head_sequence(&self, key: &str, id: Uuid) -> Option<u64> {
         self.groups
             .get(key)?
@@ -110,19 +134,12 @@ impl Outbox for Store {
     }
 
     fn defer(&self, event: &Notification, until: Instant) {
-        let mut state = self.inner.state.write().unwrap();
-        let index = &mut state.outbox;
-        let Some(head) = index
-            .groups
-            .get_mut(event.group_key.as_str())
-            .and_then(|group| group.front_mut())
-            .filter(|head| head.id == event.id)
-        else {
-            return;
-        };
-        let key = index.heads.remove(&(head.ready, head.sequence)).unwrap();
-        head.ready = until;
-        index.heads.insert((until, head.sequence), key);
+        self.inner
+            .state
+            .write()
+            .unwrap()
+            .outbox
+            .defer(&event.group_key, event.id, until);
     }
 
     fn changed(&self) -> &Notify {

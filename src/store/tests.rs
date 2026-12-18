@@ -933,3 +933,62 @@ async fn a_burst_larger_than_the_batch_limit_drains_in_multiple_transactions() {
     assert_eq!(store.stats().pending, batch::MAX_BATCH + 1);
     assert_eq!(store.snapshot().len(), batch::MAX_BATCH + 1);
 }
+
+#[tokio::test]
+async fn recovery_preserves_backoff_for_the_same_head_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, fault) = store_with_sync_fault(dir.path());
+    let (history, first) = decision();
+    store
+        .commit_notification(None, history.clone(), Some(first.clone()))
+        .await
+        .unwrap();
+    let (mut next, second) = decision();
+    next.updated_at += TimeDelta::seconds(1);
+    store
+        .commit_notification(Some(Arc::new(history)), next, Some(second.clone()))
+        .await
+        .unwrap();
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    store.defer(&first, until);
+    fault.store(1, Ordering::Relaxed);
+    assert!(store.acknowledge(&first).await.is_err());
+    let (events, wake) = store.heads(&Default::default(), 5).await.unwrap();
+    assert!(events.is_empty());
+    assert_eq!(wake, Some(until));
+
+    // A committed removal followed by a reopen before the cache catches
+    // up must not transfer the old head's deadline to its successor.
+    {
+        let mut guard = store.inner.writer.lock().await;
+        let disk = guard.as_mut().unwrap();
+        disk::write(disk.database.as_ref().unwrap(), &[], &[], [1].into_iter()).unwrap();
+        disk.needs_reopen = true;
+    }
+    let (events, wake) = store.heads(&Default::default(), 5).await.unwrap();
+    assert_eq!(*events[0], second);
+    assert_eq!(wake, None);
+}
+
+#[tokio::test]
+async fn failed_reopen_reports_the_original_error_to_every_batch_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut guard = store.inner.writer.lock().await;
+    let disk = guard.as_mut().unwrap();
+    let tx = disk.database.as_ref().unwrap().begin_write().unwrap();
+    tx.open_table(disk::META)
+        .unwrap()
+        .insert("version", 99)
+        .unwrap();
+    tx.commit().unwrap();
+    disk.needs_reopen = true;
+    let (entry, event) = decision();
+    let mut leader = store.commit_notification(None, entry, None);
+    let mut peer = store.acknowledge(&event);
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    assert!(futures_util::poll!(&mut peer).is_pending());
+    drop(guard);
+    let expected = Err(StoreError::UnsupportedVersion(99));
+    assert_eq!(tokio::join!(leader, peer), (expected.clone(), expected));
+}
