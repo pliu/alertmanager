@@ -1,14 +1,14 @@
 # Reload routing with 100 teams
 
-A local release build at `1941dcc` and the updated parallel planner each ran five reloads with unchanged files, 5,000 live alerts, 100 teams, one matching team, one group and a one-hour group wait. A concurrent client repeatedly refreshed an alert with cached routing. Times are medians in milliseconds.
+Local release builds at `1941dcc`, with parallel routing at `cb8e183`, and with the metrics update each ran five reloads with unchanged files, 5,000 live alerts, 100 teams, one matching team, one group and a one-hour group wait. A concurrent client repeatedly refreshed an alert with cached routing. Times are medians in milliseconds.
 
-| Measurement | Before | Parallel planner |
-|---|---:|---:|
-| Reload request | 91.02 | 20.63 |
-| Slowest concurrent alert POST per reload | 84.36 | 14.01 |
-| Cached POST outside reload | 0.10 | 0.11 |
+| Measurement | Before | Parallel planner | Parallel planner with updated metrics |
+|---|---:|---:|---:|
+| Reload request | 91.02 | 20.63 | 22.25 |
+| Slowest concurrent alert POST per reload | 84.36 | 14.01 | 15.37 |
+| Cached POST outside reload | 0.10 | 0.11 | 0.10 |
 
-The generation lock still delays ingestion during preflight. This workload isolates routing cost. It does not measure draining active flushes or rebuilding large numbers of groups.
+These short runs were sequential and cannot isolate small changes in instrumentation cost. The generation lock still delays ingestion during preflight. This workload isolates routing cost. It does not measure draining active flushes or rebuilding large numbers of groups.
 
 # Alert lifecycle and reload fixes
 

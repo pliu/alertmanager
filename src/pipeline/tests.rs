@@ -26,8 +26,8 @@ use common::{decode, empty_ok, now, request};
 
 const RETENTION: Duration = Duration::from_secs(3600);
 const DEADLINE: Duration = Duration::from_secs(5);
-const QUEUE: &str = r#"{integration="queue",node="fallback",team="shared"}"#;
-const LATENCY_COUNT: &str = r#"notification_latency_seconds_count{integration="queue"}"#;
+const QUEUE: &str = r#"{node="fallback",team="shared"}"#;
+const LATENCY_COUNT: &str = r#"notification_latency_seconds_count"#;
 
 #[derive(Default)]
 struct TestClock(AtomicI64);
@@ -97,10 +97,11 @@ fn assert_initial_metrics(scrape: &Scrape) {
     );
     let nodes = &[
         QUEUE,
-        r#"{integration="queue",node="port",team="data"}"#,
-        r#"{integration="queue",node="scheduled",team="data"}"#,
+        r#"{node="_retired",team="_retired"}"#,
+        r#"{node="port",team="data"}"#,
+        r#"{node="scheduled",team="data"}"#,
     ];
-    let specs: [(&str, &str, &[&str]); 18] = [
+    let specs: [(&str, &str, &[&str]); 22] = [
         (
             "alerts",
             "gauge",
@@ -125,12 +126,38 @@ fn assert_initial_metrics(scrape: &Scrape) {
         ("outbox_pending", "gauge", &[""]),
         ("outbox_oldest_age_seconds", "gauge", &[""]),
         ("outbox_retries_total", "counter", &[""]),
-        ("outbox_commit_failures_total", "counter", &[""]),
+        ("dispatcher_aggregation_group_limit", "gauge", &[""]),
+        ("config_reload_preflight_duration_seconds", "histogram", &[]),
+        (
+            "alert_batches_rejected_total",
+            "counter",
+            &[
+                r#"{reason="body"}"#,
+                r#"{reason="shutdown"}"#,
+                r#"{reason="group_limit"}"#,
+                r#"{reason="routing"}"#,
+                r#"{reason="history"}"#,
+            ],
+        ),
+        (
+            "group_flushes_total",
+            "counter",
+            &[
+                r#"{outcome="firing"}"#,
+                r#"{outcome="resolved"}"#,
+                r#"{outcome="suppressed"}"#,
+                r#"{outcome="skipped"}"#,
+                r#"{outcome="history_only"}"#,
+                r#"{outcome="failed"}"#,
+                r#"{outcome="interrupted"}"#,
+            ],
+        ),
         ("outbox_storage_failures_total", "counter", &[""]),
         ("notifications_total", "counter", nodes),
         ("notifications_failed_total", "counter", nodes),
         ("notifications_acknowledged_total", "counter", nodes),
         ("notification_latency_seconds", "histogram", &[]),
+        ("group_size", "histogram", &[]),
         (
             "selector_errors_total",
             "counter",
@@ -160,6 +187,7 @@ fn assert_initial_metrics(scrape: &Scrape) {
         assert!(actual.eq(&expected), "{name} has unexpected series");
         for series in expected {
             let value = match name {
+                "dispatcher_aggregation_group_limit" => 10.0,
                 "config_last_reload_successful" | "build_info" => 1.0,
                 "config_last_reload_success_timestamp_seconds" => now().timestamp() as f64,
                 _ => 0.0,
@@ -173,7 +201,7 @@ fn assert_initial_metrics(scrape: &Scrape) {
         .iter()
         .filter_map(|(series, value)| {
             let bound = series
-                .strip_prefix(r#"notification_latency_seconds_bucket{integration="queue",le=""#)?
+                .strip_prefix(r#"notification_latency_seconds_bucket{le=""#)?
                 .strip_suffix(r#""}"#)?;
             assert_eq!(*value, 0.0);
             Some(bound)
@@ -181,10 +209,7 @@ fn assert_initial_metrics(scrape: &Scrape) {
         .collect();
     assert!(buckets.contains(&"+Inf"));
     assert_eq!(scrape.samples[LATENCY_COUNT], 0.0);
-    assert_eq!(
-        scrape.samples[r#"notification_latency_seconds_sum{integration="queue"}"#],
-        0.0
-    );
+    assert_eq!(scrape.samples[r#"notification_latency_seconds_sum"#], 0.0);
 }
 
 #[tokio::test]
@@ -372,9 +397,30 @@ time_intervals:
         scrape.delivery_delta(&previous, failed, attempts);
         previous = scrape;
     }
-    // A skipped flush must not change the counters or histogram.
+    assert_eq!(
+        previous.samples[r#"group_flushes_total{outcome="suppressed"}"#],
+        3.0
+    );
+    assert_eq!(
+        previous.samples[r#"group_flushes_total{outcome="firing"}"#],
+        3.0
+    );
+    assert_eq!(previous.samples["group_size_sum"], 6.0);
+    assert_eq!(previous.samples["group_size_count"], 6.0);
+    // A skipped flush observes its members without publishing.
     notifier.flush(flush("plain")).await.unwrap();
-    assert_eq!(Scrape::get(&router).await.samples, previous.samples);
+    *previous
+        .samples
+        .get_mut(r#"group_flushes_total{outcome="skipped"}"#)
+        .unwrap() += 1.0;
+    let skipped = Scrape::get(&router).await;
+    assert_eq!(skipped.samples["group_size_sum"], 7.0);
+    assert_eq!(skipped.samples["group_size_count"], 7.0);
+    for (series, value) in &previous.samples {
+        if !series.starts_with("group_size_") {
+            assert_eq!(skipped.samples[series], *value, "{series}");
+        }
+    }
 
     assert_eq!(previous.samples["outbox_pending"], 1.0);
     timeout(DEADLINE, async {
@@ -424,6 +470,16 @@ time_intervals:
     fs::write(&config_file, yaml).unwrap();
     empty_ok(request(&router, Method::POST, "/-/reload", None, "").await).await;
     let successful_reload = Scrape::get(&router).await;
+    assert_eq!(
+        failed_reload.samples["config_reload_preflight_duration_seconds_count"],
+        0.0
+    );
+    assert_eq!(
+        successful_reload.samples["config_reload_preflight_duration_seconds_count"],
+        1.0
+    );
+    assert!(successful_reload.samples[&format!("notifications_total{QUEUE}")] >= 5.0);
+
     assert_eq!(
         successful_reload.samples[success] - failed_reload.samples[success],
         1.0
@@ -577,6 +633,13 @@ async fn concurrent_plans_publish_in_order_and_compete_for_the_last_group_slot()
     empty_ok(first.await).await;
     empty_ok(second.await).await;
     assert_eq!(other.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let samples = Scrape::get(&router).await.samples;
+    assert_eq!(samples["dispatcher_aggregation_group_limit"], 1.0);
+    assert_eq!(
+        samples[r#"alert_batches_rejected_total{reason="group_limit"}"#],
+        1.0
+    );
+    assert_eq!(samples[r#"alerts_received_total{status="firing"}"#], 2.0);
     let groups = app.active_pipeline().await.groups();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].alerts[0].annotations["version"], "2");
@@ -604,6 +667,10 @@ async fn shutdown_rejects_a_planned_batch_before_publication() {
     app.begin_shutdown();
     drop(gate);
     assert_eq!(post.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        Scrape::get(&router).await.samples[r#"alert_batches_rejected_total{reason="shutdown"}"#],
+        1.0
+    );
     assert!(app.alerts().fingerprints().is_empty());
     app.shutdown().await;
 }
@@ -692,4 +759,28 @@ async fn shutdown_during_invalid_reload_preserves_validation_state() {
         1.0
     );
     app.shutdown().await;
+}
+
+#[tokio::test]
+async fn body_rejections_exclude_dry_runs_and_count_invalid_entries_separately() {
+    let (_app, router) = common::app_and_router(
+        "route: {name: fallback, receivers: {}}",
+        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
+        Arc::new(Store::in_memory()),
+    );
+    for (path, body) in [
+        ("/api/v2/alerts/dry-run", "{}"),
+        ("/api/v2/alerts", "{}"),
+        ("/api/v2/alerts", "[{},false]"),
+    ] {
+        let response = request(&router, Method::POST, path, Some("application/json"), body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let samples = Scrape::get(&router).await.samples;
+    assert_eq!(
+        samples[r#"alert_batches_rejected_total{reason="body"}"#],
+        1.0
+    );
+    assert_eq!(samples["alerts_invalid_total"], 2.0);
+    assert_eq!(samples["dispatcher_aggregation_group_limit"], 0.0);
 }

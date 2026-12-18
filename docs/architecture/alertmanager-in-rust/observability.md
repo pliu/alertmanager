@@ -22,20 +22,49 @@ Scrape `GET /metrics`. See the [metric definitions](modules/server.md#metrics) a
 
 | Signal | Interpretation |
 |---|---|
-| `alertmanager_alerts_received_total{status}` and `alertmanager_alerts_invalid_total` | Valid submissions include refreshes. Invalid entries are counted after successful admission of the valid subset. These counters cannot account for every rejected request. |
+| `alertmanager_alerts_received_total{status}` and `alertmanager_alerts_invalid_total` | The first counts valid HTTP entries in admitted batches, including refreshes and replays. The second counts invalid entries during validation even if capacity later rejects the batch. |
+| `alertmanager_alert_batches_rejected_total{reason}` | Whole HTTP submissions refused for unreadable or malformed input, shutdown, routing failure, history failure or group capacity. Per-entry validation errors appear only in the invalid entry count. Dry runs affect neither count. |
 | `alertmanager_alerts{state}` and `alertmanager_silences{state}` | Current firing and silence counts. Alert state covers silences and inhibition. Check route-specific time muting in the group API. |
 | `alertmanager_dispatcher_aggregation_groups` | Current dispatcher groups across all teams, including any awaiting resolution cleanup. |
-| `alertmanager_notifications_total{integration,team,node}` | Publish calls started with `integration="queue"` |
-| `alertmanager_notifications_acknowledged_total{integration,team,node}` | Accepted publications, including intentional repeats. The event may still be waiting in memory. |
-| `alertmanager_notifications_failed_total{integration,team,node}` | Unsuccessful or cancelled queue attempts. The event stays pending. |
+| `alertmanager_dispatcher_aggregation_group_limit` | Capacity of the incoming generation. Zero disables the limit. |
+| `alertmanager_group_size` | Members at the start of each group flush, before suppression, including resolved members. Frequently flushed groups contribute more samples. |
+| `alertmanager_group_flushes_total{outcome}` | One outcome per started notifier flush. See the outcome definitions below. |
+| `alertmanager_notifications_total{team,node}` | Queue publish calls started, including retries |
+| `alertmanager_notifications_acknowledged_total{team,node}` | Accepted publications, including intentional repeats. The event may still be waiting in memory. |
+| `alertmanager_notifications_failed_total{team,node}` | Unsuccessful or cancelled queue attempts. The event stays pending. |
 | `alertmanager_outbox_pending` | Committed events awaiting acknowledgement or local removal, including in-flight events |
 | `alertmanager_outbox_oldest_age_seconds` | Age of the oldest pending group head since its decision, zero when empty |
 | `alertmanager_outbox_retries_total` | Additional queue attempts in this process. The first attempt after restart counts as a fresh attempt. |
-| `alertmanager_outbox_commit_failures_total` | Group decision transactions that returned errors, including stale history conflicts |
 | `alertmanager_outbox_storage_failures_total` | Publisher failures reading or removing outbox events |
 | `alertmanager_notification_latency_seconds` | Time spent publishing, excluding downstream processing |
 | `alertmanager_selector_errors_total` | Runtime failures of route, silence or inhibition selectors |
+| `alertmanager_config_reload_preflight_duration_seconds` | Exclusive ingestion time spent staging a replacement, including failed capacity checks. Excludes configuration parsing, lock acquisition, the old generation's drain and final activation. |
 | `alertmanager_config_last_reload_successful` and `alertmanager_config_last_reload_success_timestamp_seconds` | A partial or rejected reload sets the gauge to zero. The timestamp tracks the last clean load. |
+
+### Interpreting flush outcomes
+
+- `firing` and `resolved` count confirmed local outbox commits. An event containing both statuses counts once as firing. A queue retry does not trigger another flush.
+- `history_only` covers a confirmed history update without an event, including muted retirements and deadline renewals.
+- `suppressed` means all members were muted and no write was needed. `skipped` covers remaining no-op decisions, including deduplication and resolutions without a known firing.
+- `failed` counts errors settling history or committing decisions. `interrupted` counts dropped notifier futures, including timeouts and shutdown cancellation. A transaction already submitted can still complete after cancellation. Use the outbox and event IDs to investigate ambiguous outcomes.
+
+### Updating dashboards
+
+Remove the constant `integration="queue"` label from queue counters and the latency histogram. Replace `alertmanager_outbox_commit_failures_total` with `alertmanager_group_flushes_total{outcome="failed"}`. Counters for unchanged nodes survive reload. Removed or renamed nodes leave the scrape at activation. Queue starts and outcomes are attributed independently at observation time. Attempts or completions for absent nodes count under `team="_retired",node="_retired"`, including pending events recovered after restart. A single attempt can span a rename.
+
+### Checks for operators
+
+Detect a capacity rejection before missed refreshes cause unintended resolutions.
+
+```promql
+increase(alertmanager_alert_batches_rejected_total{reason="group_limit"}[10m]) > 0
+```
+
+Check for a local decision failure even if the queue is healthy.
+
+```promql
+increase(alertmanager_group_flushes_total{outcome="failed"}[10m]) > 0
+```
 
 Monitor free space on the data volume. A growing backlog and increasing oldest age indicate a stalled publisher or slow queue. Pending events have no expiry. Investigate transaction errors even when the backlog is empty because new decisions may be failing before they reach the outbox. Avoid deleting the state file during recovery.
 
@@ -59,12 +88,10 @@ Keep metrics independent of receiver transport. Assign each counter to the modul
 
 | Proposed metric | Count or observation |
 |---|---|
-| `alertmanager_alerts_rejected_total{reason}` | Valid alert entries refused at admission, by group capacity, shutdown or planning failure. Count malformed request bodies separately because their size in alerts is unknown. |
 | `alertmanager_alerts_routed_total{team,node}` | One published revision per direct route, including cache hits. Keep reload replay separate from new submissions. |
 | `alertmanager_groups_created_total{team,node}` and `alertmanager_groups_active{team,node}` | New groups and currently held groups. Count only the incoming generation during drain. |
-| `alertmanager_group_size` and `alertmanager_group_flush_delay_seconds` | Member count at flush and lateness relative to the scheduled deadline. Use a monotonic clock for durations. |
-| `alertmanager_group_flushes_total{outcome}` | Completed, failed or interrupted flushes. A completed flush can contain zero sends. |
-| `alertmanager_notifications_skipped_total{reason}` | One decision per group and integration, with a fixed set of reasons such as no eligible members or deduplication. Record per-member suppression separately so a partially muted group can still send. |
+| `alertmanager_group_flush_delay_seconds` | Lateness relative to the scheduled deadline. Use a monotonic clock for durations. |
+| `alertmanager_members_suppressed_total{reason}` | Per-member suppression counts to explain partial suppression within a group. |
 | `alertmanager_notifications_succeeded_total{integration,team,node}` | External consumer metric for final destination acceptance. Track subsequent persistence failures independently. |
 | `alertmanager_notification_retries_total{integration,team,node}` and `alertmanager_notification_log_write_failures_total{operation}` | Break down retries by publishing node and failed writes by operation. |
 
@@ -101,6 +128,6 @@ Submit canary alerts through the normal ingestion endpoint. Keep expected routes
 
 ### 4. Operations and rollout
 
-- **First** add decision metrics and a canary. Test counter semantics against actual recorded deliveries, including retries, suppression, failed history writes and reloads.
+- **First** add a canary and per-member suppression counts. Test counter semantics against actual recorded deliveries, including retries, suppression, failed history writes and reloads.
 - **Next** export lifecycle events and traces. Build dashboards for admission rejections, selector errors, group growth, overdue flushes, queue latency, failures and canary freshness. Set alert thresholds from measured traffic and delivery objectives.
 - **Then** add a searchable timeline by fingerprint, group, team or node. Show the active generation, membership changes, next scheduled flush, suppression decisions, delivery attempts and acknowledgements. Distinguish live state from historical evidence and indicate incomplete coverage.

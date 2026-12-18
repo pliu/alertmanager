@@ -1,7 +1,10 @@
+mod publication;
+pub(crate) use publication::{Publication, PublishMetrics};
+
 use chrono::{DateTime, Utc};
 use prometheus::{
-    Encoder, Gauge, Histogram, HistogramOpts, HistogramTimer, IntCounter, IntCounterVec, IntGauge,
-    IntGaugeVec, TextEncoder, register_gauge_with_registry, register_histogram_vec_with_registry,
+    Encoder, Gauge, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
+    TextEncoder, register_gauge_with_registry, register_histogram_with_registry,
     register_int_counter_vec_with_registry, register_int_counter_with_registry,
     register_int_gauge_vec_with_registry, register_int_gauge_with_registry,
 };
@@ -13,7 +16,7 @@ use crate::suppression::AlertState;
 
 const ALERT_STATES: [&str; 2] = [AlertState::Active.as_str(), AlertState::Suppressed.as_str()];
 const ALERT_STATUSES: [&str; 2] = ["firing", "resolved"];
-const QUEUE: &str = "queue";
+const REJECTIONS: [&str; 5] = ["body", "shutdown", "group_limit", "routing", "history"];
 
 pub(crate) struct Metrics {
     registry: prometheus::Registry,
@@ -22,9 +25,13 @@ pub(crate) struct Metrics {
     snapshot: Mutex<()>,
     alerts: IntGaugeVec,
     alerts_received: IntCounterVec,
-    alerts_invalid: IntCounter,
+    pub(crate) alerts_invalid: IntCounter,
     silences: IntGaugeVec,
     groups: IntGauge,
+    group_limit: IntGauge,
+    pub(crate) rejected: IntCounterVec,
+    pub(crate) flushes: FlushMetrics,
+    pub(crate) preflight: Histogram,
     pending: IntGauge,
     oldest: Gauge,
     pub(crate) publications: PublishMetrics,
@@ -45,14 +52,14 @@ impl Metrics {
         .unwrap();
         let alerts_received = register_int_counter_vec_with_registry!(
             "alertmanager_alerts_received_total",
-            "Number of valid alerts received by status.",
+            "Valid HTTP alert entries in admitted batches, including refreshes and replays.",
             &["status"],
             registry
         )
         .unwrap();
         let alerts_invalid = register_int_counter_with_registry!(
             "alertmanager_alerts_invalid_total",
-            "Number of invalid alerts received.",
+            "Invalid HTTP alert entries in parsed arrays.",
             registry
         )
         .unwrap();
@@ -69,37 +76,34 @@ impl Metrics {
             registry
         )
         .unwrap();
-        let notifications = register_int_counter_vec_with_registry!(
-            "alertmanager_notifications_total",
-            "Number of queue publications started.",
-            &["integration", "team", "node"],
+        let rejected = register_int_counter_vec_with_registry!(
+            "alertmanager_alert_batches_rejected_total",
+            "HTTP alert batches rejected before admission by reason.",
+            &["reason"],
             registry
         )
         .unwrap();
-        let notifications_failed = register_int_counter_vec_with_registry!(
-            "alertmanager_notifications_failed_total",
-            "Number of queue publications that failed or were cancelled.",
-            &["integration", "team", "node"],
+        for reason in REJECTIONS {
+            rejected.with_label_values(&[reason]);
+        }
+        let flushes = register_int_counter_vec_with_registry!(
+            "alertmanager_group_flushes_total",
+            "Group flushes by local notification outcome before queue publication.",
+            &["outcome"],
             registry
         )
         .unwrap();
-        let acknowledged = register_int_counter_vec_with_registry!(
-            "alertmanager_notifications_acknowledged_total",
-            "Number of notifications accepted by the queue.",
-            &["integration", "team", "node"],
-            registry
-        )
-        .unwrap();
-        let notification_latency = register_histogram_vec_with_registry!(
-            HistogramOpts::new(
-                "alertmanager_notification_latency_seconds",
-                "Duration of a queue publish attempt."
-            ),
-            &["integration"],
-            registry
-        )
-        .unwrap()
-        .with_label_values(&[QUEUE]);
+        for outcome in [
+            "firing",
+            "resolved",
+            "history_only",
+            "suppressed",
+            "skipped",
+            "failed",
+            "interrupted",
+        ] {
+            flushes.with_label_values(&[outcome]);
+        }
         let selector_errors = register_int_counter_vec_with_registry!(
             "alertmanager_selector_errors_total",
             "Number of runtime selector errors by kind.",
@@ -150,6 +154,25 @@ impl Metrics {
             alerts_invalid,
             silences,
             groups,
+            rejected,
+            flushes: FlushMetrics {
+                outcomes: flushes,
+                size: register_histogram_with_registry!(
+                    HistogramOpts::new("alertmanager_group_size", "Members per group at flush start, before suppression.")
+                        .buckets(prometheus::exponential_buckets(1.0, 2.0, 18).unwrap()),
+                    registry
+                ).unwrap(),
+            },
+            group_limit: register_int_gauge_with_registry!(
+                "alertmanager_dispatcher_aggregation_group_limit",
+                "Configured maximum group count, or zero for unlimited.",
+                registry
+            ).unwrap(),
+            preflight: register_histogram_with_registry!(
+                HistogramOpts::new("alertmanager_config_reload_preflight_duration_seconds",
+                    "Time holding exclusive ingestion access while staging a reload, excluding drain."),
+                registry
+            ).unwrap(),
             pending: register_int_gauge_with_registry!(
                 "alertmanager_outbox_pending",
                 "Events awaiting queue acknowledgement and removal.",
@@ -162,30 +185,7 @@ impl Metrics {
                 registry
             )
             .unwrap(),
-            publications: PublishMetrics {
-                retries: register_int_counter_with_registry!(
-                    "alertmanager_outbox_retries_total",
-                    "Repeat queue attempts during this process lifetime.",
-                    registry
-                )
-                .unwrap(),
-                commit_failed: register_int_counter_with_registry!(
-                    "alertmanager_outbox_commit_failures_total",
-                    "Failed atomic notification decisions.",
-                    registry
-                )
-                .unwrap(),
-                storage_failed: register_int_counter_with_registry!(
-                    "alertmanager_outbox_storage_failures_total",
-                    "Failed publisher reads or removals.",
-                    registry
-                )
-                .unwrap(),
-                notifications,
-                notifications_failed,
-                acknowledged,
-                notification_latency,
-            },
+            publications: PublishMetrics::new(&registry),
             reporter: crate::diagnostics::Reporter::new(selector_errors),
             registry,
             reload_successful,
@@ -193,8 +193,7 @@ impl Metrics {
         }
     }
 
-    pub(crate) fn alerts_received(&self, firing: u64, resolved: u64, invalid: u64) {
-        self.alerts_invalid.inc_by(invalid);
+    pub(crate) fn alerts_received(&self, firing: u64, resolved: u64) {
         for (status, count) in ALERT_STATUSES.into_iter().zip([firing, resolved]) {
             self.alerts_received
                 .with_label_values(&[status])
@@ -204,14 +203,7 @@ impl Metrics {
 
     pub(crate) fn config_loaded(&self, config: &Config, now: DateTime<Utc>) {
         let _snapshot = self.snapshot.lock().unwrap();
-        config.visit_routes(&crate::config::TeamFilter::All, |scope, route| {
-            let labels = &[QUEUE, scope.name(), &route.name];
-            self.publications.notifications.with_label_values(labels);
-            self.publications.acknowledged.with_label_values(labels);
-            self.publications
-                .notifications_failed
-                .with_label_values(labels);
-        });
+        self.publications.configure(config);
         // A partial activation has new routes, but preserves the last clean timestamp.
         if config.report.is_partial() {
             self.reload_successful.set(0);
@@ -228,63 +220,13 @@ impl Metrics {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct PublishMetrics {
-    pub(crate) retries: IntCounter,
-    pub(crate) commit_failed: IntCounter,
-    pub(crate) storage_failed: IntCounter,
-    notifications: IntCounterVec,
-    notifications_failed: IntCounterVec,
-    acknowledged: IntCounterVec,
-    notification_latency: Histogram,
-}
-
-/// Counts a started publication as failed if its future returns an error or is dropped.
-pub(crate) struct Publication {
-    failed: Option<IntCounter>,
-    acknowledged: IntCounter,
-    _timer: HistogramTimer,
-}
-
-impl Publication {
-    pub(crate) fn start(
-        metrics: &PublishMetrics,
-        event: &crate::notification::Notification,
-    ) -> Self {
-        let labels = &[
-            QUEUE,
-            event.team.as_deref().unwrap_or("shared"),
-            &event.node,
-        ];
-        let failed = metrics.notifications_failed.with_label_values(labels);
-        metrics.notifications.with_label_values(labels).inc();
-        Self {
-            failed: Some(failed),
-            acknowledged: metrics.acknowledged.with_label_values(labels),
-            _timer: metrics.notification_latency.start_timer(),
-        }
-    }
-
-    pub(crate) fn succeed(mut self) {
-        self.acknowledged.inc();
-        self.failed = None;
-    }
-}
-
-impl Drop for Publication {
-    fn drop(&mut self) {
-        if let Some(failed) = &self.failed {
-            failed.inc();
-        }
-    }
-}
-
 impl Metrics {
     pub(crate) fn encode(
         &self,
         alerts: [i64; 2],
         silences: [i64; 3],
         groups: usize,
+        group_limit: usize,
         outbox: crate::store::OutboxStats,
         now: DateTime<Utc>,
     ) -> prometheus::Result<Vec<u8>> {
@@ -299,6 +241,8 @@ impl Metrics {
                     .set(count);
             }
             self.groups.set(groups as i64);
+            self.group_limit
+                .set(group_limit.try_into().unwrap_or(i64::MAX));
             self.pending.set(outbox.pending as i64);
             self.oldest.set(outbox.oldest.map_or(0.0, |old| {
                 (now - old).num_milliseconds().max(0) as f64 / 1000.0
@@ -309,5 +253,39 @@ impl Metrics {
         let mut body = Vec::new();
         encoder.encode(&families, &mut body)?;
         Ok(body)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FlushMetrics {
+    outcomes: IntCounterVec,
+    size: Histogram,
+}
+
+impl FlushMetrics {
+    pub(crate) fn start(&self, members: usize) -> FlushObservation<'_> {
+        self.size.observe(members as f64);
+        FlushObservation {
+            counters: &self.outcomes,
+            outcome: "interrupted",
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self, outcome: &str) -> u64 {
+        self.outcomes.with_label_values(&[outcome]).get()
+    }
+}
+
+// A cancelled future can still have a transaction in progress. Only count
+// a confirmed commit if the caller actually observed it complete.
+pub(crate) struct FlushObservation<'a> {
+    counters: &'a IntCounterVec,
+    pub(crate) outcome: &'static str,
+}
+
+impl Drop for FlushObservation<'_> {
+    fn drop(&mut self) {
+        self.counters.with_label_values(&[self.outcome]).inc();
     }
 }

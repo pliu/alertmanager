@@ -24,7 +24,7 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 | `/api/v2/*` | [API](api.md) |
 | `GET /-/healthy` | 200 while the process runs |
 | `GET /-/ready` | 200 after startup, 503 during shutdown |
-| `POST /-/reload` | 200 on success, 400 for configuration errors, 403 for cross-origin browser requests, 503 during shutdown |
+| `POST /-/reload` | 200 on success, 400 for configuration errors, 403 for cross-origin browser requests, 503 during shutdown or on routing worker failure |
 | `GET /metrics` | Metrics in Prometheus text format |
 
 ```rust
@@ -78,7 +78,7 @@ Reload takes the generation lock exclusively for staging and activation. This ke
 
 ### Reload
 
-A clean reload returns an empty HTTP 200. A partial reload returns HTTP 200 with the activated [team report](../team-routing.md#reload-and-recovery). Only a fully clean load sets the success gauge and advances the success timestamp. `ReloadError::Invalid` returns HTTP 400 and keeps the old pipeline. `ReloadError::ShuttingDown` returns HTTP 503. Shutdown leaves both validation gauges and the previous rejection report unchanged.
+A clean reload returns an empty HTTP 200. A partial reload returns HTTP 200 with the activated [team report](../team-routing.md#reload-and-recovery). Only a fully clean load sets the success gauge and advances the success timestamp. `ReloadError::Invalid` returns HTTP 400 and keeps the old pipeline. `ReloadError::Routing` returns HTTP 503, keeps the old pipeline and marks the reload unsuccessful. `ReloadError::ShuttingDown` returns HTTP 503. Shutdown leaves both validation gauges and the previous rejection report unchanged.
 
 A reload is started by `SIGHUP` or `POST /-/reload`. Reloads run one at a time. Command-line requests need no body or Origin. Browser requests must have a matching Origin authority when supplied, and fetch metadata must indicate same-origin or direct navigation. Restrict access at a trusted proxy.
 
@@ -127,25 +127,29 @@ Logs go to standard error. A selector error at runtime is logged as a warning wi
 
 ### Metrics
 
-Each `App` owns its registry and selector diagnostics. Reloads reuse both.
+Each `App` owns its registry and selector diagnostics. Reloads reuse both. See [auditing alert grouping and delivery](../observability.md#current-signals) for counting rules, examples and dashboard migration.
 
 | Metric | Type | Labels |
 |---|---|---|
 | `alertmanager_alerts` | Gauge | `state`: `active`, `suppressed` |
 | `alertmanager_alerts_received_total` | Counter | `status`: `firing`, `resolved` |
 | `alertmanager_alerts_invalid_total` | Counter | |
+| `alertmanager_alert_batches_rejected_total` | Counter | `reason` = `body`, `group_limit`, `history`, `routing`, `shutdown` |
 | `alertmanager_silences` | Gauge | `state`: `pending`, `active`, `expired` |
 | `alertmanager_dispatcher_aggregation_groups` | Gauge | |
-| `alertmanager_notifications_total` | Counter | `integration` = `queue`, `team`, `node` |
-| `alertmanager_notifications_acknowledged_total` | Counter | `integration`, `team`, `node` |
-| `alertmanager_notifications_failed_total` | Counter | `integration`, `team`, `node` |
-| `alertmanager_notification_latency_seconds` | Histogram | `integration` |
+| `alertmanager_dispatcher_aggregation_group_limit` | Gauge | Zero means unlimited |
+| `alertmanager_group_size` | Histogram | Members at flush start |
+| `alertmanager_group_flushes_total` | Counter | `outcome` = `firing`, `resolved`, `history_only`, `suppressed`, `skipped`, `failed`, `interrupted` |
+| `alertmanager_notifications_total` | Counter | `team`, `node` |
+| `alertmanager_notifications_acknowledged_total` | Counter | `team`, `node` |
+| `alertmanager_notifications_failed_total` | Counter | `team`, `node` |
+| `alertmanager_notification_latency_seconds` | Histogram | |
 | `alertmanager_outbox_pending` | Gauge | |
 | `alertmanager_outbox_oldest_age_seconds` | Gauge | |
 | `alertmanager_outbox_retries_total` | Counter | |
-| `alertmanager_outbox_commit_failures_total` | Counter | |
 | `alertmanager_outbox_storage_failures_total` | Counter | |
 | `alertmanager_selector_errors_total` | Counter | `kind`: `route`, `silence`, `inhibit_rule` |
+| `alertmanager_config_reload_preflight_duration_seconds` | Histogram | |
 | `alertmanager_config_last_reload_successful` | Gauge | |
 | `alertmanager_config_last_reload_success_timestamp_seconds` | Gauge | |
 | `alertmanager_build_info` | Gauge, always 1 | `version`, `revision` |

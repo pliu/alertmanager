@@ -216,14 +216,14 @@ impl PipelineRuntime {
             let mut pipelines = self.pipelines.write().await;
             pipelines.staged = None;
             let _running = self.ensure_running()?;
+            self.resources
+                .metrics
+                .config_loaded(&replacement.config, self.resources.clock.now());
             replacement.dispatcher.activate(&deadlines);
             pipelines.active = replacement.clone();
             pipelines.rejected_reload = None;
         }
         log_config_warnings(&replacement.config);
-        self.resources
-            .metrics
-            .config_loaded(&replacement.config, self.resources.clock.now());
         let report = &replacement.config.report;
         if report.is_partial() {
             tracing::warn!(?report, "configuration partially reloaded");
@@ -239,6 +239,7 @@ impl PipelineRuntime {
     ) -> Result<Arc<Pipeline>, ReloadError> {
         let _generation = self.ingestion.exclusive().await;
         self.ensure_running()?;
+        let _preflight = self.resources.metrics.preflight.start_timer();
         let current = self.pipelines.read().await.active();
         let now = self.resources.clock.now();
         if !replacement

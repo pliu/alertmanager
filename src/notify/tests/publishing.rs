@@ -18,7 +18,7 @@ fn notifier(store: Arc<Store>) -> Notifier {
         clock,
         URL.parse().unwrap(),
         REPEAT,
-        Metrics::new().publications,
+        Metrics::new().flushes,
     )
 }
 
@@ -33,6 +33,9 @@ async fn outbox_survives_restart_and_history_expiry_without_an_alert_replay() {
     notifier.flush(firing()).await.unwrap();
     notifier.flush(resolved()).await.unwrap();
     notifier.flush(resolved()).await.unwrap();
+    for (outcome, count) in [("firing", 1), ("resolved", 1), ("skipped", 2)] {
+        assert_eq!(notifier.flushes.count(outcome), count);
+    }
     assert_eq!(store.stats().pending, 2);
     let heads = store.heads(&Default::default(), 10).await.unwrap().0;
     assert_eq!(heads.len(), 1);
@@ -150,6 +153,8 @@ async fn failed_commit_does_not_retire_the_firing_before_resolution_retry() {
         .flush(flush(vec![alert("n", -1, 60)], at(4)))
         .await
         .unwrap();
+    assert_eq!(publisher.flushes.count("failed"), 1);
+    assert_eq!(publisher.flushes.count("resolved"), 1);
     for expected in [Status::Firing, Status::Resolved, Status::Firing] {
         let head = store
             .heads(&Default::default(), 1)
@@ -238,6 +243,8 @@ async fn resolution_waits_for_cancelled_firing_commit() {
     let mut firing = n.flush(flush(vec![member.clone()], at(0)));
     assert!(futures_util::poll!(&mut firing).is_pending());
     drop(firing);
+    assert_eq!(n.flushes.count("interrupted"), 1);
+    assert_eq!(n.flushes.count("firing"), 0);
     let mut resolution = n.flush(flush(vec![member], at(12)));
     assert!(futures_util::poll!(&mut resolution).is_pending());
     tx.abort().unwrap();
@@ -357,4 +364,69 @@ async fn acknowledgement_panic_retries_only_the_delete() {
     assert!(rx.try_recv().is_err());
     stop.send(()).unwrap();
     task.await.unwrap();
+}
+
+#[test]
+fn retired_routes_do_not_reappear_on_completion_or_retry() {
+    use crate::metrics::Publication;
+    let metrics = Metrics::new();
+    let load = |node| {
+        let yaml = format!("route: {{name: {node}, receivers: {{}}}}");
+        metrics.config_loaded(&config::general_fixture(&yaml).unwrap(), at(0));
+    };
+    let scrape = || {
+        String::from_utf8(
+            metrics
+                .encode([0; 2], [0; 3], 0, 0, Default::default(), at(0))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    load("fallback");
+    let group = flush(vec![alert("a", -1, 1)], at(0));
+    let event = Notification::snapshot(&group, &group.alerts, URL);
+    let pending = Publication::start(&metrics.publications, &event);
+    assert!(
+        scrape().contains(r#"alertmanager_notifications_total{node="fallback",team="shared"} 1"#)
+    );
+    load("renamed");
+    pending.succeed();
+    drop(Publication::start(&metrics.publications, &event));
+    let after = scrape();
+    assert!(!after.contains(r#"node="fallback""#));
+    for counter in [
+        "notifications_total",
+        "notifications_acknowledged_total",
+        "notifications_failed_total",
+    ] {
+        assert!(after.contains(&format!(
+            r#"alertmanager_{counter}{{node="_retired",team="_retired"}} 1"#
+        )));
+        assert!(after.contains(&format!(
+            r#"alertmanager_{counter}{{node="renamed",team="shared"}} 0"#
+        )));
+    }
+}
+
+#[tokio::test]
+async fn muted_retirement_counts_one_history_update_without_an_event() {
+    let store = Arc::new(Store::in_memory());
+    let n = notifier(store.clone());
+    let member = alert("a", -1, 1);
+    n.flush(flush(vec![member.clone()], at(0))).await.unwrap();
+    n.silences
+        .set(crate::silences::SilenceInput {
+            id: None,
+            selector: r#"labels.node == "a""#.into(),
+            starts_at: Some(at(0)),
+            ends_at: at(100),
+            created_by: "test".into(),
+            comment: "mute retirement".into(),
+        })
+        .await
+        .unwrap();
+    n.flush(flush(vec![member], at(2))).await.unwrap();
+    assert_eq!(n.flushes.count("history_only"), 1);
+    assert_eq!(n.flushes.count("resolved"), 0);
+    assert_eq!(store.stats().pending, 1);
 }

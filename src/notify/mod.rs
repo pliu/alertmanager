@@ -19,7 +19,7 @@ use history::Update;
 use url::Url;
 
 pub(crate) struct Notifier {
-    metrics: crate::metrics::PublishMetrics,
+    flushes: crate::metrics::FlushMetrics,
     silences: Arc<Silences>,
     store: Arc<dyn NotificationLog>,
     clock: Arc<dyn Clock>,
@@ -51,10 +51,10 @@ impl Notifier {
         clock: Arc<dyn Clock>,
         external_url: Url,
         retention: Duration,
-        metrics: crate::metrics::PublishMetrics,
+        flushes: crate::metrics::FlushMetrics,
     ) -> Self {
         Self {
-            metrics,
+            flushes,
             silences,
             store,
             clock,
@@ -93,27 +93,32 @@ impl Notifier {
         classified
     }
 
-    async fn commit(&self, flush: &Flush) -> Result<(), String> {
+    async fn commit(&self, flush: &Flush) -> Result<&'static str, String> {
         let alerts = self.classify(flush).await;
+        let skipped = if alerts.firing.is_empty() && alerts.resolved.is_empty() {
+            "suppressed"
+        } else {
+            "skipped"
+        };
         let key = NotificationKey::for_group(flush.group_key.clone());
         let mut entry = self.store.notification(&key);
         let mut action = history::transition(flush, &alerts, entry.as_deref());
         // Writes compare history during commit. A skip needs its own check:
         // a cancelled flush may still be committing a firing or resolution.
         if matches!(action, Decision::Skip) {
-            self.store.settle_notifications().await.map_err(|err| {
-                self.metrics.commit_failed.inc();
-                format!("notification recovery failed: {err}")
-            })?;
+            self.store
+                .settle_notifications()
+                .await
+                .map_err(|err| format!("notification recovery failed: {err}"))?;
             let settled = self.store.notification(&key);
             if matches!((&entry, &settled), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) {
-                return Ok(());
+                return Ok(skipped);
             }
             entry = settled;
             action = history::transition(flush, &alerts, entry.as_deref());
         }
         let (update, event) = match action {
-            Decision::Skip => return Ok(()),
+            Decision::Skip => return Ok(skipped),
             Decision::RecordOnly { firing } => (
                 Update::record_only(
                     flush,
@@ -136,20 +141,26 @@ impl Notifier {
             flush.now,
             history::retention(flush, self.retention),
         );
+        let outcome = match event.as_ref().map(|event| event.status) {
+            Some(crate::notification::Status::Firing) => "firing",
+            Some(crate::notification::Status::Resolved) => "resolved",
+            None => "history_only",
+        };
         self.store
             .commit_notification(entry, next, event)
             .await
-            .map_err(|err| {
-                self.metrics.commit_failed.inc();
-                format!("notification transaction failed: {err}")
-            })
+            .map_err(|err| format!("notification transaction failed: {err}"))?;
+        Ok(outcome)
     }
 }
 
 #[async_trait]
 impl Flusher for Notifier {
     async fn flush(&self, flush: Flush) -> Result<(), FlushError> {
-        self.commit(&flush).await.map_err(FlushError)
+        let mut observation = self.flushes.start(flush.alerts.len());
+        let result = self.commit(&flush).await;
+        observation.outcome = result.as_ref().copied().unwrap_or("failed");
+        result.map(|_| ()).map_err(FlushError)
     }
 }
 

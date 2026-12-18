@@ -86,6 +86,7 @@ impl App {
     ) -> Result<Self, ConfigError> {
         let started_at = clock.now();
         let metrics = Arc::new(metrics::Metrics::new());
+        metrics.config_loaded(&config, started_at);
         let silences = Arc::new(Silences::with_reporter(
             store.clone(),
             clock.clone(),
@@ -106,7 +107,7 @@ impl App {
             clock.clone(),
             external_url,
             retention,
-            metrics.publications.clone(),
+            metrics.flushes.clone(),
         ));
         let resources = Arc::new(PipelineResources {
             alerts: AlertStore::new(),
@@ -117,9 +118,6 @@ impl App {
             notifier,
         });
         let pipeline = resources.build(config);
-        resources
-            .metrics
-            .config_loaded(&pipeline.config, started_at);
         let runtime = Arc::new(PipelineRuntime::new(config_file, resources, pipeline));
         let maintenance = tokio::spawn(maintenance::maintain(
             Arc::downgrade(&runtime),
