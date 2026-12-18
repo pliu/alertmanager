@@ -56,6 +56,9 @@ struct GatedStore {
 
 #[async_trait::async_trait]
 impl SilenceStore for GatedStore {
+    async fn silence_for_update(&self, id: uuid::Uuid) -> Result<Option<Arc<Silence>>, StoreError> {
+        self.store.silence_for_update(id).await
+    }
     fn silence(&self, id: uuid::Uuid) -> Option<Arc<Silence>> {
         self.store.silence(id)
     }

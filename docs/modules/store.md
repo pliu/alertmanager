@@ -34,6 +34,8 @@ pub struct NotificationEntry {
 
 #[async_trait]
 pub trait SilenceStore: Send + Sync {
+    /// Wait for in-flight writes and recover uncertain commits before validating an edit.
+    async fn silence_for_update(&self, id: Uuid) -> Result<Option<Arc<Silence>>, StoreError>;
     fn silence(&self, id: Uuid) -> Option<Arc<Silence>>;
     fn silences(&self) -> Vec<Arc<Silence>>;
     /// Increases whenever any silence changes or is purged.

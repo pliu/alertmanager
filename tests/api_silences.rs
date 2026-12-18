@@ -453,6 +453,9 @@ struct FailingStore {
 
 #[async_trait]
 impl SilenceStore for FailingStore {
+    async fn silence_for_update(&self, id: uuid::Uuid) -> Result<Option<Arc<Silence>>, StoreError> {
+        self.inner.silence_for_update(id).await
+    }
     fn silence(&self, id: Uuid) -> Option<Arc<Silence>> {
         self.inner.silence(id)
     }

@@ -486,52 +486,59 @@ async fn edits_after_ambiguous_expiry_reject_the_stale_silence() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn expire_recovers_an_ambiguous_extension_before_checking_the_end_time() {
-    use crate::silences::{SilenceError, SilenceInput, Silences};
-    use crate::time::TokioClock;
-    use std::time::Duration;
-    let dir = tempfile::tempdir().unwrap();
-    let (store, fault) = store_with_sync_fault(dir.path());
-    let store = Arc::new(store);
-    let silences = Silences::new(
-        store.clone(),
-        Arc::new(TokioClock::new(NOW)),
-        Duration::from_secs(7200),
-    );
-    let mut draft = SilenceInput {
-        team: crate::team::Scope::Shared,
-        id: None,
-        selector: "labels.env == 'prod'".into(),
-        starts_at: Some(NOW),
-        ends_at: NOW + TimeDelta::minutes(10),
-        created_by: "operator".into(),
-        comment: "original".into(),
-    };
-    let id = silences.set(draft.clone()).await.unwrap();
-    tokio::time::advance(Duration::from_secs(1)).await;
-    draft.id = Some(id);
-    draft.ends_at = NOW + TimeDelta::minutes(60);
-    fault.store(2, Ordering::Relaxed);
-    assert!(matches!(
-        silences.set(draft).await,
-        Err(SilenceError::Store(StoreError::Io(_)))
-    ));
-    tokio::time::advance(Duration::from_secs(900)).await;
-    silences.expire(id).await.unwrap();
-    let now = NOW + TimeDelta::seconds(901);
-    assert!(silences.get(id).unwrap().ends_at <= now);
-    store
-        .commit_notification(None, notification("unrelated", now), None)
-        .await
-        .unwrap();
-    assert!(
-        silences.get(id).unwrap().ends_at <= now,
-        "silence became active after successful expire. end={} now={}",
-        silences.get(id).unwrap().ends_at,
-        now
-    );
+async fn edits_and_expiry_recover_ambiguous_extensions_before_checking_the_end_time() {
+    for edit in [false, true] {
+        use crate::silences::{SilenceError, SilenceInput, Silences};
+        use crate::time::TokioClock;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, fault) = store_with_sync_fault(dir.path());
+        let store = Arc::new(store);
+        let silences = Silences::new(
+            store.clone(),
+            Arc::new(TokioClock::new(NOW)),
+            Duration::from_secs(7200),
+        );
+        let mut draft = SilenceInput {
+            team: crate::team::Scope::Shared,
+            id: None,
+            selector: "labels.env == 'prod'".into(),
+            starts_at: Some(NOW),
+            ends_at: NOW + TimeDelta::minutes(10),
+            created_by: "operator".into(),
+            comment: "original".into(),
+        };
+        let id = silences.set(draft.clone()).await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        draft.id = Some(id);
+        draft.ends_at = NOW + TimeDelta::minutes(60);
+        fault.store(2, Ordering::Relaxed);
+        assert!(matches!(
+            silences.set(draft.clone()).await,
+            Err(SilenceError::Store(StoreError::Io(_)))
+        ));
+        tokio::time::advance(Duration::from_secs(900)).await;
+        if edit {
+            draft.comment = "updated".into();
+            assert_eq!(silences.set(draft).await.unwrap(), id);
+            assert_eq!(silences.get(id).unwrap().comment, "updated");
+            continue;
+        }
+        silences.expire(id).await.unwrap();
+        let now = NOW + TimeDelta::seconds(901);
+        assert!(silences.get(id).unwrap().ends_at <= now);
+        store
+            .commit_notification(None, notification("unrelated", now), None)
+            .await
+            .unwrap();
+        assert!(
+            silences.get(id).unwrap().ends_at <= now,
+            "silence became active after successful expire. end={} now={}",
+            silences.get(id).unwrap().ends_at,
+            now
+        );
+    }
 }
-
 fn decision() -> (NotificationEntry, Notification) {
     let history = notification("group", NOW);
     let event = Notification {

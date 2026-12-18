@@ -270,11 +270,16 @@ impl Inner {
         validation: Result<(), SilenceError>,
     ) -> Result<Uuid, SilenceError> {
         let _guard = self.writer.lock().await;
-        let now = truncate_to_millis(self.clock.now());
         let previous = match input.id {
-            Some(id) => Some(self.store.silence(id).ok_or(SilenceError::NotFound)?),
+            Some(id) => Some(
+                self.store
+                    .silence_for_update(id)
+                    .await?
+                    .ok_or(SilenceError::NotFound)?,
+            ),
             None => None,
         };
+        let now = truncate_to_millis(self.clock.now());
 
         let start = input.starts_at.map(truncate_to_millis);
         let (id, starts_at) = match previous.as_deref() {

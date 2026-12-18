@@ -108,6 +108,8 @@ pub enum StoreError {
 
 #[async_trait]
 pub trait SilenceStore: Send + Sync {
+    /// Wait for in-flight writes and recover uncertain commits before validating an edit.
+    async fn silence_for_update(&self, id: Uuid) -> Result<Option<Arc<Silence>>, StoreError>;
     fn silence(&self, id: Uuid) -> Option<Arc<Silence>>;
     fn silences(&self) -> Vec<Arc<Silence>>;
     /// Increases whenever any silence changes or is purged.
@@ -176,6 +178,11 @@ impl Store {
 
 #[async_trait]
 impl SilenceStore for Store {
+    async fn silence_for_update(&self, id: Uuid) -> Result<Option<Arc<Silence>>, StoreError> {
+        self.inner.settle().await?;
+        Ok(self.silence(id))
+    }
+
     fn silence(&self, id: Uuid) -> Option<Arc<Silence>> {
         self.inner.state.read().unwrap().silences.get(&id).cloned()
     }
@@ -249,13 +256,7 @@ impl SilenceStore for Store {
 #[async_trait]
 impl NotificationLog for Store {
     async fn settle_notifications(&self) -> Result<(), StoreError> {
-        let guard = self.inner.writer.clone().lock_owned().await;
-        if guard.as_ref().is_some_and(|disk| disk.needs_reopen) {
-            self.inner
-                .update_locked(guard, |_, db| db.map(|_| ()))
-                .await?;
-        }
-        Ok(())
+        self.inner.settle().await
     }
 
     async fn commit_notification(
@@ -340,6 +341,14 @@ struct StoreInner {
 }
 
 impl StoreInner {
+    async fn settle(self: &Arc<Self>) -> Result<(), StoreError> {
+        let guard = self.writer.clone().lock_owned().await;
+        if guard.as_ref().is_some_and(|disk| disk.needs_reopen) {
+            self.update_locked(guard, |_, db| db.map(|_| ())).await?;
+        }
+        Ok(())
+    }
+
     async fn update<T: Send + 'static>(
         self: &Arc<Self>,
         operation: impl FnOnce(&Self, Option<&redb::Database>) -> Result<T, StoreError> + Send + 'static,
