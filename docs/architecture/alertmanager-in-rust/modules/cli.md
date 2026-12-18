@@ -9,11 +9,11 @@ The `amtool` command-line tool, to query alerts, manage silences and check confi
 ```text
 amtool [--url URL] [--output simple|json] [--timeout 30s] <command>
 
-amtool alert query [SELECTOR] [--receiver REGEX] [--silenced] [--inhibited]
+amtool alert query [SELECTOR] [--team TEAM] [--receiver REGEX] [--silenced] [--inhibited]
 amtool alert add NAME=VALUE... [--annotation NAME=VALUE]... [--start TIME] [--end TIME] [--generator-url URL]
 
-amtool silence query [--pending] [--expired] [--created-by NAME] [--quiet]
-amtool silence add SELECTOR --comment TEXT [--duration 1h] [--start TIME] [--end TIME] [--author NAME]
+amtool silence query [--team TEAM] [--pending] [--expired] [--created-by NAME] [--quiet]
+amtool silence add --team TEAM SELECTOR --comment TEXT [--duration 1h] [--start TIME] [--end TIME] [--author NAME]
 amtool silence update ID [--duration D] [--end TIME] [--comment TEXT]
 amtool silence expire ID...
 
@@ -50,6 +50,7 @@ The server URL comes from `--url`, else the environment variable `ALERTMANAGER_U
 
 ### Silences
 
+- `--team` selects a configured team or `shared` for the general fallback. A silence requires exactly one owner. Updating keeps that owner. Queries without this flag include all teams.
 - `silence query` shows active silences. `--pending` and `--expired` add those. `--created-by` is applied by the tool and must match exactly. `--quiet` prints only IDs, for use with `silence expire`.
 - `silence add` prints the new ID. `--duration` (default `1h`) counts from the start time and cannot be used with `--end`. The author is `--author`, else the environment variable `USER`. If both are missing, this is a usage error.
 - `silence update` gets the silence, changes the given values and sends it back. `--duration` counts from now, or from the start of a pending silence. The ID stays the same. An expired silence cannot be updated, and the tool says to create a new one.
@@ -59,7 +60,7 @@ The server URL comes from `--url`, else the environment variable `ALERTMANAGER_U
 Selectors contain quotes, so the help text has examples for the shell:
 
 ```sh
-amtool silence add 'labels.cluster == "a" && labels.severity != "critical"' --comment "Upgrade" --duration 2h
+amtool silence add --team payments 'labels.cluster == "a" && labels.severity != "critical"' --comment "Upgrade" --duration 2h
 ```
 
 ### Configuration

@@ -53,7 +53,7 @@ pub(crate) struct Flush {
 
 ## Interactions
 
-- `pipeline/snapshot.rs` captures alert and group data, shared receiver lists and inhibition sources under the publication lock. Each query pins one receiver list per fingerprint, even across team groups. Silence refresh and HTTP formatting run after the lock is released. Metrics skip the receiver lookup.
+- `pipeline/snapshot.rs` pins cached routing matches and inhibition sources alongside the alert or group data under the publication lock. The API and metrics reuse matched nodes to identify distinct owners without evaluating routing selectors again.
 - Groups call `notify` through `Flusher`.
 - `cli` uses `Router` to test routes without a server.
 

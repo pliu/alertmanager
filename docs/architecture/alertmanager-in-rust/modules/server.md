@@ -135,6 +135,7 @@ Each `App` owns its registry and selector diagnostics. Reloads reuse both. See [
 | `alertmanager_alerts_received_total` | Counter | `status`: `firing`, `resolved` |
 | `alertmanager_alerts_invalid_total` | Counter | |
 | `alertmanager_alert_batches_rejected_total` | Counter | `reason` = `body`, `routing`, `shutdown` |
+| `alertmanager_team_silences` | Gauge | `team` (configured team or `shared`), `state` (pending, active or expired) |
 | `alertmanager_silences` | Gauge | `state`: `pending`, `active`, `expired` |
 | `alertmanager_dispatcher_aggregation_groups` | Gauge | |
 | `alertmanager_group_size` | Histogram | Members at flush start |

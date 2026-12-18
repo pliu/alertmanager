@@ -123,14 +123,16 @@ Clients can track group expansion across refreshes using `groupKey`. A group is 
 |---|---|---|
 | `filter` | alerts, groups | CEL selector; repeated ones must all match |
 | `node` | groups | Exact node name or qualified `team/name`. Omit or leave empty for all nodes |
-| `team` | groups, routes, status | Exact routing team ID, `shared` for general fallback, omitted or empty for all teams. Repeating `team` returns HTTP 400 with the JSON string `"team: expected a single value"` |
+| `team` | alerts, groups, silences, routes, status | Exact routing team ID, `shared` for general fallback, omitted or empty for all teams. Repeating `team` returns HTTP 400 with the JSON string `"team: expected a single value"` |
 | `receiver` | alerts, groups | Regular expression for a whole receiver map key, such as `slack`. Omit or leave empty to disable this filter |
 | `active`, `silenced`, `inhibited` | alerts, groups | `false` leaves out alerts in that condition; default `true` |
 | `muted` | groups | `false` leaves out groups whose alerts are all suppressed; default `true` |
 
 For `/alerts/groups`, `team` and `node` must both match when supplied. A bare name matches across teams. A qualified name such as `payments/checkout` selects one node, excluding descendants. The fallback uses `shared/<name>`. Team roots only provide defaults, so `/routes` omits them.
 
-For `/alerts`, the `receiver` filter keeps an alert if any matching node has a key that matches the expression. For `/alerts/groups` the filter checks keys on the group’s own node. Groups with empty maps remain visible when the filter is absent. A group query evaluates label filters, silences and inhibition once per fingerprint. Each route then applies its own time windows before the status filters. Groups without remaining alerts are omitted.
+For `/alerts`, the `team` and `receiver` filters select matching destinations. An alert appears once and is silenced only when **every selected team** silences it. In that case `silencedBy` contains all contributing IDs in sorted order. Otherwise it is empty. Global inhibition still applies. A team filter limits the receiver names to that team. Time windows affect group views only.
+
+For `/alerts/groups`, receiver filtering checks the group’s node. Each group uses its team’s silences and its node’s time windows. Groups with empty receiver maps remain visible without a receiver filter. Groups without remaining alerts are omitted.
 
 ### Silences
 
@@ -139,6 +141,7 @@ Request:
 ```json
 {
   "id": "optional, to change a silence",
+  "team": "payments",
   "selector": "labels.cluster == \"a\"",
   "startsAt": "2026-01-01T10:00:00Z",
   "endsAt": "2026-01-01T12:00:00Z",
@@ -147,11 +150,13 @@ Request:
 }
 ```
 
-`startsAt` is optional, and an empty `id` counts as absent. The rules are in [silences](silences.md). An edit keeps the ID. Only `endsAt` and `comment` may change. Resend the original `selector` and `createdBy`. If supplied, `startsAt` must match. A change to these fields returns HTTP 400. Editing an expired record returns HTTP 409. Include the prior `updatedAt` as `expectedUpdatedAt` to reject concurrent edits with HTTP 409.
+`team` is required on create and edit. Specify a configured team ID or `shared` for the general fallback. Missing, malformed and unknown owners on creation return HTTP 400. Existing records remain readable and can be ended by ID after their team is removed.
+
+`startsAt` is optional, and an empty `id` counts as absent. The rules are in [silences](silences.md). An edit keeps the ID. Only `endsAt` and `comment` may change. Resend the original `team`, `selector` and `createdBy`. If supplied, `startsAt` must match. A change to these fields returns HTTP 400. Editing an expired record returns HTTP 409. Include the prior `updatedAt` as `expectedUpdatedAt` to reject concurrent edits with HTTP 409.
 
 A returned silence has the same fields plus `updatedAt` and `"status": {"state": "active"}`, where the state is `pending`, `active` or `expired`.
 
-`GET /silences` accepts `active`, `pending` and `expired`, all `true` by default. The `filter` parameter returns HTTP 400 on this endpoint. Order: active by earliest end, then pending by earliest start, then expired by latest end.
+`GET /silences` accepts an optional `team` filter (including removed team IDs) and the flags `active`, `pending` and `expired`, all `true` by default. The `filter` parameter returns HTTP 400 on this endpoint. Order: active by earliest end, then pending by earliest start, then expired by latest end.
 
 ### Status
 

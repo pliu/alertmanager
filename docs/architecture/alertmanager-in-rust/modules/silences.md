@@ -15,13 +15,14 @@ impl Silences {
     pub async fn expire(&self, id: Uuid) -> Result<(), SilenceError>;
     pub fn get(&self, id: Uuid) -> Option<Arc<Silence>>;
     pub fn list(&self) -> Vec<Arc<Silence>>;
-    /// IDs of the active silences that match, in ascending order.
+    /// Pins the silence index and evaluation time for a reader.
     pub(crate) async fn snapshot(&self, now: DateTime<Utc>) -> SilenceSnapshot<'_>;
     /// Drops cached results for alerts that no longer exist.
     pub fn retain_cache(&self, existing: &HashSet<Fingerprint>);
 }
 
 pub struct SilenceInput {
+    pub team: Scope,
     pub id: Option<Uuid>,
     pub selector: String,
     pub starts_at: Option<DateTime<Utc>>, // default: now
@@ -66,24 +67,27 @@ A silence is pending before `starts_at`, expired from `ends_at` on, and active i
 - `ends_at` is not after `starts_at`, or is not in the future
 - `created_by` or `comment` is empty after trimming
 
-Every valid alert has at least one label. Selectors such as `size(labels) > 0` and `labels.exists(k, true)` pass the empty-label check and silence every alert across all teams while active.
+Every valid alert has at least one label. Selectors such as `size(labels) > 0` and `labels.exists(k, true)` pass the empty-label check and silence every matching destination within the selected team while active.
 
 Changes are serialized by an async lock, so that two concurrent changes cannot mix.
 
 ### Creating and changing
 
+The HTTP API checks the owner against the configuration accepting alerts when the request arrives. `shared` means only the fallback. The store retains records independently of configuration reloads, so removing a team leaves existing records accessible and restoring its ID resumes matching.
+
 Without an ID, a new silence gets a random version 4 UUID. A `starts_at` in the past is set to now.
 
-Edits retain the ID, selector, start and creator. Only the comment and end time can change. An omitted start keeps the original time. Both active and pending silences follow these rules. Missing IDs return `NotFound`. Expired records and stale versions return `Conflict`.
+Edits retain the ID, team, selector, start and creator. Only the comment and end time can change. An omitted start keeps the original time. Both active and pending silences follow these rules. Missing IDs return `NotFound`. Expired records and stale versions return `Conflict`.
 
-Create a separate silence for a different selector, start time or creator. Creating it leaves the old silence untouched. Expire the old one separately if it is no longer needed.
+Create a separate silence for a different team, selector, start time or creator. Creating it leaves the old silence untouched. Expire the old one separately if it is no longer needed.
 
 `expire` sets `ends_at` to now. For a pending silence, it also sets `starts_at` to now. Expiring an expired silence succeeds and changes nothing.
 
 ### Matching
 
 - Readers share an immutable snapshot of pending and active silences. A revision change, expiry or clock rewind across an expiry triggers a refresh. A blocking worker builds the snapshot outside the cache write lock. Only the caller holding the refresh lock can publish it, so a cancelled refresh cannot overwrite a newer snapshot. Unchanged selectors retain their sequence numbers. New selectors and returning silences receive fresh numbers.
-- For each alert fingerprint, a separate lock protects the matching sequence numbers and the highest sequence number checked. Only newer silences are evaluated. This is valid because neither an alert's labels nor a silence's selector can change.
+- The snapshot partitions selectors by owner. Owners without any live or pending silences have no alert cache. Removing the last live or pending record releases that partition when pinned readers finish.
+- For each team and alert fingerprint, a separate lock protects the matching sequence numbers and the highest sequence number checked. Only newer silences are evaluated. This is valid because neither an alert's labels nor a silence's selector can change.
 - Each lookup filters cached matches by current state. Retained expired history stays out of the matching loop.
 - If a stored selector no longer compiles, for example after a change of version, the silence is still listed but matches nothing. This is logged once as an error.
 - A runtime error counts as no match.

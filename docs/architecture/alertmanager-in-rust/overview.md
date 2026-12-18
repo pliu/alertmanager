@@ -143,7 +143,7 @@ sequenceDiagram
 
 ### Labels never change
 
-Selectors see only labels. A routing plan stays valid for a fingerprint until the configuration changes. Silence matches are cached by fingerprint and silence revision. Time windows and active inhibition sources are evaluated for each snapshot.
+Selectors see only labels. A routing plan stays valid for a fingerprint until the configuration changes. Silence matches are cached per team and fingerprint and refreshed by silence revision. Time windows and active inhibition sources are evaluated for each snapshot.
 
 ### State
 

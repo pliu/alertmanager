@@ -134,6 +134,69 @@ async fn a_silence_only_blocks_its_team_even_with_identical_destinations() {
 }
 
 #[tokio::test]
+async fn removing_and_restoring_a_team_preserves_silences_across_all_its_nodes() {
+    let mut server = start().await;
+    let id = silence(&server).await;
+    server.write_team(
+        "other",
+        "route: {name: root, routes: [{name: main, selector: 'false'}]}",
+    );
+    server.remove_team("test");
+    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    let retained = expect_status(server.get("/api/v2/silences?team=test"), StatusCode::OK)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(retained[0]["id"], id);
+    let metrics = expect_status(server.get("/metrics"), StatusCode::OK)
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !metrics
+            .lines()
+            .any(|line| line.starts_with("alertmanager_team_silences{")
+                && line.contains(r#"team="test""#))
+    );
+    server.ingest(&[alert("muted")]).await;
+    let fallback = expect_delivery(&mut server, PRIMARY, "firing", &["muted"]).await;
+    assert!(fallback.body["team"].is_null());
+
+    server.write_team(
+        "test",
+        r#"route:
+  name: root
+  routes:
+    - {name: first, selector: 'true', continue: true}
+    - {name: second, selector: 'true'}
+"#,
+    );
+    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    let groups = expect_status(
+        server.get("/api/v2/alerts/groups?team=test"),
+        StatusCode::OK,
+    )
+    .await
+    .json::<Vec<Value>>()
+    .await
+    .unwrap();
+    assert_eq!(groups.len(), 2);
+    for group in groups {
+        assert_eq!(group["alerts"][0]["status"]["silencedBy"], json!([id]));
+    }
+    server.expect_quiet().await;
+    expect_status(server.delete(&format!("{SILENCE}/{id}")), StatusCode::OK).await;
+    let mut nodes = [
+        server.next_delivery().await.body["node"].clone(),
+        server.next_delivery().await.body["node"].clone(),
+    ];
+    nodes.sort_by_key(|v| v.as_str().unwrap().to_owned());
+    assert_eq!(nodes, [json!("first"), json!("second")]);
+}
+
+#[tokio::test]
 async fn alert_status_and_metrics_require_every_selected_team_to_be_silenced() {
     let mut server = Harness::new().await;
     server.configure(PRIMARY, NO_REPEAT, "");
@@ -279,6 +342,7 @@ async fn restart_keeps_notification_deduplication_and_silences() {
         .await
         .unwrap();
     assert_eq!(persisted["id"], id);
+    assert_eq!(persisted["team"], "test");
     assert_eq!(persisted["selector"], "labels.instance == 'muted'");
     assert_eq!(persisted["status"]["state"], "active");
 

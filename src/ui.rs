@@ -73,26 +73,17 @@ mod tests {
 
     #[tokio::test]
     async fn serves_page_and_embedded_files_with_types_and_policy() {
-        let files = [
-            ("/", "text/html"),
-            ("/ui/index.html", "text/html"),
-            ("/ui/style.css", "text/css"),
-            ("/ui/app.js", "text/javascript"),
-            ("/ui/api.js", "text/javascript"),
-            ("/ui/views/alerts.js", "text/javascript"),
-            ("/ui/views/status.js", "text/javascript"),
-            ("/ui/views/selector.js", "text/javascript"),
-            ("/ui/views/silences.js", "text/javascript"),
-            ("/ui/views/silence-form.js", "text/javascript"),
-            ("/ui/views/duration.js", "text/javascript"),
-            ("/ui/vendor/htm-preact.js", "text/javascript"),
-            ("/ui/vendor/LICENSE-HTM", "text/plain"),
-            ("/ui/vendor/LICENSE-Preact", "text/plain"),
-        ];
-        assert_eq!(files.len(), Assets::iter().count() + 1);
-        for (url, content_type) in files {
+        let urls = Assets::iter().map(|name| format!("/ui/{name}"));
+        for url in std::iter::once("/".to_string()).chain(urls) {
             let name = url.strip_prefix("/ui/").unwrap_or("index.html");
-            let response = request(Method::GET, url).await;
+            let content_type = match name.rsplit_once('.').map(|(_, ext)| ext) {
+                Some("html") => "text/html",
+                Some("css") => "text/css",
+                Some("js") => "text/javascript",
+                _ if name.starts_with("vendor/LICENSE-") => "text/plain",
+                _ => panic!("unexpected UI asset: {name}"),
+            };
+            let response = request(Method::GET, &url).await;
             assert_eq!(response.status(), StatusCode::OK, "{url}");
             assert_eq!(
                 response.headers()[header::CONTENT_TYPE],

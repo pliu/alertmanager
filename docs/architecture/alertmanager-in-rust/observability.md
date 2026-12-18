@@ -36,6 +36,7 @@ Scrape `GET /metrics`. See the [metric definitions](modules/server.md#metrics) a
 | `alertmanager_outbox_retries_total` | Additional queue attempts in this process. The first attempt after restart counts as a fresh attempt. |
 | `alertmanager_outbox_storage_failures_total` | Publisher failures reading or removing outbox events |
 | `alertmanager_notification_latency_seconds` | Time spent publishing, excluding downstream processing |
+| `alertmanager_team_silences` | Stored silences by configured team (including `shared`) and state. Removed teams disappear from this gauge but their records remain in `alertmanager_silences` until purged. |
 | `alertmanager_selector_errors_total` | Runtime failures of route, silence or inhibition selectors |
 | `alertmanager_config_reload_preflight_duration_seconds` | Exclusive ingestion time spent staging a replacement. Excludes configuration parsing, lock acquisition, the old generation's drain and final activation. |
 | `alertmanager_config_last_reload_successful` and `alertmanager_config_last_reload_success_timestamp_seconds` | A partial or rejected reload sets the gauge to zero. The timestamp tracks the last clean load. |

@@ -8,6 +8,7 @@ Keeps silences, group notification history and the outbox in one local store. Th
 
 ```rust
 pub struct Silence {
+    pub team: Scope,
     pub id: Uuid,
     pub selector: String,
     pub starts_at: DateTime<Utc>,
@@ -86,12 +87,12 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | `"version"` | Format version, currently 3 |
+| `meta` | `"version"` | Format version, currently 4 |
 | `silences` | ID as text | Record as JSON |
 | `notifications` | Group key as text | Record as JSON |
 | `outbox` | Unsigned 64-bit sequence ordering pending events | Immutable notification JSON including the stable event ID |
 
-- Only format 3 is supported. Opening another version fails without migrating or overwriting it.
+- Only format 4 is supported. Opening another version fails without migrating or overwriting it.
 - Startup reads each pending event to rebuild the ordered index. Only metadata stays in memory between publication attempts. The publisher loads complete group heads from disk. The in-memory test store holds complete events.
 - Before skipping an eligible firing or resolution, the notifier calls `settle_notifications` and rereads history. The call waits on the writer lock for selected transactions, including those whose callers were cancelled, and recovers ambiguous commits. The normal check requires no additional disk write.
 - `commit_notification` compares the previous history against recovered state before committing. A stale decision fails without appending an event. Notification history and any new event are committed in one transaction. The publisher removes a row only after a matching acknowledgement. Group history expiry, silence expiry and configuration reload never delete pending events.

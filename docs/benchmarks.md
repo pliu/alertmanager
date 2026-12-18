@@ -186,6 +186,8 @@ python3 scripts/alertmanager_check.py bench --upstream "$UPSTREAM" --batches 100
 ## Team fan-out and reload
 
 Run `python3 -B scripts/team_bench.py` after `cargo build --release --locked --bins`.
+
+For each all-matching case, the script also times `GET /api/v2/alerts/groups?team=t0` for 25 alerts. It compares the median of 30 warm reads with one nonmatching silence on t0 (`one_silence_ms`) against 30 reads after adding a matching silence on every other team (`one_per_team_ms`). It reports the first read after the writes separately (`first_read_ms`) and checks that none of the other teams’ silences affect t0. These are local HTTP query timings including serialization.
 The earlier Go comparison above predates team routing. These measurements use
 the Rust release binary from 8197092 on macOS arm64, one fresh process per row.
 Each POST contains the same 25 distinct instances with one alert name.

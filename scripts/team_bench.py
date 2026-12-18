@@ -30,6 +30,37 @@ def sample_reload(conn, path, pid):
     return before, resident_mib(pid), round(elapsed * 1000, 2)
 
 
+def measure_silences(conn, teams, end):
+    """Hold the selected team and response size fixed while other teams gain silences."""
+    path = ALERTS + "/groups?team=t0"
+
+    def sample():
+        start = monotonic()
+        body = request(conn, "GET", path)
+        elapsed = (monotonic() - start) * 1000
+        groups = json.loads(body)
+        if (len(groups) != 1 or len(groups[0]["alerts"]) != 25
+                or any(a["status"]["silencedBy"] for a in groups[0]["alerts"])):
+            raise RuntimeError("unrelated team silenced t0 or changed its membership")
+        return elapsed
+
+    def silence(team, selector):
+        request(conn, "POST", "/api/v2/silences", json.dumps({
+            "team": team, "selector": selector, "endsAt": end,
+            "createdBy": "team_bench", "comment": "benchmark",
+        }))
+
+    silence("t0", 'labels.instance == "absent"')
+    sample()
+    baseline = median(sample() for _ in range(30))
+    for i in range(1, teams):
+        silence(f"t{i}", "has(labels.instance)")
+    refreshed = sample()
+    loaded = median(sample() for _ in range(30))
+    return dict(one_silence_ms=round(baseline, 3), first_read_ms=round(refreshed, 3),
+                one_per_team_ms=round(loaded, 3))
+
+
 def measure(binary, teams, dense):
     matches = teams if dense else 1
     memory = {} if sys.platform in ("darwin", "linux") else None
@@ -77,12 +108,13 @@ def measure(binary, teams, dense):
         publish_ms = metric("notification_latency_seconds_sum") * 1000 / matches
         before, after, reload_ms = sample_reload(conn, path, pid)
         quiet(deliveries, 0.25)
+        silence_ms = measure_silences(conn, teams, end) if dense else {}
     # The server context collects the process high-water mark at exit.
     return dict(teams=teams, match="all" if dense else "one", cold_ms=round(cold, 3),
                 refresh_median_ms=round(refresh, 3), groups=int(groups), calls=len(events),
                 acknowledged=int(accepted), publish_mean_ms=round(publish_ms, 4), before_mib=before,
                 after_reload_mib=after, reload_ms=reload_ms,
-                peak_rss_mib=memory["peak_rss_mib"] if memory is not None else None)
+                peak_rss_mib=memory["peak_rss_mib"] if memory is not None else None, **silence_ms)
 
 
 if __name__ == "__main__":

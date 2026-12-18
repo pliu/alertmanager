@@ -44,7 +44,7 @@ Delivery to the queue is **at least once** after the local commit, assuming the 
 
 ## Team configuration
 
-Every deployment requires a general file with `teams_dir` and at least one team. Operators own the fallback route, timing defaults, limits, inhibition and time intervals. Silences apply across teams. Add `teams/<team>/alertmanager.yml` for each team. See [payments](examples/teams/payments/alertmanager.yml) and [platform](examples/teams/platform/alertmanager.yml).
+Every deployment requires a general file with `teams_dir` and at least one team. Operators own the fallback route, timing defaults, limits, inhibition and time intervals. Each silence belongs to one team or to the general fallback (`shared`). Add `teams/<team>/alertmanager.yml` for each team. See [payments](examples/teams/payments/alertmanager.yml) and [platform](examples/teams/platform/alertmanager.yml).
 
 Team roots supply timing and grouping defaults only. Declare `receivers` on individual branches or on the general fallback. A team root with a `receivers` field fails validation.
 
@@ -96,6 +96,18 @@ The response is an array of previews in input order. With the example configurat
 
 A preview uses the configuration currently receiving alerts. It creates no alerts or groups and sends no notifications. See the [API contract](docs/architecture/alertmanager-in-rust/modules/api.md#previewing-alerts) for the response and [observability guide](docs/architecture/alertmanager-in-rust/observability.md) for delivery checks and proposed audit tooling.
 
+### Team silences
+
+Choose a team when creating a silence. A matching silence suppresses notifications on every node in that team, including nodes added later. Other teams can still notify for the same alert, even when they use identical destinations. Use `shared` to silence the general fallback. Inhibition remains global.
+
+```sh
+amtool silence add --team payments 'labels.service == "checkout"' --comment "Upgrade" --duration 2h
+amtool silence query --team payments
+amtool alert query --team payments --silenced
+```
+
+The owner comes from routing, independently of any `team` label on the alert. The server rejects new silences for unknown teams. Removing a team leaves its silences visible until normal retention removes them. Restoring that team ID reactivates any applicable silence still within its time window. Team selection does not enforce access control.
+
 ### Switching from a single file
 
 1. Keep the old binary and configuration for rollback. Put grouping defaults and the fallback in the general `route`. Move its child branches into team files under `route.routes`. Review any former sibling stopping rules across teams, since `continue` only affects siblings in the same tree.
@@ -108,7 +120,7 @@ A preview uses the configuration currently receiving alerts. It creates no alert
 - Use `GET /-/ready` for readiness, `GET /metrics` for Prometheus and `POST /-/reload` or `SIGHUP` for configuration reloads. A clean reload returns an empty HTTP 200. A partial reload returns HTTP 200 with a JSON report of applied, retained, skipped and removed teams and errors. Review `config.teams` in `GET /api/v2/status` or the UI. A partial or rejected reload sets `alertmanager_config_last_reload_successful` to 0. HTTP 400 leaves the old pipeline running. Status includes `config.rejectedReloadErrors` alongside the active team report until the next accepted reload. The Status page shows the latest errors above the active configuration. Select **All teams** to see the full list. A reload interrupted by shutdown returns HTTP 503 and leaves the validation metrics unchanged. A failed routing worker during preflight also returns HTTP 503 and marks the reload unsuccessful.
 - Restrict reload access at the reverse proxy. The server accepts command-line POSTs without an Origin header. It rejects foreign browser origins and cross-site fetches with HTTP 403. These checks do not authenticate a client.
 - A firing alert older than `group_wait` triggers an immediate first flush, even if it joins a waiting group. Reload preserves the running `group_interval` for unchanged groups. An interrupted flush gets an immediate check. During reload, alert submissions and reads use the validated replacement configuration while the old dispatcher finishes local flushes with up to five seconds of grace. Queue acknowledgement is independent of this handoff. Alerts go directly into the replacement groups. Their timers start after the handoff and time already spent waiting counts toward `group_wait`.
-- Only the end time and comment of an active or pending silence can be edited. Use **Copy to new silence** to change its selector, start or creator. The original remains in effect until it ends or you expire it. Edits to expired silences return HTTP 409. The UI and CLI send `expectedUpdatedAt` to detect concurrent edits. API clients can do the same with the last `updatedAt` value.
+- Only the end time and comment of an active or pending silence can be edited. Use **Copy to new silence** to change its team, selector, start or creator. The original remains in effect until it ends or you expire it. Edits to expired silences return HTTP 409. The UI and CLI send `expectedUpdatedAt` to detect concurrent edits. API clients can do the same with the last `updatedAt` value.
 - Before upgrading, remove `global.max_groups` and `global.max_reload_buffer_alerts`. Both are rejected as unknown settings. There is no hard limit on live groups. Monitor `alertmanager_dispatcher_aggregation_groups` and process memory, especially if many teams group by all labels.
 - Ingestion publishes alerts to memory without consulting notification history. A replayed resolution can briefly recreate a group. At flush time the notifier uses durable history to decide whether that group still owes a resolution.
 - With no `endsAt`, the server uses the batch registration time plus `global.resolve_timeout`. It uses the same time to classify and merge refreshes, even if another batch delays publication. Refreshes can extend an explicit deadline but cannot shorten it while the alert is firing. To resolve a firing alert immediately, send an end time between its start and the current time, inclusive. An earlier end time is treated as a replay from a previous firing. This also applies when the server inferred the current start time. Once resolved, older resolutions and unchanged replays leave pending group members untouched.
@@ -117,7 +129,7 @@ A preview uses the configuration currently receiving alerts. It creates no alert
 - HTTP 200 from `POST /api/v2/alerts` confirms acceptance in memory. A crash can lose alerts before the outbox commit, including those received during reload. Follow the [Alertmanager client guidance](https://github.com/prometheus/alertmanager/blob/main/docs/alerts_api.md#expectations-from-clients) by refreshing firing alerts regularly and resending resolutions for up to five minutes.
 - See the [metrics guide](docs/architecture/alertmanager-in-rust/observability.md#current-signals) for rejected batches, group sizes, flush outcomes, queue retries and reload timing. [Update existing dashboards](docs/architecture/alertmanager-in-rust/observability.md#updating-dashboards) for the removed queue integration label and the new failure counter.
 - Pending entries never expire. Monitor `alertmanager_outbox_pending`, `alertmanager_outbox_oldest_age_seconds`, `alertmanager_group_flushes_total{outcome="failed"}` and free disk space. A full disk can prevent new commits. Protect the data directory because it now holds complete notification payloads.
-- The server requires `state.redb` format 3. It rejects other versions without migrating or replacing them. A new data directory starts with no silences, queued events or notification history. Active alerts may notify again and resolutions for earlier firings may be skipped.
+- The server requires `state.redb` format 4. It rejects other versions without migrating or replacing them. A new data directory starts with no silences, queued events or notification history. Active alerts may notify again and resolutions for earlier firings may be skipped.
 - Publication history is per `groupKey`. Editing the map leaves the timer and history intact. The next scheduled publication uses the new map, even if it is a resolution. Previously accepted events keep their original map. Resolutions qualify only for firings previously committed to the outbox. Removing and reusing a route can resume deduplication until history expires.
 
 ## Verification

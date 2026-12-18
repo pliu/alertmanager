@@ -70,7 +70,7 @@ The team root supplies optional grouping and timing overrides and a nonempty `ro
 
 Each node owns an independent `receivers` map. Use nonblank string keys and string values. Quote channel names starting with `#`. A child carries only its own entries, even if a parent uses different keys. Omission and `receivers: {}` both yield an empty map. This still counts as a match and still produces a queue event. No top-level receiver declarations are needed.
 
-Keep silences, inhibition rules and time interval definitions global. Team branches can reference named intervals. A silence or inhibition can suppress the alert across every team. Reject `global`, `teams_dir`, `inhibit_rules` and `time_intervals` in team files.
+Silences apply to every matching node of one team, or to the general fallback under `shared`. They are stored independently of configuration. Removing and restoring a directory with the same team ID preserves unexpired silences. Inhibition rules and time interval definitions stay global. Team branches can reference named intervals. Reject `global`, `teams_dir`, `inhibit_rules` and `time_intervals` in team files.
 
 ## Expected deliveries
 
