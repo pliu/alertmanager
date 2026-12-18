@@ -207,7 +207,7 @@ async fn run(flags: Flags) -> Result<(), ServerError> {
         external_url,
         flags.retention,
         queue,
-    )?);
+    ));
     let listener = socket.listen(1024).map_err(listen_error)?;
     tracing::info!("development queue enabled. Notification snapshots are written to stdout");
     tracing::info!(%address, "HTTP server listening");

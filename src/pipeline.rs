@@ -61,7 +61,7 @@ pub enum ReloadError {
 
 struct PipelineResources {
     alerts: AlertStore,
-    metrics: Arc<metrics::Metrics>,
+    metrics: metrics::Metrics,
     silences: Arc<Silences>,
     store: Arc<dyn StateStore>,
     clock: Arc<dyn Clock>,
@@ -79,9 +79,9 @@ impl App {
         external_url: Url,
         retention: Duration,
         queue: Arc<dyn crate::queue::NotificationQueue>,
-    ) -> Result<Self, ConfigError> {
+    ) -> Self {
         let started_at = clock.now();
-        let metrics = Arc::new(metrics::Metrics::new());
+        let metrics = metrics::Metrics::new();
         metrics.config_loaded(&config, started_at);
         let silences = Arc::new(Silences::with_reporter(
             store.clone(),
@@ -120,13 +120,13 @@ impl App {
             runtime.shutdown_signal(),
             Instant::now(),
         ));
-        Ok(Self {
+        Self {
             filters: Default::default(),
             started_at,
             runtime,
             maintenance: Mutex::new(Some(maintenance)),
             publisher: Mutex::new(Some((stop_publisher, publisher))),
-        })
+        }
     }
 
     pub fn alerts(&self) -> &AlertStore {

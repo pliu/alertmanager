@@ -27,18 +27,15 @@ pub fn app_and_router(yaml: &str, team: &str, store: Arc<dyn StateStore>) -> (Ar
     fs::write(team_dir.join("alertmanager.yml"), team).unwrap();
     fs::write(&path, format!("teams_dir: teams\n{yaml}")).unwrap();
     let (queue, _events) = alertmanager::queue::in_memory(32.try_into().unwrap());
-    let app = Arc::new(
-        App::new(
-            path.clone(),
-            alertmanager::config::load(&path).unwrap(),
-            store,
-            Arc::new(TokioClock::new(now())),
-            "http://localhost:9093".parse().unwrap(),
-            Duration::from_secs(3600),
-            queue,
-        )
-        .unwrap(),
-    );
+    let app = Arc::new(App::new(
+        path.clone(),
+        alertmanager::config::load(&path).unwrap(),
+        store,
+        Arc::new(TokioClock::new(now())),
+        "http://localhost:9093".parse().unwrap(),
+        Duration::from_secs(3600),
+        queue,
+    ));
     // Keep the files available for reloads through this router.
     let router = server::routes(app.clone()).layer(axum::Extension(Arc::new((
         dir,

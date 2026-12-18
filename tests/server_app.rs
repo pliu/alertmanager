@@ -168,18 +168,15 @@ impl TestApp {
             Some(gate) => Arc::new(GatedStore { store, gate }),
             None => Arc::new(store),
         };
-        let app = Arc::new(
-            App::new(
-                config_file.clone(),
-                config,
-                store,
-                Arc::new(SystemClock),
-                Url::parse(EXTERNAL_URL).unwrap(),
-                Duration::from_secs(3600),
-                Arc::new(TestQueue { sender, gate }),
-            )
-            .unwrap(),
-        );
+        let app = Arc::new(App::new(
+            config_file.clone(),
+            config,
+            store,
+            Arc::new(SystemClock),
+            Url::parse(EXTERNAL_URL).unwrap(),
+            Duration::from_secs(3600),
+            Arc::new(TestQueue { sender, gate }),
+        ));
         Self {
             records,
             app,
@@ -654,8 +651,7 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(3600),
         queue,
-    )
-    .unwrap();
+    );
     let mut resolved = firing_alert("DatabaseDown");
     resolved.starts_at = now - TimeDelta::seconds(10);
     resolved.ends_at = now;
@@ -719,8 +715,7 @@ async fn no_dead_source_after_reload() {
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(3600),
         queue,
-    )
-    .unwrap();
+    );
     let mut alert = firing_alert("Source");
     alert.starts_at = now - TimeDelta::seconds(1);
     alert.ends_at = now;
@@ -817,8 +812,7 @@ route:
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(3600),
         queue,
-    )
-    .unwrap();
+    );
     let mut a = firing_alert("A");
     app.ingest(vec![a.clone()]).await.unwrap();
     sleep(Duration::from_secs(2)).await;
@@ -959,8 +953,7 @@ async fn pending_resolution_belongs_to_its_branch_across_refire_and_reload() {
             Url::parse(EXTERNAL_URL).unwrap(),
             Duration::from_secs(3600),
             queue,
-        )
-        .unwrap();
+        );
         let live = firing_alert("A");
         let mut ended = live.clone();
         ended.ends_at = now;
@@ -1028,8 +1021,7 @@ route:
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(retention),
         queue,
-    )
-    .unwrap();
+    );
     (app, events)
 }
 
@@ -1124,8 +1116,7 @@ async fn longer_intervals_renew_history_without_an_extra_publication() {
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(1),
         queue,
-    )
-    .unwrap();
+    );
     let mut a = firing_alert("A");
     app.ingest(vec![a.clone()]).await.unwrap();
     let event = events.recv().await.unwrap();

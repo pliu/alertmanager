@@ -267,18 +267,15 @@ time_intervals:
     fs::write(&config_file, yaml).unwrap();
     let clock = Arc::new(TestClock::default());
     let external_url = "http://localhost:9093".parse::<url::Url>().unwrap();
-    let app = Arc::new(
-        App::new(
-            config_file.clone(),
-            config::load(&config_file).unwrap(),
-            Arc::new(Store::in_memory()),
-            clock.clone(),
-            external_url.clone(),
-            RETENTION,
-            queue.clone(),
-        )
-        .unwrap(),
-    );
+    let app = Arc::new(App::new(
+        config_file.clone(),
+        config::load(&config_file).unwrap(),
+        Arc::new(Store::in_memory()),
+        clock.clone(),
+        external_url.clone(),
+        RETENTION,
+        queue.clone(),
+    ));
     let router = server::routes(app.clone());
     let initial = Scrape::get(&router).await;
     assert_initial_metrics(&initial);
@@ -536,18 +533,15 @@ async fn staged_alerts_are_indexed_once_across_teams() {
         .unwrap();
     }
     let (queue, _events) = alertmanager::queue::in_memory(32.try_into().unwrap());
-    let app = Arc::new(
-        App::new(
-            path.clone(),
-            config::load(&path).unwrap(),
-            Arc::new(Store::in_memory()),
-            Arc::new(TestClock::default()),
-            "http://localhost".parse().unwrap(),
-            RETENTION,
-            queue,
-        )
-        .unwrap(),
-    );
+    let app = Arc::new(App::new(
+        path.clone(),
+        config::load(&path).unwrap(),
+        Arc::new(Store::in_memory()),
+        Arc::new(TestClock::default()),
+        "http://localhost".parse().unwrap(),
+        RETENTION,
+        queue,
+    ));
     let staged = app.runtime.resources.build(config::load(&path).unwrap());
     app.runtime.begin_handoff(staged.clone()).await.unwrap();
     let router = server::routes(app.clone());
