@@ -92,20 +92,12 @@ impl App {
                 }
                 let pipeline = self.with_incoming_pipeline(Arc::clone).await;
                 let alerts = prepare(&pipeline.config, now);
-                let batch = pipeline.dispatcher.plan(alerts).await.map_err(|error| {
+                pipeline.dispatcher.plan(alerts).await.map_err(|error| {
                     tracing::error!(%error, "route evaluation failed");
                     IngestError::Routing
-                })?;
-                Ok((pipeline, batch))
+                })
             })
             .await;
-        let (pipeline, batch) = plan?;
-        let now = turn.now;
-        self.publish_batch(turn, || {
-            pipeline
-                .dispatcher
-                .store_and_publish(batch, now, |alert| self.alerts().put(alert, now))
-        })
-        .await
+        self.publish_batch(turn, plan?).await
     }
 }

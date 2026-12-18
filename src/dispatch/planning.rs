@@ -3,7 +3,7 @@ use super::{Router, Target};
 use crate::alerts::{Alert, Fingerprint, LabelSet};
 use chrono::{DateTime, Utc};
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 // Amortize thread handoff across many team evaluations. Cached alerts do no CEL work.
@@ -14,7 +14,7 @@ static MAX_JOBS: LazyLock<usize> = LazyLock::new(|| {
         .min(8)
 });
 
-pub(super) struct Matches {
+pub(crate) struct Matches {
     pub(super) targets: Vec<Target>,
     pub(super) receivers: Arc<[String]>,
 }
@@ -38,45 +38,26 @@ impl Matches {
 }
 
 /// Keep the matched routes attached to the alerts in input order.
-pub(crate) struct Batch<T>(pub(super) Vec<(T, Arc<Matches>)>);
+pub(crate) type Batch<T> = Vec<(T, Arc<Matches>)>;
 
 // Preserve input order, including multiple updates for one fingerprint.
 struct Lookups<T>(Vec<(T, Option<Arc<Matches>>)>);
 
 impl<T: Borrow<Alert>> Lookups<T> {
     fn finish(self, router: &Router, mut fresh: HashMap<Fingerprint, Arc<Matches>>) -> Batch<T> {
-        Batch(
-            self.0
-                .into_iter()
-                .map(|(alert, cached)| {
-                    let matches = cached.unwrap_or_else(|| {
-                        let labels = &alert.borrow().labels;
-                        fresh
-                            .entry(labels.fingerprint())
-                            .or_insert_with(|| Arc::new(Matches::new(router, labels)))
-                            .clone()
-                    });
-                    (alert, matches)
-                })
-                .collect(),
-        )
-    }
-}
-
-impl Batch<Alert> {
-    pub(super) fn store(self, mut put: impl FnMut(Alert) -> Arc<Alert>) -> Batch<Arc<Alert>> {
-        let mut latest = BTreeMap::new();
-        for (alert, matches) in self.0 {
-            let alert = put(alert);
-            latest.insert(alert.labels.fingerprint(), (alert, matches));
-        }
-        Batch(latest.into_values().collect())
-    }
-}
-
-impl Batch<Arc<Alert>> {
-    pub(super) fn alerts(&self) -> impl Iterator<Item = &Arc<Alert>> {
-        self.0.iter().map(|(alert, _)| alert)
+        self.0
+            .into_iter()
+            .map(|(alert, cached)| {
+                let matches = cached.unwrap_or_else(|| {
+                    let labels = &alert.borrow().labels;
+                    fresh
+                        .entry(labels.fingerprint())
+                        .or_insert_with(|| Arc::new(Matches::new(router, labels)))
+                        .clone()
+                });
+                (alert, matches)
+            })
+            .collect()
     }
 }
 
@@ -183,7 +164,7 @@ impl Planner {
 
     pub(super) fn cache_routes(&self, batch: &Batch<Arc<Alert>>, now: DateTime<Utc>) {
         let mut routes = self.routes.write().unwrap();
-        for (alert, matches) in &batch.0 {
+        for (alert, matches) in batch {
             // Ended members may carry a partial plan for this delivery only.
             if !alert.is_firing(now) {
                 continue;

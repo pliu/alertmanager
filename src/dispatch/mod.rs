@@ -6,7 +6,7 @@ mod scheduler;
 
 #[cfg(test)]
 use handoff::Deadlines;
-use planning::Batch;
+pub(crate) use planning::Batch;
 pub use prediction::{Prediction, RouteError, Target};
 
 use std::collections::BTreeMap;
@@ -128,15 +128,6 @@ impl Dispatcher {
         self.planner.plan(alerts).await
     }
 
-    pub(crate) fn store_and_publish(
-        &self,
-        batch: Batch<Alert>,
-        now: DateTime<Utc>,
-        put: impl FnMut(Alert) -> Arc<Alert>,
-    ) {
-        self.publish_at(batch.store(put), now);
-    }
-
     pub(crate) fn sources(&self) -> Snapshot {
         self.state.inhibitor.snapshot()
     }
@@ -165,12 +156,12 @@ impl Dispatcher {
         self.publish_at(batch, self.state.clock.now());
     }
 
-    fn publish_at(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
+    pub(crate) fn publish_at(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
         self.planner.cache_routes(&batch, now);
         let edits = self
             .state
             .inhibitor
-            .prepare(batch.alerts().map(|a| (a, a.is_firing(now))));
+            .prepare(batch.iter().map(|(a, _)| (a, a.is_firing(now))));
         let mut groups = self.state.groups();
         let running = match *self.mode.borrow() {
             DispatchMode::Stopping { .. } => return,
@@ -179,7 +170,7 @@ impl Dispatcher {
         };
         // Timer snapshots take this same lock. CEL evaluation stays outside it.
         self.state.inhibitor.apply(edits);
-        for (alert, matches) in batch.0 {
+        for (alert, matches) in batch {
             for target in &matches.targets {
                 let group = groups.entry(target.key.clone()).or_insert_with(|| {
                     let group = Group {

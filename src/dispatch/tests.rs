@@ -592,10 +592,10 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
     duplicate.revision = 514;
     inputs.push(duplicate);
     let batch = dispatcher.planner.plan(inputs).await.unwrap();
-    assert_eq!(batch.0.len(), 515);
-    assert!(Arc::ptr_eq(&batch.0[0].1, &seeded.0[0].1));
-    assert!(Arc::ptr_eq(&batch.0[2].1, &batch.0[514].1));
-    for (index, (alert, matches)) in batch.0.iter().enumerate() {
+    assert_eq!(batch.len(), 515);
+    assert!(Arc::ptr_eq(&batch[0].1, &seeded[0].1));
+    assert!(Arc::ptr_eq(&batch[2].1, &batch[514].1));
+    for (index, (alert, matches)) in batch.iter().enumerate() {
         assert_eq!(alert.revision, index as u64);
         if index % 2 == 0 {
             assert_eq!(matches.targets.len(), ids.len());
@@ -615,12 +615,10 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
     let (mut replacement, _, _) = scripted(route(30, 60), []);
     replacement.planner.router = dispatcher.planner.router.clone();
     let live: Vec<_> = batch
-        .0
         .iter()
         .map(|(alert, _)| Arc::new(alert.clone()))
         .collect();
     let expected: std::collections::BTreeSet<_> = batch
-        .0
         .iter()
         .flat_map(|(a, m)| {
             m.targets

@@ -140,7 +140,7 @@ impl Dispatcher {
             for alert in ended {
                 let target = Target::new(Arc::clone(route), &alert.labels);
                 if target.key == key {
-                    batch.0.push((
+                    batch.push((
                         alert,
                         Arc::new(Matches {
                             targets: vec![target],
@@ -158,8 +158,8 @@ impl Dispatcher {
         // AlertStore assigns strictly increasing revisions. Record the latest
         // revision this replacement could have inherited from the old pipeline.
         let inherited_through = batch
-            .alerts()
-            .map(|alert| alert.revision)
+            .iter()
+            .map(|(alert, _)| alert.revision)
             .max()
             .unwrap_or(0);
         self.mode

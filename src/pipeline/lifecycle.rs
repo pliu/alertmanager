@@ -4,7 +4,10 @@ use super::{
     ingestion::{Ingestion, Turn},
     log_config_error, log_config_warnings,
 };
+use crate::alerts::Alert;
 use crate::config::{self, Config};
+use crate::dispatch::Batch;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -61,14 +64,24 @@ impl App {
     // Holding Turn pins the generation until the entire batch is visible.
     pub(super) async fn publish_batch(
         &self,
-        _turn: Turn<'_>,
-        publish: impl FnOnce(),
+        turn: Turn<'_>,
+        batch: Batch<Alert>,
     ) -> Result<(), IngestError> {
-        let _publication = self.runtime.pipelines.write().await;
+        let pipelines = self.runtime.pipelines.write().await;
         if !self.is_ready() {
             return Err(IngestError::ShuttingDown);
         }
-        publish();
+        // Apply every update in input order. Only the final revision of
+        // each fingerprint should reach the dispatcher and inhibitor.
+        let mut latest = BTreeMap::new();
+        for (alert, routes) in batch {
+            let stored = self.alerts().put(alert, turn.now);
+            latest.insert(stored.labels.fingerprint(), (stored, routes));
+        }
+        pipelines
+            .incoming()
+            .dispatcher
+            .publish_at(latest.into_values().collect(), turn.now);
         Ok(())
     }
 
