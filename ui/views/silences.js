@@ -1,21 +1,10 @@
 import { html, useState } from "../vendor/htm-preact.js";
 import { requestApi, useApiResource } from "../api.js";
 import { SilenceForm } from "./silence-form.js";
-import { LocalTime } from "./status.js";
+import { newSilenceAddress, silenceAddress } from "../routes.js";
+import { LocalTime } from "../time.js";
 
 const states = { active: "Active", pending: "Pending", expired: "Expired" };
-
-export function newSilenceAddress({ team, selector, comment }) {
-  const query = new URLSearchParams();
-  if (team) query.set("team", team);
-  if (selector) query.set("selector", selector);
-  if (comment) query.set("comment", comment);
-  return query.size ? `#/silences/new?${query}` : "#/silences/new";
-}
-
-export function silenceAddress(id) {
-  return `#/silences/${encodeURIComponent(id)}`;
-}
 
 function SilenceCard({ silence, onEnd, detail = false }) {
   const { id, selector, comment, createdBy, startsAt, endsAt, status: { state } } = silence;

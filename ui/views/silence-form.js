@@ -1,8 +1,8 @@
 import { html, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
 import { requestApi } from "../api.js";
-import { calculateEnd, formatDuration, parseDuration } from "./duration.js";
-import { TeamSelect } from "./team-select.js";
-import { apiTime } from "./status.js";
+import { calculateEnd, formatDuration, parseDuration } from "../duration.js";
+import { TeamSelect } from "../components/team-select.js";
+import { apiTime } from "../time.js";
 
 const creatorKey = "alertmanager.silence.creator";
 

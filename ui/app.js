@@ -1,8 +1,9 @@
 import { html, render, useLayoutEffect, useState } from "./vendor/htm-preact.js";
-import { TeamSelect } from "./views/team-select.js";
+import { TeamSelect } from "./components/team-select.js";
 import { Alerts } from "./views/alerts.js";
 import { SilenceForm } from "./views/silence-form.js";
-import { Silence, Silences, silenceAddress } from "./views/silences.js";
+import { silenceAddress } from "./routes.js";
+import { Silence, Silences } from "./views/silences.js";
 import { Status } from "./views/status.js";
 
 function App() {

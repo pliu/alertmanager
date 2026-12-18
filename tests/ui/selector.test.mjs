@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { joinConditions, labelCondition, selectorForLabels } from "../../ui/views/selector.js";
+import { joinConditions, labelCondition, selectorForLabels } from "../../ui/selector.js";
 
 test("uses field access for CEL identifiers and indexing for other names", () => {
   assert.equal(labelCondition("_node2", "db"), 'labels._node2 == "db"');

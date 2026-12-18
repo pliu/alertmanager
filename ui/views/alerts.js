@@ -1,8 +1,8 @@
 import { html, useLayoutEffect, useState } from "../vendor/htm-preact.js";
 import { alertsPath, visibleGroups, useApiResource } from "../api.js";
-import { joinConditions, labelCondition, selectorForLabels } from "./selector.js";
-import { newSilenceAddress, silenceAddress } from "./silences.js";
-import { apiTime, LocalTime } from "./status.js";
+import { joinConditions, labelCondition, selectorForLabels } from "../selector.js";
+import { newSilenceAddress, silenceAddress } from "../routes.js";
+import { apiTime, LocalTime } from "../time.js";
 
 function Labels({ labels, onLabel }) {
   return html`

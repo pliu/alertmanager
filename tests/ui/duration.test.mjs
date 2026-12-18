@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { calculateEnd, formatDuration, parseDuration } from "../../ui/views/duration.js";
+import { calculateEnd, formatDuration, parseDuration } from "../../ui/duration.js";
 
 test("parses and formats configuration durations exactly", () => {
   const cases = [
