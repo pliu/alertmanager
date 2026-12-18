@@ -198,14 +198,19 @@ impl Dispatcher {
                 let group = self.group_for(&mut groups, target, running);
                 // A slow branch can still hold a pending resolution after
                 // AlertStore garbage collection forgot its revision.
-                if group
-                    .members
-                    .get(&alert.labels.fingerprint())
-                    .is_some_and(|old| alert.repeats_resolution(&old.alert, now))
+                let mut member = alert.clone();
+                if !member.is_firing(now)
+                    && let Some(old) = group.members.get(&member.labels.fingerprint())
                 {
-                    continue;
+                    if member.repeats_resolution(&old.alert, now) {
+                        continue;
+                    }
+                    let start = member.merged_start(&old.alert, now);
+                    if start != member.starts_at {
+                        Arc::make_mut(&mut member).starts_at = start;
+                    }
                 }
-                group.insert(alert.clone(), inherited);
+                group.insert(member, inherited);
                 if running
                     && let Some(wake) = &group.initial_wake
                     && group.overdue(&alert, now)

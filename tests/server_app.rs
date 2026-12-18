@@ -1203,3 +1203,29 @@ async fn old_resolution_after_newer_resolution() {
     assert_eq!(event.alerts[0].annotations["which"], "latest");
     app.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn corrected_resolution_after_cleanup_retains_the_group_start() {
+    let (app, mut events) = timed_app(3600, 0, 120, 1200);
+    let mut a = firing_alert("A");
+    let start = a.starts_at;
+    app.ingest(vec![a.clone()]).await.unwrap();
+    let event = events.recv().await.unwrap();
+    assert_eq!(event.status, alertmanager::queue::Status::Firing);
+    let fp = a.labels.fingerprint();
+    a.ends_at = app.now();
+    app.ingest(vec![a.clone()]).await.unwrap();
+    tokio::time::advance(Duration::from_secs(62)).await;
+    sleep(Duration::from_secs(1)).await;
+    assert!(app.alerts().get(fp).is_none());
+    a.starts_at = a.ends_at;
+    a.annotations.insert("info".into(), "corrected".into());
+    app.ingest(vec![a]).await.unwrap();
+    let resolution = events.recv().await.unwrap();
+    assert_eq!(resolution.alerts[0].annotations["info"], "corrected");
+    assert_eq!(
+        resolution.alerts[0].starts_at.timestamp_millis(),
+        start.timestamp_millis()
+    );
+    app.shutdown().await;
+}

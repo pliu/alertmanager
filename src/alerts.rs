@@ -32,6 +32,14 @@ impl Alert {
                 && self.generator_url == previous.generator_url)
     }
 
+    pub(crate) fn merged_start(&self, previous: &Self, now: DateTime<Utc>) -> DateTime<Utc> {
+        if previous.is_firing(now) || (!self.is_firing(now) && self.ends_at == previous.ends_at) {
+            self.starts_at.min(previous.starts_at)
+        } else {
+            self.starts_at
+        }
+    }
+
     pub fn is_firing(&self, now: DateTime<Utc>) -> bool {
         // A backwards clock step cannot undo a resolution that was already
         // explicit at registration. A new firing still creates a new revision.
@@ -64,12 +72,11 @@ impl AlertStore {
             {
                 return Arc::clone(existing);
             }
-            if existing.is_firing(now) || alert.ends_at == existing.ends_at {
-                alert.starts_at = alert.starts_at.min(existing.starts_at);
-            }
+            alert.starts_at = alert.merged_start(existing, now);
             // Keep the explicit deadline on ties so a subsequent refresh
             // without an end time cannot shorten it.
             if alert.is_firing(now)
+                && existing.is_firing(now)
                 && !existing.ends_at_defaulted
                 && existing.ends_at >= alert.ends_at
             {
@@ -231,14 +238,14 @@ mod tests {
     fn clock_rollback_cannot_revive_an_explicit_resolution() {
         let store = AlertStore::new();
         let ended = store.put(alert("A", -30, 0, false), now());
-        let earlier = now() - TimeDelta::seconds(1);
+        let earlier = now() - TimeDelta::seconds(20);
         assert!(!ended.is_firing(earlier));
         assert!(store.firing(earlier).is_empty());
-        assert!(
-            store
-                .put(alert("A", -1, 10, false), earlier)
-                .is_firing(earlier)
-        );
+        let fresh = store.put(alert("A", -20, -10, true), earlier);
+        assert!(fresh.is_firing(earlier));
+        assert_eq!(fresh.starts_at, earlier);
+        assert_eq!(fresh.ends_at, earlier + TimeDelta::seconds(10));
+        assert!(fresh.ends_at_defaulted);
     }
 
     #[test]
