@@ -30,7 +30,7 @@ An empty fragment opens `#/alerts`. An unknown one shows "Not found" with a link
 
 Plain HTML, CSS and JavaScript modules, with Preact and HTM from one file that is stored in the repository. There is no build step, and Node.js is not needed. The page loads nothing from other servers.
 
-Files: `index.html`, `style.css`, `app.js` (navigation), `api.js` (requests), `views/*.js`, `vendor/htm-preact.js`.
+`app.js` handles navigation and `api.js` handles requests. Pages live in `views/` and share the team picker in `components/team-select.js`. The modules `routes.js`, `time.js`, `duration.js` and `selector.js` provide links, timestamp display, duration arithmetic and selector construction.
 
 ### Team selection
 
@@ -38,7 +38,7 @@ Alerts and Status share a team selector in the header. The selection travels in 
 
 The Routing node picker uses `GET /api/v2/routes` with the selected team. All nodes shows groups from the whole team and is restored whenever the team changes. A single node shows only direct groups, excluding descendants. The URL stores the qualified node name. All teams shows qualified names in the picker to distinguish identically named nodes.
 
-A team selection limits the alert groups and their totals to that routing tree. Status shows the effective tree, each node’s receiver map and referenced time intervals. All teams lists applied, retained, skipped and removed teams. A rejected reload shows a separate warning above the active configuration. The latest errors replace older diagnostics on screen. A filtered view links to the full error list. The next accepted reload clears the warning. If the selected team returns HTTP 404, Status clears its cached configuration. A transient refresh failure leaves the last known configuration visible with a stale label. Silences remain global.
+A team selection limits the alert groups and their totals to that routing tree. Status shows the effective tree, each node’s receiver map and referenced time intervals. All teams lists applied, retained, skipped and removed teams. A rejected reload shows a separate warning above the active configuration. The latest errors replace older diagnostics on screen. A filtered view links to the full error list. The next accepted reload clears the warning. If the selected team returns HTTP 404, Status clears its cached configuration. A transient refresh failure leaves the last known configuration visible with a stale label.
 
 ### Alerts
 

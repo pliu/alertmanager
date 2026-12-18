@@ -4,6 +4,8 @@
 
 Creates, changes and ends silences, and finds the silences that apply to an alert.
 
+The HTTP handler sends creates and edits through `App::set_silence`. Creation requires an owner in the incoming configuration or the shared fallback. An edit keeps the original owner even if its team directory has since been removed. The silence index and store work independently of configuration discovery.
+
 ## Interface
 
 ```rust

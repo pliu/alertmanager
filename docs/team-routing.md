@@ -1,6 +1,6 @@
 # Team-owned alert routing
 
-**Configuration guide** · [Implementation tasks](team-routing-tasks.md) · [Current architecture](overview.md)
+**Configuration guide** · [Current architecture](architecture.md)
 
 Teams own their routing trees and node receiver maps. Operators own the general configuration. Prometheus posts each alert once. Every team evaluates the same labels independently. A single general fallback handles alerts that match no team.
 

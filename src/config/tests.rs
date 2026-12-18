@@ -49,7 +49,7 @@ fn load_example(directory: &Path, markdown: &str) -> Config {
 fn loads_both_approved_examples() {
     let overview = load_example(
         tempdir().unwrap().path(),
-        include_str!("../../docs/architecture/alertmanager-in-rust/overview.md"),
+        include_str!("../../docs/architecture.md"),
     );
     assert_eq!(
         overview.teams.values().next().unwrap().root.routes[0].receivers["slack"],
@@ -64,7 +64,7 @@ fn loads_both_approved_examples() {
     let directory = tempdir().unwrap();
     let config = load_example(
         directory.path(),
-        include_str!("../../docs/architecture/alertmanager-in-rust/modules/config.md"),
+        include_str!("../../docs/modules/config.md"),
     );
     let mut effective = yaml::GENERAL.read(&config.to_redacted_yaml()).unwrap();
     let teams = effective.as_mapping_mut().unwrap().remove("teams").unwrap();

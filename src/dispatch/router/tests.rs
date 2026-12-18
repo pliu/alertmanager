@@ -251,7 +251,7 @@ route:
 fn every_team_gets_an_independent_tree_and_one_global_fallback() {
     let tmp = tempfile::tempdir().unwrap();
     let main = tmp.path().join("alertmanager.yml");
-    let docs = include_str!("../../../docs/architecture/alertmanager-in-rust/team-routing.md")
+    let docs = include_str!("../../../docs/team-routing.md")
         .split("```yaml\n")
         .skip(1)
         .map(|s| s.split_once("```").unwrap().0)

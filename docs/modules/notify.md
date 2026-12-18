@@ -16,7 +16,7 @@ A receiver map edit preserves the group’s publication history and schedule. Ev
 
 ## Publishing interface
 
-`App::new` takes a validated configuration and an `Arc<dyn NotificationQueue>` and returns the application directly. One publisher drains the outbox independently of configuration generations. The immutable event contract lives in `src/notification.rs`. The publisher in `src/publisher.rs` depends on the outbox and the queue. The queue interface lives in `src/queue` and has one asynchronous operation.
+`App::new` takes a validated configuration and an `Arc<dyn NotificationQueue>` and returns the application directly. One publisher drains the outbox independently of configuration generations. The notifier builds each immutable event in `src/notify/snapshot.rs` using the contract in `src/notification_event.rs`. The publisher in `src/publisher.rs` depends on the outbox and the queue. The queue interface lives in `src/queue.rs` and has one asynchronous operation.
 
 ```rust
 async fn publish(&self, event: Arc<Notification>) -> Result<(), PublishError>;

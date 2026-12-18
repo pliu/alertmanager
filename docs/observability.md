@@ -12,13 +12,13 @@ Start with an alert's labels, the approximate arrival time and the deployment th
 | Did the queue accept a publication? | Check the acknowledgement counter and match the queue event by `id`, `groupKey` and fingerprints | A counter alone cannot identify a particular group. |
 | Did the destination receive the event? | Correlate the event ID with consumer logs and final receipt | Alertmanager stops at queue acknowledgement. External modules must report delivery. |
 
-Use `GET /api/v2/status` to check `config.teams` and `config.rejectedReloadErrors`. For each result in the dry-run response, compare its `fingerprint` and each `groupKey` with the live members. Check `selectorErrors` even if the fallback matched. For example, two critical checkout alerts with different instances and the same alert name and cluster should appear together on three routes in the [example configuration](../../../examples/alertmanager.yml). Changing the cluster should split each of those groups. Two routes specify `#incidents` and produce independent queue events.
+Use `GET /api/v2/status` to check `config.teams` and `config.rejectedReloadErrors`. For each result in the dry-run response, compare its `fingerprint` and each `groupKey` with the live members. Check `selectorErrors` even if the fallback matched. For example, two critical checkout alerts with different instances and the same alert name and cluster should appear together on three routes in the [example configuration](../examples/alertmanager.yml). Changing the cluster should split each of those groups. Two routes specify `#incidents` and produce independent queue events.
 
 Allow for `group_wait` on new groups, `group_interval` on existing groups and `repeat_interval` on unchanged firing sets. A group can flush without sending anything. Its members might be suppressed, already reported or resolved before the first flush.
 
 ### Current signals
 
-Scrape `GET /metrics`. See the [metric definitions](modules/server.md#metrics) and the [implementation](../../../src/metrics.rs).
+Scrape `GET /metrics`. See the [metric definitions](modules/server.md#metrics) and the [implementation](../src/metrics/mod.rs).
 
 | Signal | Interpretation |
 |---|---|

@@ -4,6 +4,8 @@
 
 Validates the general file and team trees and produces an immutable `Config` with compiled selectors. The router and active groups share these nodes. Nodes own their time-window checks. Reload retains the last valid declaration for an invalid team and recompiles it against the new general defaults and named intervals.
 
+`config/load.rs` assembles the general file and selects team versions for startup and reload. `config/teams.rs` compiles each team and rebinds retained declarations to new defaults. Shared team identity and ownership types live in `src/team.rs`.
+
 ## Interface
 
 ```rust

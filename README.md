@@ -40,7 +40,7 @@ target/release/alertmanager --config-file examples/alertmanager.yml \
 
 A group commits its notification and deduplication history together in a redb **transactional outbox**. A process-wide publisher sends pending events in order per `groupKey`. If publication fails, it retries the same snapshot and UUID with backoff. It removes the event only after queue acknowledgement. A restart resumes pending work even if the route has since been removed.
 
-Delivery to the queue is **at least once** after the local commit, assuming the data directory survives and the queue eventually accepts the event. Consumers should deduplicate by `id`. The built-in development queue acknowledges admission to memory and holds up to 1,024 events by default. A crash can still lose an accepted event before it reaches stdout. Kafka is a future backend. See the [queue contract](docs/architecture/alertmanager-in-rust/modules/notify.md) for details.
+Delivery to the queue is **at least once** after the local commit, assuming the data directory survives and the queue eventually accepts the event. Consumers should deduplicate by `id`. The built-in development queue acknowledges admission to memory and holds up to 1,024 events by default. A crash can still lose an accepted event before it reaches stdout. Kafka is a future backend. See the [queue contract](docs/modules/notify.md) for details.
 
 ## Team configuration
 
@@ -75,7 +75,7 @@ target/release/amtool config routes test --config-file examples/alertmanager.yml
 target/release/amtool config routes test --config-file examples/alertmanager.yml service=search severity=warning
 ```
 
-The offline command shows matching nodes, receivers, grouping labels, group keys and route IDs. Use `--output json` to compare a local prediction with the [dry-run API](docs/architecture/alertmanager-in-rust/modules/api.md#previewing-alerts). For example, this command tests the same labels as the HTTP request below.
+The offline command shows matching nodes, receivers, grouping labels, group keys and route IDs. Use `--output json` to compare a local prediction with the [dry-run API](docs/modules/api.md#previewing-alerts). For example, this command tests the same labels as the HTTP request below.
 
 ```sh
 target/release/amtool --output json config routes test --config-file examples/alertmanager.yml \
@@ -94,7 +94,7 @@ curl -sS -H 'Content-Type: application/json' \
 
 The response is an array of previews in input order. With the example configuration, this alert matches `payments/checkout`, `payments/critical-checkout` and `platform/critical`. The last two groups both specify `#incidents` and have different `groupKey` values. Compare keys across results to check whether alerts would group together. Check `selectorErrors` for routes that failed to evaluate.
 
-A preview uses the configuration currently receiving alerts. It creates no alerts or groups and sends no notifications. See the [API contract](docs/architecture/alertmanager-in-rust/modules/api.md#previewing-alerts) for the response and [observability guide](docs/architecture/alertmanager-in-rust/observability.md) for delivery checks and proposed audit tooling.
+A preview uses the configuration currently receiving alerts. It creates no alerts or groups and sends no notifications. See the [API contract](docs/modules/api.md#previewing-alerts) for the response and [observability guide](docs/observability.md) for delivery checks and proposed audit tooling.
 
 ### Team silences
 
@@ -113,7 +113,7 @@ The owner comes from routing, independently of any `team` label on the alert. Th
 1. Keep the old binary and configuration for rollback. Put grouping defaults and the fallback in the general `route`. Move its child branches into team files under `route.routes`. Review any former sibling stopping rules across teams, since `continue` only affects siblings in the same tree.
 2. Replace named receiver references with a `receivers` map on each node that needs destinations, including any child that previously inherited them. Move credentials to external consumers.
 3. Validate the full directory with `amtool check-config` and probe representative labels. Deploy the binary and complete tree together. Changing route IDs can trigger repeat notifications for active incidents. To roll back the switch, restore the prior binary and files together. Rollback can also repeat notifications.
-4. For subsequent edits, publish all files before reload. A partial reload can retain a broken team's prior declaration in memory. Repair the files and validate again before restarting. See the [routing and recovery guide](docs/architecture/alertmanager-in-rust/team-routing.md) for removal and shared dependency rules.
+4. For subsequent edits, publish all files before reload. A partial reload can retain a broken team's prior declaration in memory. Repair the files and validate again before restarting. See the [routing and recovery guide](docs/team-routing.md) for removal and shared dependency rules.
 
 ## Operations
 
@@ -127,7 +127,7 @@ The owner comes from routing, independently of any `team` label on the alert. Th
 - Each event includes all eligible alerts in the group. Queue capacity counts events, so monitor the size of large groups separately.
 - Silences, notification history and pending events live in `data/state.redb`. When writing notification history, the server uses the greater of `--retention` and twice the longer of `group_interval` and `repeat_interval`. A group that still observes a known firing renews history when needed to cover its next check without resetting the repeat timer. Expired history stops affecting delivery decisions at its deadline, even before the next disk cleanup. Use one process per data directory. To back up, stop the server and copy the file along with the configuration and referenced files. To recover, preserve the failed directory, restore a known good copy into a fresh directory and start the server with that `--data-dir`. Upstream snapshots use a different format.
 - HTTP 200 from `POST /api/v2/alerts` confirms acceptance in memory. A crash can lose alerts before the outbox commit, including those received during reload. Follow the [Alertmanager client guidance](https://github.com/prometheus/alertmanager/blob/main/docs/alerts_api.md#expectations-from-clients) by refreshing firing alerts regularly and resending resolutions for up to five minutes.
-- See the [metrics guide](docs/architecture/alertmanager-in-rust/observability.md#current-signals) for rejected batches, group sizes, flush outcomes, queue retries and reload timing. [Update existing dashboards](docs/architecture/alertmanager-in-rust/observability.md#updating-dashboards) for the removed queue integration label and the new failure counter.
+- See the [metrics guide](docs/observability.md#current-signals) for rejected batches, group sizes, flush outcomes, queue retries and reload timing. [Update existing dashboards](docs/observability.md#updating-dashboards) for the removed queue integration label and the new failure counter.
 - Pending entries never expire. Monitor `alertmanager_outbox_pending`, `alertmanager_outbox_oldest_age_seconds`, `alertmanager_group_flushes_total{outcome="failed"}` and free disk space. A full disk can prevent new commits. Protect the data directory because it now holds complete notification payloads.
 - The server requires `state.redb` format 4. It rejects other versions without migrating or replacing them. A new data directory starts with no silences, queued events or notification history. Active alerts may notify again and resolutions for earlier firings may be skipped.
 - Publication history is per `groupKey`. Editing the map leaves the timer and history intact. The next scheduled publication uses the new map, even if it is a resolution. Previously accepted events keep their original map. Resolutions qualify only for firings previously committed to the outbox. Removing and reusing a route can resume deduplication until history expires.
@@ -150,7 +150,7 @@ npm install --prefix "$browser" --no-save playwright@1.62.1
 NODE_PATH="$browser/node_modules" node scripts/ui_check.cjs
 ```
 
-See the [architecture overview](docs/architecture/alertmanager-in-rust/overview.md) for module contracts and [upstream comparisons and benchmarks](docs/architecture/alertmanager-in-rust/overview.md#upstream-comparison-and-performance-benchmarks) for the local notification workload.
+See the [architecture overview](docs/architecture.md) for module contracts and [upstream comparisons and benchmarks](docs/architecture.md#upstream-comparison-and-performance-benchmarks) for the local notification workload.
 
 [Local benchmark results](docs/benchmarks.md) include all six paired runs at each workload size and the measurement limits.
 

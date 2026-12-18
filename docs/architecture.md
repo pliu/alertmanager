@@ -37,7 +37,7 @@ route:
 | Alert ingestion compatible with Prometheus (`POST /api/v2/alerts`) | Label matchers in any form; they are rejected with an explanation |
 | Routing tree, grouping, repeat and resolved notifications | Direct delivery to integrations |
 | Silences, inhibition, mute and active time intervals | Custom templates and a durable broker |
-| Silences and notification log kept across restarts | Clustering, though the store is ready for it |
+| Silences and notification log kept across restarts | Clustering and state replication |
 | HTTP API, `amtool` command-line tool, web UI | Authentication and TLS on the server; use a reverse proxy |
 
 Clients that read or write silences or pass filters in matcher form do not work with this version. That includes the original `amtool`, the original UI and Grafana's silence editor. Prometheus only posts alerts, so it works unchanged.
@@ -49,21 +49,27 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 | Module | Purpose |
 |---|---|
 | [selector](modules/selector.md) | Compiles and evaluates CEL expressions over labels |
-| [alerts](modules/alerts.md) | Alert and label types, fingerprints, in-memory alert store |
+| [labels](modules/alerts.md) | Canonical labels, fingerprints and CEL label maps |
+| [alerts](modules/alerts.md) | Alert revisions and the in-memory alert store |
+| [team](../src/team.rs) | Team IDs, fallback ownership and team filters |
 | [config](modules/config.md) | Loads general and team files and compiles the routing trees and time intervals |
 | [store](modules/store.md) | Persists silences, notification history and the local outbox |
 | [silences](modules/silences.md) | Silence lifecycle and matching |
 | [inhibition](modules/inhibition.md) | Decides whether one alert mutes another |
+| [suppression](../src/suppression.rs) | Combines team silences with global inhibition |
 | [dispatch](modules/dispatch.md) | Routing tree, alert groups and their timers |
 | [notify](modules/notify.md) | Muting, deduplication and atomic notification commits |
-| [notification](modules/notify.md#publishing-interface) | Immutable event shared by the notifier, store and queue |
+| [notification_event](modules/notify.md#publishing-interface) | Immutable event shared by the notifier, store and queue |
 | [publisher](modules/notify.md#publishing-interface) | Reads pending events, publishes to the queue and records acknowledgements or retries |
 | [queue](modules/notify.md#publishing-interface) | Queue interface and bounded in-memory channel |
 | [pipeline](modules/server.md#ingestion) | Coordinates ingestion, consistent snapshots, maintenance and configuration changes |
 | [api](modules/api.md) | HTTP API |
 | [ui](modules/ui.md) | Web UI, static files in `ui/` embedded in the server binary |
 | [cli](modules/cli.md) | The `amtool` binary, `src/bin/amtool/main.rs` |
-| [server](modules/server.md) | The `alertmanager` binary: startup, reload, shutdown, metrics |
+| [server](modules/server.md) | HTTP endpoints for readiness, reload and metrics |
+| [metrics](modules/server.md#metrics) | Prometheus registry, publication counters and snapshot encoding |
+| [selector_diagnostics](../src/selector_diagnostics.rs) | Counts and rate-limits reports of CEL evaluation errors |
+| [alertmanager](../src/bin/alertmanager.rs) | Server startup, signals and shutdown |
 
 Main dependencies:
 
@@ -87,7 +93,8 @@ flowchart LR
   CLI[cli] --> API
   API --> R[pipeline]
   R --> A[alerts]
-  API --> S[silences]
+  API -->|read or expire| S[silences]
+  R -->|create or edit| S
   R --> D[dispatch]
   D --> N[notify]
   N --> M[suppression]
@@ -111,17 +118,23 @@ flowchart LR
 sequenceDiagram
   participant P as Prometheus
   participant A as api
+  participant R as pipeline
   participant D as dispatch
   participant N as notify
   participant S as redb
   participant B as Publisher
   participant W as Queue
   P->>A: POST /api/v2/alerts
-  A->>D: insert into matching groups
+  A->>R: submit batch
+  R->>D: plan matching groups
+  D-->>R: ordered targets
+  R->>R: merge alert revisions in submission order
+  R->>D: publish group and inhibition updates
+  R-->>A: accepted
   A-->>P: 200
   Note over D: wait group_wait unless a firing member is already older
   D->>N: flush group
-  N->>N: drop muted, compare with log
+  N->>N: evaluate suppression and compare with history
   N->>S: commit snapshot and history together
   S-->>N: committed
   N-->>D: ok, drop resolved alerts
@@ -172,7 +185,7 @@ Silences, notification history and outbox entries belong to one data directory. 
 
 See [observability and delivery audits](observability.md) for live routing previews, the current metrics and the proposed lifecycle events and end-to-end checks.
 
-Each module has unit tests for the rules and edge cases in its document. End-to-end tests start the real server on a free port with a temporary data folder and a reader for the queue output, and cover:
+Pipeline tests in `src/pipeline/tests.rs` exercise private scheduling and reload controls. Integration tests use `tests/support/http.rs` for in-process requests and `tests/support/harness.rs` and `tests/support/process.rs` for real processes. End-to-end tests start the real server on a free port with a temporary data folder and a reader for the queue output, and cover:
 
 - firing, grouping, repeat and resolved notifications
 - silencing through the API, and inhibition

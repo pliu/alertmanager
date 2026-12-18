@@ -70,7 +70,7 @@ Import `App`, `Pipeline`, `IngestError` and `ReloadError` from `alertmanager::pi
 
 ### Ingestion
 
-`pipeline/lifecycle.rs` owns the active and staged pipelines. Its lifecycle lock serializes reload and shutdown. `pipeline/maintenance.rs` runs periodic cleanup through dispatch’s index cleanup operation. `pipeline/ingestion.rs` registers requests in FIFO order. Each request pins the incoming pipeline with a shared generation lock and records the batch time before releasing registration. Timestamp defaults, firing and resolved counters, and merges all use this time. Registration ends as soon as the request has queued for publication. Up to eight batches can prepare routing plans concurrently, including batches waiting to publish. A later batch can finish evaluating its selectors first, but it must wait its turn to publish. Cancelling a request releases its place.
+`pipeline/lifecycle.rs` owns the active and staged pipelines. Its lifecycle lock serializes reload and shutdown. `pipeline/maintenance.rs` runs periodic cleanup through dispatch’s index cleanup operation. `pipeline/ingestion.rs` registers requests in FIFO order, merges alert revisions and publishes the latest revision of each fingerprint to dispatch. Each request pins the incoming pipeline with a shared generation lock and records the batch time before releasing registration. Timestamp defaults, firing and resolved counters, and merges all use this time. Registration ends as soon as the request has queued for publication. Up to eight batches can prepare routing plans concurrently, including batches waiting to publish. A later batch can finish evaluating its selectors first, but it must wait its turn to publish. Cancelling a request releases its place.
 
 Ingestion does not read notification history or wait for store transactions. The publication lock keeps snapshots consistent while the pipeline stores the latest revision per fingerprint, observes inhibition sources, updates the route cache and dispatches the batch.
 
@@ -126,6 +126,8 @@ On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts 
 Logs go to standard error. A selector error at runtime is logged as a warning with the kind and the route ID, silence ID or rule name, at most once per minute for each of them.
 
 ### Metrics
+
+`pipeline/snapshot.rs` takes the team roster, alert matches, inhibition sources and group count from the incoming pipeline. During a reload, this is the staged replacement even while old flushes drain. Alert suppression and silence counts use the same silence snapshot and timestamp. The overall silence counts include removed teams until retention expires. Only configured teams and the shared fallback have per-team gauges. Queue statistics and cumulative counters advance independently.
 
 Each `App` owns its registry and selector diagnostics. Reloads reuse both. See [auditing alert grouping and delivery](../observability.md#current-signals) for counting rules, examples and dashboard migration.
 

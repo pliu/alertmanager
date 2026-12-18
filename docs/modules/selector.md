@@ -4,6 +4,8 @@
 
 Compiles CEL source text into a checked selector and evaluates it against label sets. The only other code using `cel` is the private map adapter in `labels`. It knows nothing about routes, silences or HTTP.
 
+The public selector and compilation cache live in `selector/mod.rs`. Both single and pair selectors use `compiler.rs` for parsing, validation and rewriting, and `environment.rs` for CEL functions, regex caching and execution budgets. `pair.rs` handles the source and target bindings and join optimizations.
+
 ## Interface
 
 ```rust
