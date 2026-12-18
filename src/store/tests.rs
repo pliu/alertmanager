@@ -13,6 +13,7 @@ const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
 
 fn silence(id: u128, comment: &str, updated_at: DateTime<Utc>) -> Silence {
     Silence {
+        team: crate::config::Scope::Shared,
         id: Uuid::from_u128(id),
         selector: "true".into(),
         starts_at: NOW,
@@ -455,6 +456,7 @@ async fn edits_after_ambiguous_expiry_reject_the_stale_silence() {
             Duration::from_secs(3600),
         );
         let mut draft = SilenceInput {
+            team: crate::config::Scope::Shared,
             id: None,
             selector: "labels.env == 'prod'".into(),
             starts_at: Some(NOW),
@@ -495,6 +497,7 @@ async fn expire_recovers_an_ambiguous_extension_before_checking_the_end_time() {
         Duration::from_secs(7200),
     );
     let mut draft = SilenceInput {
+        team: crate::config::Scope::Shared,
         id: None,
         selector: "labels.env == 'prod'".into(),
         starts_at: Some(NOW),

@@ -23,6 +23,7 @@ use crate::time::{rfc3339_millis, truncate_to_millis};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Silence {
+    pub team: crate::config::Scope,
     pub id: Uuid,
     pub selector: String,
     #[serde(with = "rfc3339_millis")]

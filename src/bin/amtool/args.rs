@@ -90,8 +90,10 @@ pub(super) enum Silence {
         quiet: bool,
     },
     #[command(after_help = r#"Example:
-  amtool silence add 'labels.cluster == "a" && labels.severity != "critical"' --comment "Upgrade" --duration 2h"#)]
+  amtool silence add --team payments 'labels.cluster == "a" && labels.severity != "critical"' --comment "Upgrade" --duration 2h"#)]
     Add {
+        #[arg(long)]
+        team: alertmanager::config::Scope,
         selector: String,
         #[arg(long, value_name = "TEXT")]
         comment: String,

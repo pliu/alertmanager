@@ -274,14 +274,15 @@ impl Config {
     pub(crate) fn visit_routes(
         &self,
         filter: &TeamFilter,
-        mut visit: impl FnMut(Scope<'_>, &RouteConfig),
+        mut visit: impl FnMut(Scope, &RouteConfig),
     ) {
         if filter.matches(None) {
             visit(Scope::Shared, &self.route);
         }
         for (id, team) in &self.teams {
             if filter.matches(Some(id)) {
-                team.root.visit(&mut |route| visit(Scope::Team(id), route));
+                team.root
+                    .visit(&mut |route| visit(Scope::Team(id.clone()), route));
             }
         }
     }

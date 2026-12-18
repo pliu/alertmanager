@@ -67,6 +67,7 @@ pub(super) async fn run(
             }
         }
         Silence::Add {
+            team,
             selector,
             comment,
             duration,
@@ -90,6 +91,7 @@ pub(super) async fn run(
             };
             let result = api
                 .post_silence(SilenceRequest {
+                    team,
                     id: None,
                     expected_updated_at: None,
                     selector,
@@ -138,6 +140,7 @@ pub(super) async fn run(
             let comment = comment.unwrap_or(silence.comment);
             let result = api
                 .post_silence(SilenceRequest {
+                    team: silence.team,
                     id: Some(id.clone()),
                     expected_updated_at: Some(silence.updated_at),
                     selector: silence.selector,

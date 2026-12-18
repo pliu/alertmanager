@@ -53,7 +53,7 @@ async fn silence(server: &Harness) -> String {
         server.post(SILENCES).json(&json!({
             "selector": "labels.instance == 'muted'",
             "endsAt": (Utc::now() + TimeDelta::minutes(5)).to_rfc3339(),
-            "createdBy": "end-to-end test",
+            "team": "test", "createdBy": "end-to-end test",
             "comment": "suppress one instance"
         })),
         StatusCode::OK,

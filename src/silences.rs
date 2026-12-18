@@ -36,6 +36,7 @@ struct Inner {
 
 #[derive(Debug, Clone)]
 pub struct SilenceInput {
+    pub team: crate::config::Scope,
     pub id: Option<Uuid>,
     pub selector: String,
     pub starts_at: Option<DateTime<Utc>>,
@@ -275,12 +276,13 @@ impl Inner {
                 if old.ends_at <= now || expected.is_some_and(|t| t != old.updated_at) {
                     return Err(SilenceError::Conflict);
                 }
-                if old.selector != input.selector
+                if old.team != input.team
+                    || old.selector != input.selector
                     || start.is_some_and(|t| t != old.starts_at)
                     || old.created_by != input.created_by
                 {
                     return Err(SilenceError::Invalid(
-                        "only endsAt and comment can change. Create a new silence to change selector, startsAt or createdBy".into()
+                        "only endsAt and comment can change. Create a new silence to change team, selector, startsAt or createdBy".into()
                     ));
                 }
                 (old.id, old.starts_at)
@@ -310,6 +312,7 @@ impl Inner {
         }
 
         let new = Silence {
+            team: input.team,
             id,
             selector: input.selector,
             starts_at,

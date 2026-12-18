@@ -32,6 +32,7 @@ impl SilenceRequest<Timestamp> {
             .map_err(|error| ApiError::bad_request(format!("invalid silence: {error}")))?;
         Ok((
             SilenceInput {
+                team: input.team,
                 id: input
                     .id
                     .as_deref()
@@ -55,6 +56,12 @@ pub(super) async fn set(
 ) -> Result<Json<SilenceResult>, ApiError> {
     let body = read_json_body(request).await?;
     let (input, expected) = SilenceRequest::parse(&body)?;
+    if input.id.is_none()
+        && let crate::config::Scope::Team(id) = &input.team
+        && !app.incoming_config().await.teams.contains_key(id)
+    {
+        return Err(ApiError::bad_request(format!("team: unknown team {id}")));
+    }
     let id = app
         .silences()
         .set_if_current(input, expected)
@@ -138,6 +145,7 @@ enum ListOrder {
 
 fn silence_view(silence: &Silence, now: DateTime<Utc>) -> SilenceView {
     SilenceView {
+        team: silence.team.clone(),
         id: silence.id.to_string(),
         selector: silence.selector.clone(),
         starts_at: rfc3339_millis::format(&silence.starts_at),

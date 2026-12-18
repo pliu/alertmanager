@@ -27,6 +27,7 @@ fn setup() -> (Arc<Store>, Arc<TokioClock>, Silences) {
 
 fn input() -> SilenceInput {
     SilenceInput {
+        team: crate::config::Scope::Shared,
         id: None,
         selector: r#"labels.env == "prod""#.into(),
         starts_at: None,

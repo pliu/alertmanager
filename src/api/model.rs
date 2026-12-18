@@ -32,6 +32,7 @@ pub struct AlertRequest<T> {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SilenceRequest<T> {
+    pub team: crate::config::Scope,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -139,6 +140,7 @@ pub struct SilenceStatus {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SilenceView {
+    pub team: crate::config::Scope,
     pub id: String,
     pub selector: String,
     pub starts_at: String,

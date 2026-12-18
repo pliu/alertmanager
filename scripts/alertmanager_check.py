@@ -309,7 +309,7 @@ def scenario(binary, upstream, end):
         matcher = (
             {"matchers": [{"name": "instance", "value": "silenced",
                            "isRegex": False, "isEqual": True}]}
-            if upstream else {"selector": 'labels.instance == "silenced"'}
+            if upstream else {"team": "t0", "selector": 'labels.instance == "silenced"'}
         )
         silence = {**matcher, "startsAt": timestamp(-5), "endsAt": end,
                    "createdBy": "compatibility test", "comment": "mute one alert"}

@@ -58,6 +58,7 @@ async fn delete(router: &Router, path: &str) -> Response {
 
 fn input(ends_at: &str) -> Value {
     json!({
+        "team": "data",
         "selector": SELECTOR,
         "endsAt": ends_at,
         "createdBy": "sam",
@@ -79,6 +80,7 @@ async fn set(router: &Router, body: &Value) -> Uuid {
 fn returned(id: Uuid, body: &Value, starts_at: &str, updated_at: &str, state: &str) -> Value {
     json!({
         "id": id,
+        "team": body["team"],
         "selector": body["selector"],
         "startsAt": starts_at,
         "endsAt": body["endsAt"],
@@ -117,6 +119,7 @@ async fn edits_preserve_identity_and_cannot_revive_an_expired_silence() {
     for (field, value) in [
         ("selector", r#"labels.cluster == "b""#),
         ("startsAt", END),
+        ("team", "shared"),
         ("createdBy", "another"),
     ] {
         let mut invalid = body.clone();
@@ -187,6 +190,7 @@ async fn lists_two_silences_in_each_state_in_order_and_applies_state_filters() {
                 .commit_silence(
                     None,
                     Silence {
+                        team: "data".parse().unwrap(),
                         id,
                         selector: SELECTOR.into(),
                         starts_at: start.parse().unwrap(),
@@ -259,7 +263,8 @@ async fn rejects_invalid_silence_requests_with_specific_messages() {
             json!({"selector": SELECTOR, "annotation": "typo"}),
             "annotation",
         ),
-        (json!({"selector": SELECTOR}), "endsAt"),
+        (json!({"selector": SELECTOR}), "team"),
+        (json!({"team": "data","selector": SELECTOR}), "endsAt"),
         (json!({"startsAt": "yesterday"}), "startsAt"),
     ];
     for (body, field) in invalid {
@@ -273,6 +278,7 @@ async fn rejects_invalid_silence_requests_with_specific_messages() {
     }
 
     for (field, value, reason) in [
+        ("team", "unknown", "team: unknown team"),
         ("id", "invalid", "id: expected a UUID"),
         ("selector", "labels.cluster ==", "selector: line "),
         (

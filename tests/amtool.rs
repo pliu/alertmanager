@@ -143,6 +143,8 @@ async fn adds_and_queries_alerts_and_reports_status_and_config() {
             &[
                 "silence",
                 "add",
+                "--team",
+                "data",
                 r#"labels.severity != "critical" && labels.team == "db""#,
                 "--comment",
                 "Maintenance",
@@ -229,6 +231,8 @@ async fn manages_silences_and_expires_all_ids_from_quiet_query() {
                 &url,
                 "silence",
                 "add",
+                "--team",
+                "data",
                 r#"labels.team == "db""#,
                 "--comment",
                 "Active",
@@ -247,6 +251,8 @@ async fn manages_silences_and_expires_all_ids_from_quiet_query() {
             &[
                 "silence",
                 "add",
+                "--team",
+                "data",
                 r#"labels.team == "ops""#,
                 "--comment",
                 "Pending",
@@ -272,6 +278,8 @@ async fn manages_silences_and_expires_all_ids_from_quiet_query() {
                 &url,
                 "silence",
                 "add",
+                "--team",
+                "data",
                 r#"labels.team == "web""#,
                 "--comment",
                 "Other",
@@ -644,7 +652,7 @@ fn reports_usage_errors_and_shows_a_shell_quoted_example() {
         0,
     );
     assert!(stdout(&example).contains(
-        r#"amtool silence add 'labels.cluster == "a" && labels.severity != "critical"' --comment "Upgrade" --duration 2h"#
+        r#"amtool silence add --team payments 'labels.cluster == "a" && labels.severity != "critical"' --comment "Upgrade" --duration 2h"#
     ));
     let help = check(amtool().arg("--help").output().unwrap(), 0);
     assert!(stdout(&help).contains("check-config"));
@@ -654,10 +662,20 @@ fn reports_usage_errors_and_shows_a_shell_quoted_example() {
         &["alert", "add", "team=db", "--annotation", "bad"],
         &["alert", "add", "team=db", "--start", "yesterday"],
         &["silence", "expire"],
-        &["silence", "add", "true", "--comment", "missing author"],
         &[
             "silence",
             "add",
+            "--team",
+            "data",
+            "true",
+            "--comment",
+            "missing author",
+        ],
+        &[
+            "silence",
+            "add",
+            "--team",
+            "data",
             "true",
             "--comment",
             "Conflict",
@@ -831,14 +849,14 @@ async fn update_preserves_exact_start_and_id() {
         Router::new()
             .route("/api/v2/silence/old-id", get(|| async {
                 Json(json!({
-                    "id": "old-id", "selector": "labels.team == 'db'", "startsAt": START,
+                    "id": "old-id", "team": "data", "selector": "labels.team == 'db'", "startsAt": START,
                     "endsAt": "2099-01-01T00:00:00Z", "createdBy": "sam", "comment": "before",
                     "updatedAt": "2026-04-01T12:00:00Z", "status": {"state": "active"},
                 }))
             }))
             .route("/api/v2/silences", post(|Json(request): Json<Value>| async move {
                 let expected = json!({
-                    "id": "old-id", "selector": "labels.team == 'db'", "startsAt": START,
+                    "id": "old-id", "team": "data", "selector": "labels.team == 'db'", "startsAt": START,
                     "expectedUpdatedAt": "2026-04-01T12:00:00Z",
                     "endsAt": "2099-02-01T00:00:00+00:00", "createdBy": "sam", "comment": "after",
                 });
@@ -903,6 +921,8 @@ async fn writes_fail_on_redirect_even_when_the_destination_returns_success() {
             &[
                 "silence",
                 "add",
+                "--team",
+                "data",
                 r#"labels.team == "db""#,
                 "--comment",
                 "Redirected",
@@ -934,6 +954,8 @@ async fn silence_add_requires_an_id_before_printing_json() {
             &[
                 "silence",
                 "add",
+                "--team",
+                "data",
                 r#"labels.team == "db""#,
                 "--comment",
                 "Invalid response",

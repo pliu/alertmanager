@@ -2,9 +2,9 @@
 
 const SHARED: &str = "shared";
 
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, serde::Serialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize)]
 #[serde(transparent)]
-pub struct TeamId(String);
+pub struct TeamId(std::sync::Arc<str>);
 
 impl TeamId {
     pub fn parse(name: &str) -> Result<Self, &'static str> {
@@ -56,26 +56,50 @@ impl TeamFilter {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum Scope<'a> {
+/// A single routing owner. "shared" addresses only the general fallback.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum Scope {
     Shared,
-    Team(&'a TeamId),
+    Team(TeamId),
 }
 
-impl<'a> Scope<'a> {
-    pub(crate) fn for_team(team: Option<&'a TeamId>) -> Self {
-        team.map_or(Self::Shared, Self::Team)
+impl Scope {
+    pub(crate) fn for_team(team: Option<&TeamId>) -> Self {
+        team.cloned().map_or(Self::Shared, Self::Team)
     }
 
-    pub(crate) fn name(self) -> &'a str {
+    pub fn name(&self) -> &str {
         match self {
             Self::Team(id) => id.as_str(),
             Self::Shared => SHARED,
         }
     }
 
-    pub(crate) fn qualify(self, name: &str) -> String {
+    pub(crate) fn qualify(&self, name: &str) -> String {
         format!("{}/{name}", self.name())
+    }
+}
+
+impl std::str::FromStr for Scope {
+    type Err = &'static str;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            SHARED => Ok(Self::Shared),
+            _ => TeamId::parse(name).map(Self::Team),
+        }
+    }
+}
+
+impl serde::Serialize for Scope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Scope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        name.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -88,7 +112,7 @@ mod tests {
             assert!(TeamId::parse(name).is_err());
         }
         let team = TeamId::parse("db-1_west").unwrap();
-        let scope = Scope::Team(&team);
+        let scope = Scope::Team(team);
         assert_eq!(scope.qualify("page"), "db-1_west/page");
         assert_eq!(Scope::Shared.qualify("page"), "shared/page");
     }

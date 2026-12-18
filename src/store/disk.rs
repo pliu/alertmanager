@@ -15,7 +15,7 @@ use super::{NotificationEntry, Silence, State, StoreError};
 
 use crate::notification::Notification;
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("outbox");
 pub(super) const META: TableDefinition<&str, u32> = TableDefinition::new("meta");
 pub(super) const SILENCES: TableDefinition<&str, &[u8]> = TableDefinition::new("silences");
