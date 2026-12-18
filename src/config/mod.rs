@@ -1,11 +1,11 @@
+mod load;
 mod teams;
-pub use teams::{ReloadReport, Team, load, reload};
-mod identity;
-pub(crate) use identity::TeamFilter;
-pub mod source;
-pub use identity::{Scope, TeamId};
+use crate::team::{Scope, TeamFilter, TeamId};
+pub use load::{ReloadReport, load, reload};
+pub use teams::Team;
 pub mod interval;
 mod route;
+pub mod source;
 mod yaml;
 
 pub use interval::TimeInterval;

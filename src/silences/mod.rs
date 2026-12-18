@@ -8,10 +8,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::alerts::{Fingerprint, LabelSet};
-use crate::config::Scope;
-use crate::diagnostics::Reporter;
 use crate::selector::SelectorCache;
+use crate::selector_diagnostics::Reporter;
 use crate::store::{Silence, SilenceStore, StoreError, next_updated_at};
+use crate::team::Scope;
 use crate::time::{Clock, checked_add_rfc3339, rfc3339_millis, truncate_to_millis};
 
 mod cache;

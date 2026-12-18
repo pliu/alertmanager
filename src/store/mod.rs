@@ -1,7 +1,7 @@
 mod batch;
 mod disk;
 mod outbox;
-use crate::notification::Notification;
+use crate::notification_event::Notification;
 pub use outbox::{Outbox, OutboxStats};
 
 #[cfg(test)]
@@ -23,7 +23,7 @@ use crate::time::{rfc3339_millis, truncate_to_millis};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Silence {
-    pub team: crate::config::Scope,
+    pub team: crate::team::Scope,
     pub id: Uuid,
     pub selector: String,
     #[serde(with = "rfc3339_millis")]

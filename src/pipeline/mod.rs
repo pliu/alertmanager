@@ -139,7 +139,7 @@ impl App {
     ) -> Result<uuid::Uuid, SilenceError> {
         // Removed teams keep their silences until expiry. Only creation needs a live owner.
         if input.id.is_none()
-            && let crate::config::Scope::Team(id) = &input.team
+            && let crate::team::Scope::Team(id) = &input.team
             && !self.incoming_config().await.teams.contains_key(id)
         {
             return Err(SilenceError::Invalid(format!("team: unknown team {id}")));

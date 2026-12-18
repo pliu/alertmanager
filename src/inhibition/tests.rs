@@ -2,8 +2,8 @@ use chrono::TimeDelta;
 
 use super::*;
 use crate::alerts::test_support::labels;
-use crate::diagnostics::test_support::capture_logs;
 use crate::selector::PairSelector;
+use crate::selector_diagnostics::test_support::capture_logs;
 
 const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
 

@@ -749,7 +749,7 @@ route:
     let silence_id = app
         .set_silence(
             SilenceInput {
-                team: alertmanager::config::Scope::Shared,
+                team: alertmanager::team::Scope::Shared,
                 id: None,
                 selector: r#"labels.alertname == "Silenced""#.into(),
                 starts_at: Some(now()),

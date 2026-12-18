@@ -11,8 +11,8 @@ use tokio::time::{advance, sleep};
 use super::*;
 use crate::alerts::test_support::labels;
 use crate::config::{GroupBy, RouteConfig};
-use crate::diagnostics::test_support::capture_logs;
 use crate::selector::Selector;
+use crate::selector_diagnostics::test_support::capture_logs;
 use crate::time::TokioClock;
 
 const EPOCH: DateTime<Utc> = DateTime::UNIX_EPOCH;
@@ -564,7 +564,7 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
     branch.options.group_by = GroupBy::All;
     team.routes.push(branch.into());
     let ids: Vec<_> = (0..16)
-        .map(|n| crate::config::TeamId::parse(&format!("t{n}")).unwrap())
+        .map(|n| crate::team::TeamId::parse(&format!("t{n}")).unwrap())
         .collect();
     dispatcher.planner.router = Arc::new(Router::from_roots(
         &root,

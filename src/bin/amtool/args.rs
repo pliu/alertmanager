@@ -56,7 +56,7 @@ pub(super) enum Command {
 pub(super) enum Alert {
     Query {
         #[arg(long)]
-        team: Option<alertmanager::config::Scope>,
+        team: Option<alertmanager::team::Scope>,
         selector: Option<String>,
         #[arg(long, value_name = "REGEX")]
         receiver: Option<String>,
@@ -83,7 +83,7 @@ pub(super) enum Alert {
 pub(super) enum Silence {
     Query {
         #[arg(long)]
-        team: Option<alertmanager::config::Scope>,
+        team: Option<alertmanager::team::Scope>,
         #[arg(long)]
         pending: bool,
         #[arg(long)]
@@ -97,7 +97,7 @@ pub(super) enum Silence {
   amtool silence add --team payments 'labels.cluster == "a" && labels.severity != "critical"' --comment "Upgrade" --duration 2h"#)]
     Add {
         #[arg(long)]
-        team: alertmanager::config::Scope,
+        team: alertmanager::team::Scope,
         selector: String,
         #[arg(long, value_name = "TEXT")]
         comment: String,

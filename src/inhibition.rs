@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc};
 
 use crate::alerts::{Alert, Fingerprint, LabelSet};
 use crate::config::InhibitRule;
-use crate::diagnostics::{Reporter, SelectorKind};
 use crate::selector::EvalError;
+use crate::selector_diagnostics::{Reporter, SelectorKind};
 
 type Bucket = BTreeMap<Fingerprint, Arc<Alert>>;
 type SourceIndex = HashMap<Vec<String>, Arc<Bucket>>;

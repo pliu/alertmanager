@@ -1,13 +1,13 @@
 mod decision;
 mod history;
-mod message;
+mod snapshot;
 
 use std::{sync::Arc, time::Duration};
 
 use crate::{
     alerts::Alert,
     dispatch::{Flush, FlushError, Flusher},
-    notification::Notification,
+    notification_event::Notification,
     silences::Silences,
     store::NotificationLog,
     suppression::Evaluation,
@@ -142,8 +142,8 @@ impl Notifier {
             history::retention(flush, self.retention),
         );
         let outcome = match event.as_ref().map(|event| event.status) {
-            Some(crate::notification::Status::Firing) => "firing",
-            Some(crate::notification::Status::Resolved) => "resolved",
+            Some(crate::notification_event::Status::Firing) => "firing",
+            Some(crate::notification_event::Status::Resolved) => "resolved",
             None => "history_only",
         };
         self.store

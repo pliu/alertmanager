@@ -7,7 +7,7 @@ mod scheduler;
 #[cfg(test)]
 use handoff::Deadlines;
 pub(crate) use planning::{Batch, MatchMap, Matches};
-pub use prediction::{Prediction, RouteError, Target};
+pub use prediction::{Prediction, RouteError};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,7 +22,7 @@ use crate::alerts::{Alert, Fingerprint};
 use crate::inhibition::{Inhibitor, Snapshot};
 use crate::time::Clock;
 
-pub use router::{Route, Router};
+pub use router::{Route, Router, Target};
 
 pub(crate) struct Dispatcher {
     planner: planning::Planner,

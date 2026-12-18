@@ -9,7 +9,7 @@ use tokio::{sync::Notify, time::Instant};
 use uuid::Uuid;
 
 use super::{Store, StoreError, disk};
-use crate::notification::Notification;
+use crate::notification_event::Notification;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OutboxStats {

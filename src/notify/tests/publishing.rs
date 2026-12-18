@@ -411,7 +411,7 @@ async fn muted_retirement_counts_one_history_update_without_an_event() {
     n.flush(flush(vec![member.clone()], at(0))).await.unwrap();
     n.silences
         .set(crate::silences::SilenceInput {
-            team: crate::config::Scope::Shared,
+            team: crate::team::Scope::Shared,
             id: None,
             selector: r#"labels.node == "a""#.into(),
             starts_at: Some(at(0)),

@@ -226,8 +226,9 @@ async fn alerts(api: &Api, output: Output, command: Alert, out: &mut impl Write)
 }
 
 fn print_prediction(out: &mut impl Write, prediction: &Prediction) -> io::Result<()> {
-    fn owner(team: &Option<config::TeamId>) -> &str {
-        team.as_ref().map_or("(general)", config::TeamId::as_str)
+    fn owner(team: &Option<alertmanager::team::TeamId>) -> &str {
+        team.as_ref()
+            .map_or("(general)", alertmanager::team::TeamId::as_str)
     }
     for error in &prediction.selector_errors {
         diagnostic(format_args!(

@@ -4,8 +4,8 @@ use regex::Regex;
 use regex_syntax::hir::{Hir, Look};
 
 use crate::alerts::LabelSet;
-use crate::config::{Scope, TeamFilter};
 use crate::selector::{Selector, SelectorCache};
+use crate::team::{Scope, TeamFilter};
 
 use super::error::ApiError;
 

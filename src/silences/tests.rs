@@ -4,7 +4,7 @@ use tokio::sync::Notify;
 use uuid::Version;
 
 use super::*;
-use crate::diagnostics::test_support::capture_logs;
+use crate::selector_diagnostics::test_support::capture_logs;
 use crate::store::{StateStore, Store};
 use crate::time::TokioClock;
 

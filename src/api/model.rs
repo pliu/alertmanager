@@ -38,7 +38,7 @@ pub struct AlertRequest<T> {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SilenceRequest<T> {
-    pub team: crate::config::Scope,
+    pub team: crate::team::Scope,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,7 +78,7 @@ pub struct AlertView {
 #[serde(rename_all = "camelCase")]
 pub struct GroupMatch {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub team: Option<crate::config::TeamId>,
+    pub team: Option<crate::team::TeamId>,
     pub node: String,
     pub group_key: String,
     pub labels: BTreeMap<String, String>,
@@ -146,7 +146,7 @@ pub struct SilenceStatus {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SilenceView {
-    pub team: crate::config::Scope,
+    pub team: crate::team::Scope,
     pub id: String,
     pub selector: String,
     pub starts_at: String,

@@ -1,5 +1,5 @@
 //! Notification publishing boundary. Success transfers responsibility to the queue.
-pub use crate::notification::{Notification, NotificationAlert, Status};
+pub use crate::notification_event::{Notification, NotificationAlert, Status};
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;

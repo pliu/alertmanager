@@ -1,9 +1,9 @@
 //! Alert-level suppression is independent of the route's time windows.
 use crate::{
     alerts::{Fingerprint, LabelSet},
-    config::Scope,
     inhibition::Snapshot,
     silences::{SilenceSnapshot, Silences},
+    team::Scope,
 };
 use chrono::{DateTime, Utc};
 

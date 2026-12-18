@@ -2,10 +2,10 @@
 //! Time windows are checked again on every read, even for a cached match.
 use super::{SilenceState, state};
 use crate::alerts::{Fingerprint, LabelSet};
-use crate::config::Scope;
-use crate::diagnostics::{Reporter, SelectorKind};
 use crate::selector::{Selector, SelectorCache};
+use crate::selector_diagnostics::{Reporter, SelectorKind};
 use crate::store::{Silence, SilenceStore};
+use crate::team::Scope;
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};

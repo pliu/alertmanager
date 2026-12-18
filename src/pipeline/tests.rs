@@ -295,7 +295,7 @@ time_intervals:
     for (start, end) in [(0, 5), (30, 40)] {
         app.set_silence(
             SilenceInput {
-                team: crate::config::Scope::Shared,
+                team: crate::team::Scope::Shared,
                 id: None,
                 selector: r#"labels.alertname == "silenced""#.into(),
                 starts_at: Some(now() + TimeDelta::seconds(start)),

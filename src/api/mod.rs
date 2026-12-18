@@ -79,7 +79,7 @@ async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
     )
 }
 
-async fn teams(State(app): State<Arc<App>>) -> Json<Vec<crate::config::TeamId>> {
+async fn teams(State(app): State<Arc<App>>) -> Json<Vec<crate::team::TeamId>> {
     Json(app.incoming_config().await.teams.keys().cloned().collect())
 }
 

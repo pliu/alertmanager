@@ -8,10 +8,11 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::value::RawValue;
 
 use crate::alerts::{Alert, Fingerprint, LabelSet};
-use crate::config::{Config, Scope};
+use crate::config::Config;
 use crate::dispatch::Matches;
 use crate::pipeline::App;
 use crate::suppression::{AlertState, Causes, Evaluation};
+use crate::team::Scope;
 use crate::time::{checked_add_rfc3339, rfc3339_millis, truncate_to_millis};
 
 use super::error::ApiError;

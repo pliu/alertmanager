@@ -85,8 +85,8 @@ impl App {
                 .teams
                 .keys()
                 .cloned()
-                .map(crate::config::Scope::Team)
-                .chain([crate::config::Scope::Shared])
+                .map(crate::team::Scope::Team)
+                .chain([crate::team::Scope::Shared])
                 .collect(),
             silences: evaluation.silences.counts(),
             outbox: self.outbox_stats(),

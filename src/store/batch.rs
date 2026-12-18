@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::{NotificationEntry, State, StoreError, StoreInner, disk};
-use crate::notification::Notification;
+use crate::notification_event::Notification;
 
 pub(super) const MAX_BATCH: usize = 128;
 type Reply = oneshot::Sender<Result<(), StoreError>>;

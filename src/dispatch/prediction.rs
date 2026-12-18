@@ -1,10 +1,8 @@
 //! Read-only routing predictions for offline configuration tests and live dry runs.
-use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use super::{Route, Router};
+use super::{Router, Target};
 use crate::alerts::{Fingerprint, LabelSet};
-use crate::config::TeamId;
+use crate::team::TeamId;
 
 pub struct Prediction {
     pub fingerprint: Fingerprint,
@@ -18,25 +16,6 @@ pub struct RouteError {
     pub team: Option<TeamId>,
     pub node: String,
     pub message: String,
-}
-
-/// A direct route and the group it selects. Live dispatch uses the same target.
-#[derive(Clone)]
-pub struct Target {
-    pub key: String,
-    pub labels: BTreeMap<String, String>,
-    pub route: Arc<Route>,
-}
-
-impl Target {
-    pub(super) fn new(route: Arc<Route>, labels: &LabelSet) -> Self {
-        let labels = route.group_labels(labels);
-        Self {
-            key: route.group_key(&labels),
-            labels,
-            route,
-        }
-    }
 }
 
 impl Router {

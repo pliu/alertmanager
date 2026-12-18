@@ -11,9 +11,10 @@ use prometheus::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use crate::config::{Config, Scope};
+use crate::config::Config;
 use crate::silences::SilenceState;
 use crate::suppression::AlertState;
+use crate::team::Scope;
 
 const ALERT_STATES: [&str; 2] = [AlertState::Active.as_str(), AlertState::Suppressed.as_str()];
 const ALERT_STATUSES: [&str; 2] = ["firing", "resolved"];
@@ -36,7 +37,7 @@ pub(crate) struct Metrics {
     pending: IntGauge,
     oldest: Gauge,
     pub(crate) publications: PublishMetrics,
-    pub(crate) reporter: crate::diagnostics::Reporter,
+    pub(crate) reporter: crate::selector_diagnostics::Reporter,
     reload_successful: IntGauge,
     reload_timestamp: Gauge,
 }
@@ -144,7 +145,7 @@ impl Metrics {
         for state in SilenceState::ALL {
             silences.with_label_values(&[state.as_str()]);
         }
-        for kind in crate::diagnostics::SelectorKind::ALL {
+        for kind in crate::selector_diagnostics::SelectorKind::ALL {
             selector_errors.with_label_values(&[kind.as_str()]);
         }
 
@@ -188,7 +189,7 @@ impl Metrics {
             )
             .unwrap(),
             publications: PublishMetrics::new(&registry),
-            reporter: crate::diagnostics::Reporter::new(selector_errors),
+            reporter: crate::selector_diagnostics::Reporter::new(selector_errors),
             registry,
             reload_successful,
             reload_timestamp,

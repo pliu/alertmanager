@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::metrics::{Publication, PublishMetrics};
-use crate::notification::Notification;
+use crate::notification_event::Notification;
 use crate::queue::{NotificationQueue, PublishError};
 use crate::store::Outbox;
 

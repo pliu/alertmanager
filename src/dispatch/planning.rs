@@ -1,7 +1,7 @@
 //! Plan each fingerprint once per batch and cache firing routes.
 use super::{Router, Target};
 use crate::alerts::{Alert, Fingerprint, LabelSet};
-use crate::config::Scope;
+use crate::team::Scope;
 use chrono::{DateTime, Utc};
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};

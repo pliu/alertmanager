@@ -1,13 +1,32 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::alerts::LabelSet;
 pub use crate::config::RouteConfig as Route;
-#[cfg(test)]
-use crate::config::TeamId;
 use crate::config::{Config, TeamRoot};
-use crate::diagnostics::{Reporter, SelectorKind};
 use crate::selector::EvalError;
+use crate::selector_diagnostics::{Reporter, SelectorKind};
+#[cfg(test)]
+use crate::team::TeamId;
+
+/// A direct route and the group it selects. Live dispatch uses the same target.
+#[derive(Clone)]
+pub struct Target {
+    pub key: String,
+    pub labels: BTreeMap<String, String>,
+    pub route: Arc<Route>,
+}
+
+impl Target {
+    pub(super) fn new(route: Arc<Route>, labels: &LabelSet) -> Self {
+        let labels = route.group_labels(labels);
+        Self {
+            key: route.group_key(&labels),
+            labels,
+            route,
+        }
+    }
+}
 
 pub struct Router {
     root: Arc<Route>,

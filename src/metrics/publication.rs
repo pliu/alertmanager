@@ -77,7 +77,7 @@ impl PublishMetrics {
 
     pub(super) fn configure(&self, config: &Config) {
         let mut next = BTreeSet::new();
-        config.visit_routes(&crate::config::TeamFilter::All, |scope, route| {
+        config.visit_routes(&crate::team::TeamFilter::All, |scope, route| {
             next.insert([scope.name().to_owned(), route.name.clone()]);
         });
         let mut current = self.routes.lock().unwrap();
@@ -123,13 +123,13 @@ pub(crate) struct Publication<'a> {
 impl<'a> Publication<'a> {
     pub(crate) fn start(
         metrics: &'a PublishMetrics,
-        event: &crate::notification::Notification,
+        event: &crate::notification_event::Notification,
     ) -> Self {
         let route = [
             event
                 .team
                 .clone()
-                .unwrap_or_else(|| crate::config::Scope::Shared.name().into()),
+                .unwrap_or_else(|| crate::team::Scope::Shared.name().into()),
             event.node.clone(),
         ];
         metrics.record(&metrics.notifications, &route);

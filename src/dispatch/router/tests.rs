@@ -4,7 +4,7 @@ use std::time::Duration;
 use super::*;
 use crate::alerts::test_support::labels;
 use crate::config;
-use crate::diagnostics::test_support::capture_logs;
+use crate::selector_diagnostics::test_support::capture_logs;
 
 fn route_ids(routes: &[Arc<Route>]) -> Vec<&str> {
     routes.iter().map(|route| route.id.as_str()).collect()

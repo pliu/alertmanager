@@ -1,4 +1,4 @@
-//! Names are qualified once at the configuration boundary.
+//! Routing owners shared by configuration, dispatch, silences and storage.
 
 const SHARED: &str = "shared";
 
