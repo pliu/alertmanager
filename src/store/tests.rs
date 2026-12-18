@@ -40,64 +40,27 @@ fn notification(group_key: &str, notified_at: DateTime<Utc>) -> NotificationEntr
     }
 }
 
-#[tokio::test]
-async fn merge_converges_for_all_permutations_and_repeated_inputs() {
-    let later = NOW + TimeDelta::milliseconds(1);
-    let silence_versions = [
-        Record::Silence(silence(1, "zzz", NOW)),
-        Record::Silence(silence(1, "aaa", later)),
-        Record::Silence(silence(1, "bbb", later)),
-    ];
-    let mut newest_notification = notification("group", NOW);
-    newest_notification.updated_at = later;
-    let mut greater_notification = newest_notification.clone();
-    greater_notification.firing = BTreeSet::from([Fingerprint(2)]);
-    let notification_versions = [
-        Record::Notification(notification("group", later)),
-        Record::Notification(newest_notification),
-        Record::Notification(greater_notification),
-    ];
-    let orders = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
-
-    for order in orders {
-        let dir = tempfile::tempdir().unwrap();
-        let memory = Store::in_memory();
-        let disk = Store::open(dir.path()).unwrap();
-        for store in [&memory, &disk] {
-            for (versions, updates_revision) in
-                [(&silence_versions, true), (&notification_versions, false)]
-            {
-                let mut changes = 0;
-                let revision = store.silence_revision();
-                for index in order {
-                    if store.merge(versions[index].clone(), NOW).await.unwrap() {
-                        changes += 1;
-                    }
-                }
-                for index in order {
-                    assert!(!store.merge(versions[index].clone(), NOW).await.unwrap());
-                }
-                assert_eq!(
-                    store.silence_revision() - revision,
-                    if updates_revision { changes } else { 0 }
-                );
-            }
-            assert_eq!(
-                store.snapshot(),
-                [
-                    silence_versions[2].clone(),
-                    notification_versions[2].clone()
-                ]
-            );
-        }
+impl State {
+    pub(super) fn is_empty(&self) -> bool {
+        self.silences.is_empty() && self.notifications.is_empty()
     }
+}
+
+#[tokio::test]
+async fn older_and_duplicate_silences_do_not_change_revision() {
+    let store = Store::in_memory();
+    let latest = silence(1, "current", NOW + TimeDelta::milliseconds(1));
+    assert!(
+        store
+            .commit_silence(None, None, latest.clone(), NOW)
+            .await
+            .unwrap()
+    );
+    for update in [silence(1, "old", NOW), latest.clone()] {
+        assert!(!store.commit_silence(None, None, update, NOW).await.unwrap());
+    }
+    assert_eq!(store.silence_revision(), 1);
+    assert_eq!(store.silence(latest.id).as_deref(), Some(&latest));
 }
 
 #[tokio::test]
@@ -121,24 +84,22 @@ async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
         for record in [&first, &second, &active] {
             assert!(
                 store
-                    .merge(Record::Silence(record.clone()), NOW)
+                    .commit_silence(None, None, record.clone(), NOW)
                     .await
                     .unwrap()
             );
         }
-        assert!(
-            store
-                .merge(Record::Notification(entry.clone()), NOW)
-                .await
-                .unwrap()
-        );
+        store
+            .commit_notification(None, entry.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(store.silence_revision(), 3);
         assert_eq!(store.purge(NOW).await.unwrap(), 0);
         assert_eq!(store.silences().len(), 3);
         assert_eq!(store.silence(first.id).as_deref(), Some(&first));
         assert!(
             !store
-                .merge(Record::Silence(ignored_update.clone()), cutoff)
+                .commit_silence(None, None, ignored_update.clone(), cutoff)
                 .await
                 .unwrap()
         );
@@ -148,22 +109,18 @@ async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
         assert_eq!(store.notification(&entry.key), None);
         assert!(
             !store
-                .merge(Record::Silence(first.clone()), cutoff)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !store
-                .merge(Record::Notification(entry.clone()), cutoff)
+                .commit_silence(None, None, first.clone(), cutoff)
                 .await
                 .unwrap()
         );
         assert_eq!(store.purge(cutoff).await.unwrap(), 0);
         assert_eq!(store.silence_revision(), 5);
     }
-    let expected = disk.snapshot();
+    let expected = disk.silences();
     drop(disk);
-    assert_eq!(Store::open(dir.path()).unwrap().snapshot(), expected);
+    let reopened = Store::open(dir.path()).unwrap();
+    assert_eq!(reopened.silences(), expected);
+    assert!(reopened.notification(&entry.key).is_none());
 }
 
 #[tokio::test]
@@ -174,12 +131,12 @@ async fn reopens_records_with_the_same_timestamp_precision_and_keys() {
     let mut record = silence(1, "new silence", NOW);
     record.updated_at += TimeDelta::microseconds(1_234);
     store
-        .merge(Record::Silence(record.clone()), NOW)
+        .commit_silence(None, None, record.clone(), NOW)
         .await
         .unwrap();
     let entry = notification("group\n\"\\", NOW);
     store
-        .merge(Record::Notification(entry.clone()), NOW)
+        .commit_notification(None, entry.clone(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -187,12 +144,17 @@ async fn reopens_records_with_the_same_timestamp_precision_and_keys() {
         NOW + TimeDelta::milliseconds(1)
     );
 
-    let expected = store.snapshot();
+    let expected = store.silences();
     drop(store);
     let reopened = Store::open(&path).unwrap();
-    assert_eq!(reopened.snapshot(), expected);
+    assert_eq!(reopened.silences(), expected);
     assert_eq!(reopened.notification(&entry.key).as_deref(), Some(&entry));
-    assert!(!reopened.merge(Record::Silence(record), NOW).await.unwrap());
+    assert!(
+        !reopened
+            .commit_silence(None, None, record, NOW)
+            .await
+            .unwrap()
+    );
 }
 
 #[test]
@@ -290,10 +252,10 @@ fn interrupted_initialization_leaves_the_final_path_available() {
     assert!(!dir.path().join("state.redb").exists());
 
     let store = Store::open(dir.path()).unwrap();
-    assert!(store.snapshot().is_empty());
+    assert!(store.silences().is_empty());
     assert!(leftover.exists());
     drop(store);
-    assert!(Store::open(dir.path()).unwrap().snapshot().is_empty());
+    assert!(Store::open(dir.path()).unwrap().silences().is_empty());
 }
 
 #[tokio::test]
@@ -303,34 +265,34 @@ async fn cancelling_callers_keeps_disk_and_memory_in_sync() {
     let record = silence(1, "submitted", NOW);
     let skipped = silence(2, "cancelled while queued", NOW);
     // Hold a redb writer so the blocking worker cannot complete its transaction
-    // before the submitted merge future is dropped.
+    // before the submitted edit future is dropped.
     let tx = pause_disk_writes(&store).await;
-    cancel_pending(store.merge(Record::Silence(record.clone()), NOW));
-    cancel_pending(store.merge(Record::Silence(skipped), NOW));
-    assert!(store.snapshot().is_empty());
+    cancel_pending(store.commit_silence(None, None, record.clone(), NOW));
+    cancel_pending(store.commit_silence(None, None, skipped, NOW));
+    assert!(store.silences().is_empty());
     tx.abort().unwrap();
+    close_disk(&store).await;
 
-    let expected = vec![Record::Silence(record.clone())];
-    assert_eq!(snapshot_and_close(store).await, expected);
+    let expected = vec![Arc::new(record.clone())];
+    assert_eq!(store.silences(), expected);
     let store = Store::open(dir.path()).unwrap();
-    assert_eq!(store.snapshot(), expected);
+    assert_eq!(store.silences(), expected);
 
     let tx = pause_disk_writes(&store).await;
     cancel_pending(store.purge(record.expires_at));
-    assert_eq!(store.snapshot(), expected);
+    assert_eq!(store.silences(), expected);
     tx.abort().unwrap();
-    assert!(snapshot_and_close(store).await.is_empty());
-    assert!(Store::open(dir.path()).unwrap().snapshot().is_empty());
+    close_disk(&store).await;
+    assert!(store.silences().is_empty());
+    assert!(Store::open(dir.path()).unwrap().silences().is_empty());
 }
 
-async fn snapshot_and_close(store: Store) -> Vec<Record> {
+async fn close_disk(store: &Store) {
     // The writer lock waits for the commit and cache update. The detached
     // worker's owned guard can still hold an Arc to the mutex after unlocking,
     // so close redb explicitly before the test reopens the same file.
     let disk = store.inner.writer.lock().await.take().unwrap();
-    let snapshot = store.snapshot();
     disk.database.unwrap().close().unwrap();
-    snapshot
 }
 
 pub(crate) async fn pause_disk_writes(store: &Store) -> redb::WriteTransaction {
@@ -424,11 +386,13 @@ async fn failed_commit_leaves_cached_value_and_revision_unchanged() {
         let record = silence(1, "original", NOW);
         let replacement = silence(1, "newer", NOW + TimeDelta::milliseconds(1));
         store
-            .merge(Record::Silence(record.clone()), NOW)
+            .commit_silence(None, None, record.clone(), NOW)
             .await
             .unwrap();
         fail_on_sync.store(fail_at, Ordering::Relaxed);
-        let result = store.merge(Record::Silence(replacement.clone()), NOW).await;
+        let result = store
+            .commit_silence(None, None, replacement.clone(), NOW)
+            .await;
         assert!(
             matches!(result, Err(StoreError::Io(message)) if message.contains("injected sync failure"))
         );
@@ -436,18 +400,18 @@ async fn failed_commit_leaves_cached_value_and_revision_unchanged() {
         assert_eq!(store.silence_revision(), 1);
 
         let entry = notification("after recovery", NOW);
-        assert!(
-            store
-                .merge(Record::Notification(entry.clone()), NOW)
-                .await
-                .unwrap()
-        );
+        store
+            .commit_notification(None, entry.clone(), None)
+            .await
+            .unwrap();
         let persisted = if fail_at == 1 { &record } else { &replacement };
         assert_eq!(store.silence(record.id).as_deref(), Some(persisted));
         assert_eq!(store.silence_revision(), fail_at as u64);
-        let expected = store.snapshot();
+        let expected = store.silences();
         drop(store);
-        assert_eq!(Store::open(dir.path()).unwrap().snapshot(), expected);
+        let reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(reopened.silences(), expected);
+        assert_eq!(reopened.notification(&entry.key).as_deref(), Some(&entry));
     }
 }
 
@@ -457,7 +421,7 @@ async fn purge_can_retry_after_a_failed_commit() {
     let (store, fail_on_sync) = store_with_sync_fault(dir.path());
     let record = silence(1, "to purge", NOW);
     store
-        .merge(Record::Silence(record.clone()), NOW)
+        .commit_silence(None, None, record.clone(), NOW)
         .await
         .unwrap();
     fail_on_sync.store(1, Ordering::Relaxed);
@@ -469,9 +433,9 @@ async fn purge_can_retry_after_a_failed_commit() {
     assert_eq!(store.silence_revision(), 1);
     assert_eq!(store.purge(record.expires_at).await.unwrap(), 1);
     assert_eq!(store.silence_revision(), 2);
-    assert!(store.snapshot().is_empty());
+    assert!(store.silences().is_empty());
     drop(store);
-    assert!(Store::open(dir.path()).unwrap().snapshot().is_empty());
+    assert!(Store::open(dir.path()).unwrap().silences().is_empty());
 }
 
 #[tokio::test]
@@ -485,7 +449,7 @@ async fn replacement_commits_both_silences_or_neither_across_reopen() {
     let store = open();
     assert!(
         store
-            .merge(Record::Silence(old.clone()), NOW)
+            .commit_silence(None, None, old.clone(), NOW)
             .await
             .unwrap()
     );
@@ -520,7 +484,7 @@ async fn sync_failure_cannot_split_a_silence_replacement() {
         ended.ends_at = NOW;
         let new = silence(2, "second", NOW);
         store
-            .merge(Record::Silence(old.clone()), NOW)
+            .commit_silence(None, None, old.clone(), NOW)
             .await
             .unwrap();
         fail_on_sync.store(fail_at, Ordering::Relaxed);
@@ -622,7 +586,7 @@ async fn expire_recovers_an_ambiguous_extension_before_checking_the_end_time() {
     let now = NOW + TimeDelta::seconds(901);
     assert!(silences.get(id).unwrap().ends_at <= now);
     store
-        .merge(Record::Notification(notification("unrelated", now)), now)
+        .commit_notification(None, notification("unrelated", now), None)
         .await
         .unwrap();
     assert!(
@@ -726,7 +690,7 @@ async fn upgrade_v1_keeps_existing_history_and_allows_new_events() {
     let original = notification("old", NOW);
     let store = Store::open(dir.path()).unwrap();
     store
-        .merge(Record::Notification(original.clone()), NOW)
+        .commit_notification(None, original.clone(), None)
         .await
         .unwrap();
     drop(store);
@@ -906,12 +870,14 @@ async fn cancelling_batch_waiters_and_the_writer_preserves_selected_work() {
     assert!(futures_util::poll!(&mut follower).is_pending());
     drop(guard);
     cancel_pending(leader);
-    assert!(store.snapshot().is_empty());
+    assert!(store.inner.state.read().unwrap().is_empty());
     tx.abort().unwrap();
     follower.await.unwrap();
-    assert_eq!(snapshot_and_close(store).await.len(), 2);
+    close_disk(&store).await;
+    assert_eq!(store.inner.state.read().unwrap().notifications.len(), 2);
+    drop(store);
     let store = Store::open(dir.path()).unwrap();
-    assert_eq!(store.snapshot().len(), 2);
+    assert_eq!(store.inner.state.read().unwrap().notifications.len(), 2);
     assert_eq!(store.stats().pending, 2);
 }
 
@@ -936,7 +902,10 @@ async fn a_burst_larger_than_the_batch_limit_drains_in_multiple_transactions() {
     drop(store);
     let store = Store::open(dir.path()).unwrap();
     assert_eq!(store.stats().pending, batch::MAX_BATCH + 1);
-    assert_eq!(store.snapshot().len(), batch::MAX_BATCH + 1);
+    assert_eq!(
+        store.inner.state.read().unwrap().notifications.len(),
+        batch::MAX_BATCH + 1
+    );
 }
 
 #[tokio::test]

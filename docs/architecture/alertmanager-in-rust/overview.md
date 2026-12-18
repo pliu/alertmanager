@@ -158,7 +158,7 @@ Selectors see only labels. A routing plan stays valid for a fingerprint until th
 
 ### Single-instance durability
 
-Outbox entries belong to one data directory. Existing merge rules cover silences and notification history only. Running multiple instances would require a separate plan for pending events, publisher ownership and duplicate handling. Losing the data volume can lose committed notifications.
+Silences, notification history and outbox entries belong to one data directory. Running multiple instances would require a separate plan for pending events, publisher ownership and duplicate handling. Losing the data volume can lose committed notifications.
 
 ### Common conventions
 

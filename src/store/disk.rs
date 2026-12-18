@@ -11,7 +11,7 @@ use redb::{
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use super::{NotificationEntry, NotificationKey, Record, Silence, State, StoreError};
+use super::{NotificationEntry, NotificationKey, Silence, State, StoreError};
 
 use crate::notification::Notification;
 
@@ -284,19 +284,32 @@ fn notification_key(key: &NotificationKey) -> Result<String, StoreError> {
     serde_json::to_string(&[&key.group_key, &key.receiver, &key.integration]).map_err(corrupt)
 }
 
+pub(super) fn write_silences(
+    database: &Database,
+    writes: &[(Silence, Vec<u8>)],
+) -> Result<(), StoreError> {
+    let tx = begin_write(database)?;
+    {
+        let mut table = tx.open_table(SILENCES).map_err(io_error)?;
+        for (silence, json) in writes {
+            table
+                .insert(silence.id.to_string().as_str(), json.as_slice())
+                .map_err(io_error)?;
+        }
+    }
+    tx.commit().map_err(io_error)
+}
+
 pub(super) fn write<'a>(
     database: &Database,
-    writes: impl IntoIterator<Item = &'a (Record, Vec<u8>)>,
+    writes: impl IntoIterator<Item = &'a (NotificationEntry, Vec<u8>)>,
     pending: &[(u64, Notification)],
     acknowledged: impl ExactSizeIterator<Item = u64>,
 ) -> Result<(), StoreError> {
     let tx = begin_write(database)?;
     for (record, json) in writes {
-        let (table, key) = match record {
-            Record::Silence(record) => (SILENCES, record.id.to_string()),
-            Record::Notification(record) => (NOTIFICATIONS, notification_key(&record.key)?),
-        };
-        tx.open_table(table)
+        let key = notification_key(&record.key)?;
+        tx.open_table(NOTIFICATIONS)
             .map_err(io_error)?
             .insert(key.as_str(), json.as_slice())
             .map_err(io_error)?;
@@ -437,7 +450,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(retried, canonical.ancestors().collect::<Vec<_>>());
-        assert!(state.snapshot().is_empty());
+        assert!(state.is_empty());
     }
 
     #[test]
@@ -461,8 +474,8 @@ mod tests {
         let reopened = open(&data_dir);
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
 
-        assert!(first.unwrap().snapshot().is_empty());
-        assert!(reopened.unwrap().1.snapshot().is_empty());
+        assert!(first.unwrap().is_empty());
+        assert!(reopened.unwrap().1.is_empty());
         assert_eq!(attempted, data_dir.ancestors().collect::<Vec<_>>());
     }
 

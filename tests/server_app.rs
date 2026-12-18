@@ -6,8 +6,8 @@ use alertmanager::alerts::{Alert, LabelSet};
 use alertmanager::config;
 use alertmanager::queue::{Notification, NotificationQueue, PublishError};
 use alertmanager::store::{
-    NotificationEntry, NotificationKey, NotificationLog, Outbox, Record, RecordExchange, Silence,
-    SilenceStore, StateStore, Store, StoreError,
+    NotificationEntry, NotificationKey, NotificationLog, Outbox, Silence, SilenceStore, StateStore,
+    Store, StoreError,
 };
 use alertmanager::time::{SystemClock, TokioClock};
 use alertmanager::{pipeline::App, server};
@@ -229,14 +229,8 @@ fn firing_alert(name: &str) -> Alert {
     }
 }
 
-async fn wait_for_notification_record(store: &Store) {
-    timeout(TEST_TIMEOUT, async {
-        while store.snapshot().is_empty() {
-            sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("delivery was not recorded");
+fn history_key(group: &Value) -> NotificationKey {
+    NotificationKey::for_group(group["groupKey"].as_str().unwrap().into())
 }
 
 #[tokio::test]
@@ -292,7 +286,7 @@ async fn reload_keeps_pending_resolved_notification() {
     assert_eq!(body["receivers"]["slack"], "shared/db");
     assert_eq!(body["externalURL"], EXTERNAL_URL);
     assert_eq!(body["alerts"][0]["labels"]["alertname"], "DatabaseDown");
-    wait_for_notification_record(&server.records).await;
+    assert!(server.records.notification(&history_key(&body)).is_some());
 
     alert.ends_at = Utc::now() - TimeDelta::seconds(1);
     server.app.ingest(vec![alert]).await.unwrap();
@@ -324,7 +318,6 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
         .await
         .unwrap();
     assert_eq!(server.deliver().await["status"], "firing");
-    wait_for_notification_record(&server.records).await;
 
     let original = server.app.active_pipeline().await;
     for header in [
@@ -553,7 +546,9 @@ async fn ingestion_during_drain_merges_into_replacement_groups() {
     gate.notify_one();
     server.app.shutdown().await;
     assert!(server.deliveries.try_recv().is_err());
-    assert_eq!(server.records.snapshot().len(), 2);
+    for group in &groups {
+        assert!(server.records.notification(&history_key(group)).is_some());
+    }
 }
 
 #[tokio::test]
@@ -638,12 +633,10 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
         updated_at: now,
         expires_at: now + TimeDelta::minutes(2),
     };
-    assert!(
-        store
-            .merge(Record::Notification(record.clone()), now)
-            .await
-            .unwrap()
-    );
+    store
+        .commit_notification(None, record.clone(), None)
+        .await
+        .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("alertmanager.yml");
     write_team(&file, DATA);
@@ -782,8 +775,7 @@ async fn shutdown_during_drain_never_installs_replacement() {
 async fn editing_a_fallback_receiver_does_not_republish_existing_groups() {
     let mut server = TestApp::start().await;
     server.app.ingest(vec![firing_alert("A")]).await.unwrap();
-    server.deliver().await;
-    wait_for_notification_record(&server.records).await;
+    let body = server.deliver().await;
     std::fs::write(
         &server.config_file,
         YAML.replace("slack: db", "slack: other"),
@@ -791,7 +783,7 @@ async fn editing_a_fallback_receiver_does_not_republish_existing_groups() {
     .unwrap();
     server.app.reload().await.unwrap();
     server.app.shutdown().await;
-    assert_eq!(server.records.snapshot().len(), 1);
+    assert!(server.records.notification(&history_key(&body)).is_some());
     assert!(server.deliveries.try_recv().is_err());
 }
 
@@ -860,7 +852,6 @@ route:
 // A single stored revision fans out to two groups even when they share a client.
 #[tokio::test]
 async fn two_teams_share_one_receiver_but_keep_independent_delivery_history() {
-    use alertmanager::store::Record;
     let mut recorder = TestApp::configured(None, None, |main| {
         std::fs::write(main, r#"teams_dir: teams
 route: {name: fallback, receivers: {slack: fallback}, group_by: [alertname], group_wait: 0s, group_interval: 200ms}
@@ -911,7 +902,9 @@ route:
             .all(|g| g["receivers"]["slack"] == "shared/log")
     );
     assert!(recorder.deliveries.try_recv().is_err());
-    assert!(recorder.records.snapshot().is_empty());
+    for group in predicted {
+        assert!(recorder.records.notification(&history_key(group)).is_none());
+    }
     let mut a = firing_alert("A");
     app.ingest(vec![a.clone()]).await.unwrap();
     assert_eq!(app.alerts().fingerprints().len(), 1);
@@ -945,13 +938,10 @@ route:
         }
     }
     app.shutdown().await;
-    let records = recorder.records.snapshot();
-    assert_eq!(records.len(), 2);
-    assert!(
-        records
-            .iter()
-            .all(|r| matches!(r,Record::Notification(n) if n.firing.is_empty()))
-    );
+    for group in predicted {
+        let entry = recorder.records.notification(&history_key(group)).unwrap();
+        assert!(entry.firing.is_empty());
+    }
     assert!(recorder.deliveries.try_recv().is_err());
 }
 
@@ -1156,19 +1146,16 @@ async fn longer_intervals_renew_history_without_an_extra_publication() {
     .unwrap();
     let mut a = firing_alert("A");
     app.ingest(vec![a.clone()]).await.unwrap();
-    assert_eq!(
-        events.recv().await.unwrap().status,
-        alertmanager::queue::Status::Firing
-    );
+    let event = events.recv().await.unwrap();
+    assert_eq!(event.status, alertmanager::queue::Status::Firing);
     write(10, 60);
     app.reload().await.unwrap();
     sleep(Duration::from_secs(2)).await;
     assert_eq!(app.active_pipeline().await.group_count(), 1);
     assert!(events.try_recv().is_err());
-    let records = store.snapshot();
-    let [Record::Notification(entry)] = records.as_slice() else {
-        panic!("expected history")
-    };
+    let entry = store
+        .notification(&NotificationKey::for_group(event.group_key.clone()))
+        .unwrap();
     assert!(entry.notified_at <= now);
     assert!(entry.expires_at > now + TimeDelta::seconds(10));
     a.ends_at = app.now();

@@ -39,6 +39,14 @@ pub struct Silence {
 }
 
 impl Silence {
+    fn truncate_timestamps(&mut self) -> DateTime<Utc> {
+        self.starts_at = truncate_to_millis(self.starts_at);
+        self.ends_at = truncate_to_millis(self.ends_at);
+        self.updated_at = truncate_to_millis(self.updated_at);
+        self.expires_at = truncate_to_millis(self.expires_at);
+        self.expires_at
+    }
+
     pub(crate) fn ended(&self, now: DateTime<Utc>, expires_at: DateTime<Utc>) -> Self {
         Self {
             starts_at: self.starts_at.min(now),
@@ -90,38 +98,15 @@ pub struct NotificationEntry {
 }
 
 impl NotificationEntry {
-    fn truncate_timestamps(&mut self) -> DateTime<Utc> {
+    fn truncate_timestamps(&mut self) {
         self.notified_at = truncate_to_millis(self.notified_at);
         self.updated_at = truncate_to_millis(self.updated_at);
         self.expires_at = truncate_to_millis(self.expires_at);
-        self.expires_at
     }
 }
 
 pub(crate) fn next_updated_at(now: DateTime<Utc>, stored: Option<DateTime<Utc>>) -> DateTime<Utc> {
     stored.map_or(now, |stored| now.max(stored + TimeDelta::milliseconds(1)))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Record {
-    Silence(Silence),
-    Notification(NotificationEntry),
-}
-
-impl Record {
-    // Keep the in-memory record at the same precision as the persisted record.
-    fn truncate_timestamps(&mut self) -> DateTime<Utc> {
-        match self {
-            Self::Silence(record) => {
-                record.starts_at = truncate_to_millis(record.starts_at);
-                record.ends_at = truncate_to_millis(record.ends_at);
-                record.updated_at = truncate_to_millis(record.updated_at);
-                record.expires_at = truncate_to_millis(record.expires_at);
-                record.expires_at
-            }
-            Self::Notification(record) => record.truncate_timestamps(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -185,17 +170,6 @@ pub trait StateStore: SilenceStore + NotificationLog {
     async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
 }
 
-/// Optional exchange of replicated silences and notification history.
-/// Local outbox events belong to this instance and never enter a snapshot.
-#[async_trait]
-pub trait RecordExchange: Send + Sync {
-    /// Merge a replicated record without generating a local event.
-    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
-    /// All records, for a full exchange between instances.
-    fn snapshot(&self) -> Vec<Record>;
-}
-
-/// Both backends share the same merge and publication logic.
 #[derive(Clone, Debug, Default)]
 pub struct Store {
     inner: Arc<StoreInner>,
@@ -251,9 +225,9 @@ impl SilenceStore for Store {
                 if old.ends_at <= now {
                     return Ok(true);
                 }
-                let mut record = Record::Silence(old.ended(now, expires_at));
+                let mut record = old.ended(now, expires_at);
                 if record.truncate_timestamps() <= now
-                    || !store.merge(database, std::iter::once(record))?
+                    || !store.write_silences(database, std::iter::once(record))?
                 {
                     return Err(StoreError::Io("silence expiration was rejected".into()));
                 }
@@ -272,11 +246,7 @@ impl SilenceStore for Store {
         if ended.as_ref().is_some_and(|old| old.id == new.id) {
             return Ok(false);
         }
-        let mut records: Vec<_> = ended
-            .into_iter()
-            .chain([new])
-            .map(Record::Silence)
-            .collect();
+        let mut records: Vec<_> = ended.into_iter().chain([new]).collect();
         if records.iter_mut().any(|r| r.truncate_timestamps() <= now) {
             return Ok(false);
         }
@@ -288,7 +258,7 @@ impl SilenceStore for Store {
                         return Ok(false);
                     }
                 }
-                store.merge(database, records.into_iter())
+                store.write_silences(database, records.into_iter())
             })
             .await
     }
@@ -353,22 +323,6 @@ impl StateStore for Store {
     }
 }
 
-#[async_trait]
-impl RecordExchange for Store {
-    async fn merge(&self, mut record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
-        if record.truncate_timestamps() <= now {
-            return Ok(false);
-        }
-        self.inner
-            .update(move |store, database| store.merge(database, std::iter::once(record)))
-            .await
-    }
-
-    fn snapshot(&self) -> Vec<Record> {
-        self.inner.state.read().unwrap().snapshot()
-    }
-}
-
 #[derive(Debug, Default)]
 struct State {
     outbox: outbox::Index,
@@ -378,21 +332,6 @@ struct State {
 }
 
 impl State {
-    fn apply(&mut self, writes: impl IntoIterator<Item = (Record, Vec<u8>)>) {
-        for (record, _) in writes {
-            match record {
-                Record::Silence(record) => {
-                    self.silences.insert(record.id, Arc::new(record));
-                    self.silence_revision += 1;
-                }
-                Record::Notification(record) => {
-                    self.notifications
-                        .insert(record.key.clone(), Arc::new(record));
-                }
-            }
-        }
-    }
-
     fn reconcile(&mut self, mut persisted: Self) {
         let changed_or_removed = self
             .silences
@@ -407,18 +346,6 @@ impl State {
         persisted.silence_revision = self.silence_revision + (changed_or_removed + added) as u64;
         persisted.outbox.restore_backoff(&self.outbox);
         *self = persisted;
-    }
-
-    fn snapshot(&self) -> Vec<Record> {
-        self.silences
-            .values()
-            .map(|record| Record::Silence((**record).clone()))
-            .chain(
-                self.notifications
-                    .values()
-                    .map(|record| Record::Notification((**record).clone())),
-            )
-            .collect()
     }
 }
 
@@ -485,35 +412,32 @@ impl StoreInner {
         .map_err(|error| StoreError::Io(error.to_string()))?
     }
 
-    fn merge(
+    fn write_silences(
         &self,
         database: Option<&redb::Database>,
-        records: impl ExactSizeIterator<Item = Record>,
+        records: impl ExactSizeIterator<Item = Silence>,
     ) -> Result<bool, StoreError> {
         let mut writes = Vec::with_capacity(records.len());
         for record in records {
             let state = self.state.read().unwrap();
-            let json = match &record {
-                Record::Silence(record) => winning_json(
-                    record,
-                    state.silences.get(&record.id).map(Arc::as_ref),
-                    |record| record.updated_at,
-                ),
-                Record::Notification(record) => winning_json(
-                    record,
-                    state.notifications.get(&record.key).map(Arc::as_ref),
-                    |record| record.updated_at,
-                ),
-            }?;
+            let json = winning_json(
+                &record,
+                state.silences.get(&record.id).map(Arc::as_ref),
+                |s| s.updated_at,
+            )?;
             let Some(json) = json else {
                 return Ok(false);
             };
             writes.push((record, json));
         }
         if let Some(database) = database {
-            disk::write(database, &writes, &[], std::iter::empty())?;
+            disk::write_silences(database, &writes)?;
         }
-        self.state.write().unwrap().apply(writes);
+        let mut state = self.state.write().unwrap();
+        for (silence, _) in writes {
+            state.silences.insert(silence.id, Arc::new(silence));
+            state.silence_revision += 1;
+        }
         Ok(true)
     }
 

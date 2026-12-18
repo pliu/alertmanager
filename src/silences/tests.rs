@@ -5,7 +5,7 @@ use uuid::Version;
 
 use super::*;
 use crate::diagnostics::test_support::capture_logs;
-use crate::store::{Record, RecordExchange, StateStore, Store};
+use crate::store::{StateStore, Store};
 use crate::time::TokioClock;
 
 const RETENTION: Duration = Duration::from_secs(3600);
@@ -301,7 +301,12 @@ async fn writes_advance_updated_at_even_when_the_clock_is_behind() {
     let id = silences.set(input()).await.unwrap();
     let mut record = (*silences.get(id).unwrap()).clone();
     record.updated_at = at(60);
-    assert!(store.merge(Record::Silence(record), at(0)).await.unwrap());
+    assert!(
+        store
+            .commit_silence(None, None, record, at(0))
+            .await
+            .unwrap()
+    );
 
     assert_eq!(
         silences
@@ -352,7 +357,7 @@ async fn pending_active_and_expired_boundaries_apply_to_cached_matches() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cached_alerts_pick_up_writes_and_merges_and_cache_retention_keeps_only_existing_alerts() {
+async fn cached_alerts_pick_up_store_edits_and_retain_only_existing_alerts() {
     let (store, _, silences) = setup();
     let prod = labels("prod");
     let dev = labels("dev");
@@ -362,9 +367,14 @@ async fn cached_alerts_pick_up_writes_and_merges_and_cache_retention_keeps_only_
 
     let second = silences.set(input()).await.unwrap();
     let third = Uuid::new_v4();
-    let mut merged = (*silences.get(first).unwrap()).clone();
-    merged.id = third;
-    assert!(store.merge(Record::Silence(merged), at(0)).await.unwrap());
+    let mut committed = (*silences.get(first).unwrap()).clone();
+    committed.id = third;
+    assert!(
+        store
+            .commit_silence(None, None, committed, at(0))
+            .await
+            .unwrap()
+    );
     let mut expected = [first, second, third];
     expected.sort_unstable();
     assert_eq!(silences.silenced_by(&prod, at(0)), expected);
@@ -415,7 +425,7 @@ async fn direct_extension_applies_to_an_alert_first_checked_after_the_old_end() 
     extended.updated_at = at(9);
     assert!(
         store
-            .merge(Record::Silence(extended), at(11))
+            .commit_silence(None, None, extended, at(11))
             .await
             .unwrap()
     );
@@ -440,7 +450,7 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
     broken.selector = "labels.".into();
     assert!(
         store
-            .merge(Record::Silence(broken.clone()), at(0))
+            .commit_silence(None, None, broken.clone(), at(0))
             .await
             .unwrap()
     );
@@ -454,7 +464,7 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
     extended.expires_at = at(3780);
     assert!(
         store
-            .merge(Record::Silence(extended), at(61))
+            .commit_silence(None, None, extended, at(61))
             .await
             .unwrap()
     );
@@ -462,7 +472,7 @@ async fn invalid_stored_selectors_and_runtime_errors_never_match_and_are_reporte
     broken.comment = "metadata changed".into();
     assert!(
         store
-            .merge(Record::Silence(broken.clone()), at(61))
+            .commit_silence(None, None, broken.clone(), at(61))
             .await
             .unwrap()
     );
@@ -487,9 +497,9 @@ struct PausedMergeStore {
     memory: Store,
     fail_end: bool,
     pause_extensions: bool,
-    merging: Notify,
+    committing: Notify,
     resume: Notify,
-    merged: Notify,
+    committed: Notify,
 }
 
 #[async_trait]
@@ -531,7 +541,7 @@ impl SilenceStore for PausedMergeStore {
                 new.ends_at <= now
             };
         if pause {
-            self.merging.notify_one();
+            self.committing.notify_one();
             self.resume.notified().await;
             if self.fail_end {
                 return Err(StoreError::Io("simulated end failure".into()));
@@ -539,7 +549,7 @@ impl SilenceStore for PausedMergeStore {
         }
         let result = self.memory.commit_silence(previous, ended, new, now).await;
         if pause {
-            self.merged.notify_one();
+            self.committed.notify_one();
         }
         result
     }
@@ -562,7 +572,7 @@ async fn cancelled_replacement_still_ends_the_old_silence() {
             .await
     });
 
-    tokio::time::timeout(Duration::from_secs(1), store.merging.notified())
+    tokio::time::timeout(Duration::from_secs(1), store.committing.notified())
         .await
         .unwrap();
     let prod = labels("prod");
@@ -570,7 +580,7 @@ async fn cancelled_replacement_still_ends_the_old_silence() {
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     store.resume.notify_one();
-    tokio::time::timeout(Duration::from_secs(1), store.merged.notified())
+    tokio::time::timeout(Duration::from_secs(1), store.committed.notified())
         .await
         .unwrap();
     let remaining = silences.silenced_by(&prod, at(0));
@@ -631,7 +641,7 @@ async fn in_place_extension_applies_to_an_alert_checked_while_the_write_is_pendi
             })
             .await
     });
-    tokio::time::timeout(Duration::from_secs(1), store.merging.notified())
+    tokio::time::timeout(Duration::from_secs(1), store.committing.notified())
         .await
         .unwrap();
     tokio::time::advance(Duration::from_millis(10)).await;

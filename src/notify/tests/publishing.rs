@@ -6,7 +6,7 @@ use crate::{
     notify::Notifier,
     queue::{InMemoryQueue, Status},
     silences::Silences,
-    store::{Outbox, RecordExchange, StateStore, Store},
+    store::{NotificationKey, NotificationLog, Outbox, StateStore, Store},
     time::TokioClock,
 };
 
@@ -41,7 +41,11 @@ async fn outbox_survives_restart_and_history_expiry_without_an_alert_replay() {
     assert_eq!(heads.len(), 1);
     assert_eq!(heads[0].status, Status::Firing);
     assert_eq!(store.purge(at(1_000_000)).await.unwrap(), 1);
-    assert!(store.snapshot().is_empty());
+    assert!(
+        store
+            .notification(&NotificationKey::for_group(heads[0].group_key.clone()))
+            .is_none()
+    );
     drop(notifier);
     drop(store);
 

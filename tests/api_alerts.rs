@@ -6,7 +6,7 @@ use std::time::Duration;
 use alertmanager::alerts::LabelSet;
 use alertmanager::pipeline::App;
 use alertmanager::silences::SilenceInput;
-use alertmanager::store::{RecordExchange, Store};
+use alertmanager::store::{NotificationKey, NotificationLog, Store};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
@@ -95,7 +95,10 @@ route:
     assert_eq!(predicted[1]["labels"], json!({"alertname":"Down"}));
     assert!(app.alerts().fingerprints().is_empty());
     assert_eq!(app.active_pipeline().await.group_count(), 0);
-    assert!(records.snapshot().is_empty());
+    for group in predicted {
+        let key = NotificationKey::for_group(group["groupKey"].as_str().unwrap().into());
+        assert!(records.notification(&key).is_none());
+    }
 
     empty_ok(post(&router, input.to_string()).await).await;
     let actual = get(&router, GROUPS, &[], StatusCode::OK).await;

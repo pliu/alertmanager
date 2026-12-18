@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Keeps silences, group notification history and the local outbox durably, and defines how two versions of a record are merged. This is the part that a cluster would share. It does not decide what a silence or record means.
+Keeps silences, group notification history and the outbox in one local store. The store checks for conflicting writes and commits each notification decision together with its event.
 
 ## Interface
 
@@ -36,8 +36,6 @@ pub struct NotificationEntry {
     pub expires_at: DateTime<Utc>,
 }
 
-pub enum Record { Silence(Silence), Notification(NotificationEntry) }
-
 #[async_trait]
 pub trait SilenceStore: Send + Sync {
     fn silence(&self, id: Uuid) -> Option<Arc<Silence>>;
@@ -59,14 +57,6 @@ pub trait StateStore: SilenceStore + NotificationLog {
     async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
 }
 
-#[async_trait]
-pub trait RecordExchange: Send + Sync {
-    /// Merges one record. Returns whether it replaced the stored version.
-    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
-    /// All records, for a full exchange between instances.
-    fn snapshot(&self) -> Vec<Record>;
-}
-
 pub struct Store;
 impl Store {
     pub fn open(data_dir: &Path) -> Result<Store, StoreError>;
@@ -80,17 +70,16 @@ pub enum StoreError { StaleNotification, Locked, UnsupportedVersion(u32), Corrup
 
 - `silences` reads and writes `Silence` records. `notify` reads and writes `NotificationEntry` records.
 - `server` opens the store after validating the configuration. Pipeline maintenance calls `purge` every 15 minutes.
-- Only backends that exchange records need `RecordExchange`. A later clustering layer can wrap `Store`. It would forward each record merged locally to its peers and call `merge` on the inner store for received ones. Callers would not change.
 
 ## Behavior
 
-### Merge rule
+### Local updates
 
-A record replaces the stored one with the same ID or key if its `updated_at` is later. If the times are equal, the record whose JSON encoding is greater in byte order wins. The result therefore does not depend on the order or number of merges. Identical records change nothing.
+A record replaces the stored one with the same ID or key if its `updated_at` is later. If the times are equal, the record whose JSON encoding is greater in byte order wins. Identical records change nothing.
 
 Expiration by silence ID recovers any ambiguous write and checks the latest end time under the same writer lock. Even a successful no-op expiration checks recovered state.
 
-A record whose `expires_at` has passed is ignored, so that an old copy cannot bring back a purged record.
+Silence writes reject records whose `expires_at` has passed.
 
 Notification decisions check both the record deadline and each unseen member’s recovery deadline, including legacy records. An expired version may still supply the previous `updated_at` for monotonic writes. Only `purge` physically deletes records. Ending a silence is an update of `ends_at`.
 
@@ -113,9 +102,7 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 - `commit_notification` compares the previous history against recovered state before committing. A stale decision fails without appending an event. Notification history and any new event are committed in one transaction. The publisher removes a row only after a matching acknowledgement. Group history expiry, silence expiry and configuration reload never delete pending events.
 - An idle writer starts a notification transaction immediately. Under load it takes up to 128 waiting decisions and acknowledgements together. It checks each decision against recovered history and earlier accepted changes in the batch. A stale decision fails independently. Duplicate acknowledgements remove the matching group head at most once.
 - The writer uses immediate durability and two-phase commit for the entire batch. It publishes all accepted history and outbox changes under one cache write lock after commit. Cancelling a waiting request removes it from the queue. Once selected, the blocking worker finishes the transaction even if callers cancel.
-- `snapshot` and `merge` cover silences and history. Outbox rows are local and excluded from state exchange. A full database backup includes them.
 - `commit_silence` compares the previously read silence with the recovered version under the writer lock. A changed or expired version rejects the edit before either record is written.
 - When replacing a silence, `commit_silence` checks both records, commits them in one transaction and publishes the pair under one cache write lock. A failed comparison changes neither record.
-- `merge` is serialized by one async lock. It compares, commits a durable transaction on a blocking thread, then updates memory. When it returns, the change survives a crash.
 - If a commit returns an I/O error, the writer marks its handle for recovery and wakes the publisher. The next serialized operation reopens the database to resolve an ambiguous commit before proceeding. Surviving group heads keep their retry deadlines by event ID. Recovery errors reach every caller in the selected batch.
 - If another process has the file open, `open` returns `Locked`. Ordinary file access and read failures return `Io`. Malformed headers, truncated files and invalid records return `Corrupt`. An unknown version or unreadable record also prevents startup. The server never discards state by itself.

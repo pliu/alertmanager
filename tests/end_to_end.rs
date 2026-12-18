@@ -374,7 +374,7 @@ async fn accepts_a_prometheus_v2_alert_payload() {
 #[cfg(unix)]
 #[tokio::test]
 async fn nested_routes_and_receivers_deduplicate_after_restart() {
-    use alertmanager::store::{Record, RecordExchange, Store};
+    use alertmanager::store::{NotificationKey, NotificationLog, Store};
     use std::collections::BTreeSet;
     let mut server = Harness::new().await;
     let yaml = include_str!("fixtures/alertmanager.yml");
@@ -418,19 +418,12 @@ async fn nested_routes_and_receivers_deduplicate_after_restart() {
     server.stop().await;
     {
         let disk = Store::open(&server.data_dir()).unwrap();
-        let actual: BTreeSet<_> = disk
-            .snapshot()
-            .into_iter()
-            .filter_map(|record| match record {
-                Record::Notification(n) => Some(n.key.group_key),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(actual.len(), expected.len());
-        assert_eq!(
-            actual,
-            BTreeSet::from(expected.map(|(_, key)| key.to_string()))
-        );
+        for (_, key) in expected {
+            assert!(
+                disk.notification(&NotificationKey::for_group(key.into()))
+                    .is_some()
+            );
+        }
     }
     server.start().await;
     server.ingest(&alerts).await;

@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use alertmanager::store::{
-    NotificationEntry, NotificationKey, NotificationLog, Record, RecordExchange, Silence,
-    SilenceStore, StateStore, Store, StoreError,
+    NotificationEntry, NotificationKey, NotificationLog, Silence, SilenceStore, StateStore, Store,
+    StoreError,
 };
 use async_trait::async_trait;
 use axum::Router;
@@ -179,8 +179,10 @@ async fn lists_two_silences_in_each_state_in_order_and_applies_state_filters() {
         let ends_at = end.parse::<DateTime<Utc>>().unwrap();
         assert!(
             store
-                .merge(
-                    Record::Silence(Silence {
+                .commit_silence(
+                    None,
+                    None,
+                    Silence {
                         id,
                         selector: SELECTOR.into(),
                         starts_at: start.parse().unwrap(),
@@ -189,7 +191,7 @@ async fn lists_two_silences_in_each_state_in_order_and_applies_state_filters() {
                         comment: "Maintenance".into(),
                         updated_at: now,
                         expires_at: ends_at + TimeDelta::hours(1),
-                    }),
+                    },
                     now,
                 )
                 .await
