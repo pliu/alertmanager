@@ -45,7 +45,6 @@ pub struct Global {
     #[serde(serialize_with = "serialize_duration")]
     pub resolve_timeout: Duration,
     pub max_groups: usize,
-    pub max_reload_buffer_alerts: usize,
 }
 
 #[derive(Debug)]
@@ -150,22 +149,20 @@ fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> 
         validation.duration(&global, "resolve_timeout", DEFAULT_RESOLVE, false)
     });
 
-    let mut limit = |name| {
-        let Some(node) = root.get("global").and_then(|g| g.get(name)) else {
-            return 0;
-        };
-        node.unsigned()
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or_else(|| {
-                validation.problem(
-                    node.path,
-                    format!("expected a value from 0 through {}", usize::MAX),
-                );
-                0
-            })
-    };
-    let max_groups = limit("max_groups");
-    let max_reload_buffer_alerts = limit("max_reload_buffer_alerts");
+    let max_groups = root
+        .get("global")
+        .and_then(|g| g.get("max_groups"))
+        .map_or(0, |node| {
+            node.unsigned()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or_else(|| {
+                    validation.problem(
+                        node.path,
+                        format!("expected a value from 0 through {}", usize::MAX),
+                    );
+                    0
+                })
+        });
     let mut time_intervals = BTreeMap::new();
     let mut interval_names = BTreeSet::new();
     for node in root.list("time_intervals") {
@@ -214,7 +211,6 @@ fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> 
         global: Global {
             resolve_timeout,
             max_groups,
-            max_reload_buffer_alerts,
         },
         route: route.expect("validated configuration has a root route"),
         teams: BTreeMap::new(),

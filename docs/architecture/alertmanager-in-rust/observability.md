@@ -27,10 +27,17 @@ Scrape `GET /metrics`. See the [metric definitions](modules/server.md#metrics) a
 | `alertmanager_dispatcher_aggregation_groups` | Current dispatcher groups across all teams, including any awaiting resolution cleanup. |
 | `alertmanager_notifications_total{integration,team,node}` | Publish calls started with `integration="queue"` |
 | `alertmanager_notifications_acknowledged_total{integration,team,node}` | Accepted publications, including intentional repeats. The event may still be waiting in memory. |
-| `alertmanager_notifications_failed_total{integration,team,node}` | Unsuccessful or cancelled publications. Recording history can fail separately after acceptance. |
+| `alertmanager_notifications_failed_total{integration,team,node}` | Unsuccessful or cancelled queue attempts. The event stays pending. |
+| `alertmanager_outbox_pending` | Committed events awaiting acknowledgement or local removal, including in-flight events |
+| `alertmanager_outbox_oldest_age_seconds` | Age of the oldest pending group head since its decision, zero when empty |
+| `alertmanager_outbox_retries_total` | Additional queue attempts in this process. The first attempt after restart counts as a fresh attempt. |
+| `alertmanager_outbox_commit_failures_total` | Group decision transactions that returned errors, including stale history conflicts |
+| `alertmanager_outbox_storage_failures_total` | Publisher failures reading or removing outbox events |
 | `alertmanager_notification_latency_seconds` | Time spent publishing, excluding downstream processing |
 | `alertmanager_selector_errors_total` | Runtime failures of route, silence or inhibition selectors |
 | `alertmanager_config_last_reload_successful` and `alertmanager_config_last_reload_success_timestamp_seconds` | A partial or rejected reload sets the gauge to zero. The timestamp tracks the last clean load. |
+
+Monitor free space on the data volume. A growing backlog and increasing oldest age indicate a stalled publisher or slow queue. Pending events have no expiry. Investigate transaction errors even when the backlog is empty because new decisions may be failing before they reach the outbox. Avoid deleting the state file during recovery.
 
 A useful first check in Prometheus is to look for nodes with recent publication failures.
 
@@ -52,14 +59,14 @@ Keep metrics independent of receiver transport. Assign each counter to the modul
 
 | Proposed metric | Count or observation |
 |---|---|
-| `alertmanager_alerts_rejected_total{reason}` | Valid alert entries refused at admission, by group capacity, reload buffer, shutdown or planning failure. Count malformed request bodies separately because their size in alerts is unknown. |
+| `alertmanager_alerts_rejected_total{reason}` | Valid alert entries refused at admission, by group capacity, shutdown or planning failure. Count malformed request bodies separately because their size in alerts is unknown. |
 | `alertmanager_alerts_routed_total{team,node}` | One published revision per direct route, including cache hits. Keep reload replay separate from new submissions. |
 | `alertmanager_groups_created_total{team,node}` and `alertmanager_groups_active{team,node}` | New groups and currently held groups. Count only the incoming generation during drain. |
 | `alertmanager_group_size` and `alertmanager_group_flush_delay_seconds` | Member count at flush and lateness relative to the scheduled deadline. Use a monotonic clock for durations. |
 | `alertmanager_group_flushes_total{outcome}` | Completed, failed or interrupted flushes. A completed flush can contain zero sends. |
 | `alertmanager_notifications_skipped_total{reason}` | One decision per group and integration, with a fixed set of reasons such as no eligible members or deduplication. Record per-member suppression separately so a partially muted group can still send. |
 | `alertmanager_notifications_succeeded_total{integration,team,node}` | External consumer metric for final destination acceptance. Track subsequent persistence failures independently. |
-| `alertmanager_notification_retries_total{integration,team,node}` and `alertmanager_notification_log_write_failures_total{operation}` | Additional attempts and failed writes, including retirement and recovery of pending history. |
+| `alertmanager_notification_retries_total{integration,team,node}` and `alertmanager_notification_log_write_failures_total{operation}` | Break down retries by publishing node and failed writes by operation. |
 
 Use configured owners and node names for routing metrics and `shared` for the fallback. Keep outcome and reason values finite. Budget series for configuration churn and remove obsolete series after old generations drain. Avoid combining every dimension on histograms. Fingerprints, group keys, arbitrary labels, URLs, exception text and trace IDs belong outside metric labels. Keep dry runs separate from real traffic.
 

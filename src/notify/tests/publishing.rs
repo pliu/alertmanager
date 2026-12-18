@@ -3,18 +3,17 @@ use crate::{
     dispatch::Flusher,
     inhibition::Inhibitor,
     metrics::Metrics,
-    notify::{Notifier, Runtime},
+    notify::Notifier,
     queue::{InMemoryQueue, Status},
     silences::Silences,
-    store::{StateStore, Store},
+    store::{Outbox, StateStore, Store},
     suppression::Suppression,
     time::TokioClock,
 };
 
-fn notifier(queue: Arc<InMemoryQueue>, store: Arc<Store>) -> Notifier {
+fn notifier(store: Arc<Store>) -> Notifier {
     let clock = Arc::new(TokioClock::new(at(0)));
     Notifier::build(
-        queue,
         Suppression {
             silences: Arc::new(Silences::new(store.clone(), clock.clone(), REPEAT)),
             inhibitor: Arc::new(Inhibitor::new(vec![])),
@@ -23,37 +22,52 @@ fn notifier(queue: Arc<InMemoryQueue>, store: Arc<Store>) -> Notifier {
         clock,
         URL.parse().unwrap(),
         REPEAT,
-        Runtime {
-            pending: Default::default(),
-            metrics: Metrics::new().publications,
-        },
+        Metrics::new().publications,
     )
 }
 
 #[tokio::test]
-async fn only_acknowledged_publications_advance_history() {
-    let queue = Arc::new(InMemoryQueue::new(1.try_into().unwrap()));
-    let store = Arc::new(Store::in_memory());
-    let publisher = notifier(queue.clone(), store.clone());
+async fn outbox_survives_restart_and_history_expiry_without_an_alert_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let notifier = notifier(store.clone());
     let firing = || flush(vec![alert("n", -1, 1)], at(0));
     let resolved = || flush(vec![alert("n", -1, 1)], at(2));
-
-    publisher.flush(firing()).await.unwrap_err();
+    notifier.flush(firing()).await.unwrap();
+    notifier.flush(firing()).await.unwrap();
+    notifier.flush(resolved()).await.unwrap();
+    notifier.flush(resolved()).await.unwrap();
+    assert_eq!(store.stats().pending, 2);
+    let heads = store.heads(&Default::default(), 10).await.unwrap().0;
+    assert_eq!(heads.len(), 1);
+    assert_eq!(heads[0].status, Status::Firing);
+    assert_eq!(store.purge(at(1_000_000)).await.unwrap(), 1);
     assert!(store.snapshot().is_empty());
+    drop(notifier);
+    drop(store);
+
+    let reopened = Arc::new(Store::open(dir.path()).unwrap());
+    assert_eq!(reopened.stats().pending, 2);
+    let queue = Arc::new(InMemoryQueue::new(2.try_into().unwrap()));
     let mut events = queue.subscribe();
-    publisher.flush(firing()).await.unwrap();
-    // An unchanged group skips even when the subscriber is full.
-    publisher.flush(firing()).await.unwrap();
-    publisher.flush(resolved()).await.unwrap_err();
-    let first = events.try_recv().unwrap();
-    assert_eq!(first.status, Status::Firing);
-    publisher.flush(resolved()).await.unwrap();
-    publisher.flush(resolved()).await.unwrap();
-    let second = events.try_recv().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(crate::queue::publisher::run(
+        reopened.clone(),
+        queue,
+        Metrics::new().publications,
+        stopped,
+        Duration::from_secs(1),
+    ));
+    let first = events.recv().await.unwrap();
+    assert_eq!(first, heads[0]);
+    let second = events.recv().await.unwrap();
     assert_eq!(second.status, Status::Resolved);
     assert_eq!(first.group_key, second.group_key);
     assert_ne!(first.id, second.id);
-    assert!(events.try_recv().is_err());
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    drop(reopened);
+    assert_eq!(Store::open(dir.path()).unwrap().stats().pending, 0);
 }
 
 #[tokio::test]
@@ -96,26 +110,34 @@ impl crate::store::NotificationLog for FailOnce {
     }
     async fn write_notification(
         &self,
-        entry: crate::store::NotificationEntry,
+        entry: NotificationEntry,
         now: DateTime<Utc>,
     ) -> Result<bool, crate::store::StoreError> {
+        self.backing.write_notification(entry, now).await
+    }
+    async fn commit_notification(
+        &self,
+        previous: Option<Arc<NotificationEntry>>,
+        entry: NotificationEntry,
+        event: Option<Notification>,
+    ) -> Result<(), crate::store::StoreError> {
         if entry.firing.is_empty() && self.fail.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return Err(crate::store::StoreError::Io(
                 "injected resolution commit failure".into(),
             ));
         }
-        self.backing.write_notification(entry, now).await
+        self.backing
+            .commit_notification(previous, entry, event)
+            .await
     }
 }
 
 #[tokio::test]
-async fn accepted_resolution_then_log_failure_then_refire() {
-    let queue = Arc::new(InMemoryQueue::new(3.try_into().unwrap()));
-    let mut events = queue.subscribe();
+async fn failed_commit_does_not_retire_the_firing_before_resolution_retry() {
     let store = Arc::new(Store::in_memory());
-    let mut publisher = notifier(queue, store.clone());
+    let mut publisher = notifier(store.clone());
     publisher.store = Arc::new(FailOnce {
-        backing: store,
+        backing: store.clone(),
         fail: true.into(),
     });
     publisher
@@ -126,11 +148,88 @@ async fn accepted_resolution_then_log_failure_then_refire() {
         .flush(flush(vec![alert("n", -1, 1)], at(2)))
         .await
         .unwrap_err();
+    assert_eq!(store.stats().pending, 1);
+    publisher
+        .flush(flush(vec![alert("n", -1, 1)], at(3)))
+        .await
+        .unwrap();
     publisher
         .flush(flush(vec![alert("n", -1, 60)], at(4)))
         .await
         .unwrap();
     for expected in [Status::Firing, Status::Resolved, Status::Firing] {
-        assert_eq!(events.try_recv().unwrap().status, expected);
+        let head = store
+            .heads(&Default::default(), 1)
+            .await
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+        assert_eq!(head.status, expected);
+        store.acknowledge(&head).await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ambiguous_publications_retry_the_same_snapshot_before_the_resolution() {
+    use crate::queue::{NotificationQueue, PublishError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    struct Uncertain {
+        observed: mpsc::UnboundedSender<Arc<Notification>>,
+        attempts: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl NotificationQueue for Uncertain {
+        async fn publish(&self, event: Arc<Notification>) -> Result<(), PublishError> {
+            self.observed.send(event).unwrap();
+            match self.attempts.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(PublishError::Unknown),
+                1 => std::future::pending().await,
+                _ => Ok(()),
+            }
+        }
+    }
+    let (observed, mut received) = mpsc::unbounded_channel();
+    let store = Arc::new(Store::in_memory());
+    let notifier = notifier(store.clone());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(crate::queue::publisher::run(
+        store.clone(),
+        Arc::new(Uncertain {
+            observed,
+            attempts: AtomicUsize::new(0),
+        }),
+        Metrics::new().publications,
+        stopped,
+        Duration::from_secs(1),
+    ));
+    notifier
+        .flush(flush(vec![alert("n", -1, 1)], at(0)))
+        .await
+        .unwrap();
+    let first = received.recv().await.unwrap();
+    notifier
+        .flush(flush(vec![alert("n", -1, 1)], at(2)))
+        .await
+        .unwrap();
+    assert_eq!(store.stats().pending, 2);
+    let next = || Duration::from_secs(35);
+    for _ in 0..2 {
+        let retry = tokio::time::timeout(next(), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, retry);
+    }
+    let resolution = tokio::time::timeout(next(), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolution.status, Status::Resolved);
+    assert_ne!(resolution.id, first.id);
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    assert_eq!(store.stats().pending, 0);
 }

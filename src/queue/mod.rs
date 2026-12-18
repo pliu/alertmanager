@@ -1,5 +1,6 @@
 //! Notification publishing boundary. Success transfers responsibility to the queue.
 mod memory;
+pub(crate) mod publisher;
 pub use memory::InMemoryQueue;
 
 use std::collections::BTreeMap;
@@ -12,8 +13,8 @@ use uuid::Uuid;
 
 /// A publisher must acknowledge only after accepting the complete snapshot.
 /// Backend retries within this call must reuse the event ID and payload.
-/// Errors and cancellation leave history unchanged. A later flush evaluates
-/// current group state and can produce a new ID even after an ambiguous result.
+/// Errors and cancellation leave the immutable outbox record pending.
+/// Every retry, including after a restart, uses the same ID and payload.
 #[async_trait]
 pub trait NotificationQueue: Send + Sync {
     async fn publish(&self, event: Arc<Notification>) -> Result<(), PublishError>;

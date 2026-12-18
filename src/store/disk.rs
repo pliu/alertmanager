@@ -13,7 +13,10 @@ use uuid::Uuid;
 
 use super::{NotificationEntry, NotificationKey, Record, Silence, State, StoreError};
 
-const VERSION: u32 = 1;
+use crate::queue::Notification;
+
+const VERSION: u32 = 2;
+const OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("outbox");
 pub(super) const META: TableDefinition<&str, u32> = TableDefinition::new("meta");
 pub(super) const SILENCES: TableDefinition<&str, &[u8]> = TableDefinition::new("silences");
 const NOTIFICATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("notifications");
@@ -196,6 +199,7 @@ fn initialize(database: &Database) -> Result<(), StoreError> {
         .map_err(io_error)?;
     tx.open_table(SILENCES).map_err(io_error)?;
     tx.open_table(NOTIFICATIONS).map_err(io_error)?;
+    tx.open_table(OUTBOX).map_err(io_error)?;
     tx.commit().map_err(io_error)
 }
 
@@ -207,7 +211,7 @@ fn load(database: &Database) -> Result<State, StoreError> {
         .map_err(read_error)?
         .ok_or_else(|| corrupt("missing state format version"))?
         .value();
-    if version != VERSION {
+    if version != 1 && version != VERSION {
         return Err(StoreError::UnsupportedVersion(version));
     }
 
@@ -233,14 +237,67 @@ fn load(database: &Database) -> Result<State, StoreError> {
             .notifications
             .insert(record.key.clone(), Arc::new(record));
     }
+    if version == 1 {
+        // Upgrade only after validating the whole old store. A v1 binary
+        // must refuse to run against a database with pending events.
+        let write = begin_write(database)?;
+        write.open_table(OUTBOX).map_err(io_error)?;
+        write
+            .open_table(META)
+            .map_err(io_error)?
+            .insert("version", VERSION)
+            .map_err(io_error)?;
+        write.commit().map_err(io_error)?;
+    } else {
+        let events = tx.open_table(OUTBOX).map_err(read_error)?;
+        for row in events.iter().map_err(read_error)? {
+            let (sequence, value) = row.map_err(read_error)?;
+            state
+                .outbox
+                .push(sequence.value(), decode(value.value(), "outbox")?, false);
+        }
+    }
     Ok(state)
+}
+
+pub(super) fn read_events(
+    database: &Database,
+    keys: impl Iterator<Item = (u64, Uuid)>,
+) -> Result<Vec<Arc<Notification>>, StoreError> {
+    let tx = database.begin_read().map_err(read_error)?;
+    let table = tx.open_table(OUTBOX).map_err(read_error)?;
+    keys.map(|(sequence, id)| {
+        let value = table
+            .get(sequence)
+            .map_err(read_error)?
+            .ok_or_else(|| corrupt("missing outbox event"))?;
+        let event: Notification = decode(value.value(), "outbox")?;
+        if event.id != id {
+            return Err(corrupt("outbox event ID mismatch"));
+        }
+        Ok(Arc::new(event))
+    })
+    .collect()
+}
+
+pub(super) fn acknowledge(database: &Database, sequence: u64) -> Result<(), StoreError> {
+    let tx = begin_write(database)?;
+    tx.open_table(OUTBOX)
+        .map_err(io_error)?
+        .remove(sequence)
+        .map_err(io_error)?;
+    tx.commit().map_err(io_error)
 }
 
 fn notification_key(key: &NotificationKey) -> Result<String, StoreError> {
     serde_json::to_string(&[&key.group_key, &key.receiver, &key.integration]).map_err(corrupt)
 }
 
-pub(super) fn insert(database: &Database, writes: &[(Record, Vec<u8>)]) -> Result<(), StoreError> {
+pub(super) fn insert(
+    database: &Database,
+    writes: &[(Record, Vec<u8>)],
+    pending: Option<&(u64, Notification)>,
+) -> Result<(), StoreError> {
     let tx = begin_write(database)?;
     for (record, json) in writes {
         let (table, key) = match record {
@@ -251,6 +308,18 @@ pub(super) fn insert(database: &Database, writes: &[(Record, Vec<u8>)]) -> Resul
             .map_err(io_error)?
             .insert(key.as_str(), json.as_slice())
             .map_err(io_error)?;
+    }
+    if let Some((sequence, event)) = pending {
+        let bytes = super::encode(event)?;
+        if tx
+            .open_table(OUTBOX)
+            .map_err(io_error)?
+            .insert(*sequence, bytes.as_slice())
+            .map_err(io_error)?
+            .is_some()
+        {
+            return Err(corrupt("outbox sequence already exists"));
+        }
     }
     tx.commit().map_err(io_error)
 }

@@ -1,7 +1,6 @@
 pub mod decision;
 mod history;
 mod message;
-pub(crate) use history::PendingWrites;
 
 use std::{sync::Arc, time::Duration};
 
@@ -9,8 +8,7 @@ pub use crate::dispatch::FlushError;
 use crate::{
     alerts::Alert,
     dispatch::{Flush, Flusher},
-    metrics::Publication,
-    queue::{Notification, NotificationQueue},
+    queue::Notification,
     store::{NotificationKey, NotificationLog},
     suppression::Suppression,
     time::Clock,
@@ -20,15 +18,8 @@ pub use decision::{DecideInput, Decision, decide};
 use history::Update;
 use url::Url;
 
-pub(crate) struct Runtime {
-    pub pending: PendingWrites,
-    pub metrics: crate::metrics::PublishMetrics,
-}
-
 pub struct Notifier {
-    pending: PendingWrites,
     metrics: crate::metrics::PublishMetrics,
-    queue: Arc<dyn NotificationQueue>,
     suppression: Suppression,
     store: Arc<dyn NotificationLog>,
     clock: Arc<dyn Clock>,
@@ -55,18 +46,15 @@ fn normalize_external_url(url: &Url) -> String {
 
 impl Notifier {
     pub(crate) fn build(
-        queue: Arc<dyn NotificationQueue>,
         suppression: Suppression,
         store: Arc<dyn NotificationLog>,
         clock: Arc<dyn Clock>,
         external_url: Url,
         retention: Duration,
-        runtime: Runtime,
+        metrics: crate::metrics::PublishMetrics,
     ) -> Self {
         Self {
-            pending: runtime.pending,
-            metrics: runtime.metrics,
-            queue,
+            metrics,
             suppression,
             store,
             clock,
@@ -105,13 +93,13 @@ impl Notifier {
         classified
     }
 
-    async fn publish(&self, flush: &Flush) -> Result<(), String> {
+    async fn commit(&self, flush: &Flush) -> Result<(), String> {
         let alerts = self.classify(flush).await;
         let key = NotificationKey::for_group(flush.group_key.clone());
         let retention = self
             .retention
             .max(flush.route.repeat_interval.saturating_mul(2));
-        let entry = self.latest(&key);
+        let entry = self.store.notification(&key);
         let input = DecideInput {
             entry: entry.as_deref(),
             firing: &alerts.firing,
@@ -120,43 +108,42 @@ impl Notifier {
             repeat_interval: flush.route.repeat_interval,
             now: flush.now,
         };
-        let update = match decide(input) {
-            Decision::Skip => return self.retry_pending(&key).await,
-            Decision::RecordOnly { firing } => Update::retire(
-                flush,
-                input.entry.expect("retirement requires history"),
-                firing,
+        let (update, event) = match decide(input) {
+            Decision::Skip => return Ok(()),
+            Decision::RecordOnly { firing } => (
+                Update::retire(
+                    flush,
+                    input.entry.expect("retirement requires history"),
+                    firing,
+                ),
+                None,
             ),
-            Decision::Send { alerts, firing } => {
-                // A failed publication must not resurrect muted resolutions.
-                if let Some(remaining) = input.retirement() {
-                    let old = input.entry.expect("retirement requires history");
-                    self.record(
-                        &key,
-                        Update::retire(flush, old, remaining),
-                        flush.now,
-                        retention,
-                    )
-                    .await?;
-                }
-                let event = Arc::new(Notification::snapshot(flush, &alerts, &self.external_url));
-                let publication = Publication::start(&self.metrics, &flush.route);
-                self.queue
-                    .publish(event)
-                    .await
-                    .map_err(|err| err.to_string())?;
-                publication.succeed();
-                Update::sent(flush, input.entry, firing)
-            }
+            Decision::Send { alerts, firing } => (
+                Update::sent(flush, input.entry, firing),
+                Some(Notification::snapshot(flush, &alerts, &self.external_url)),
+            ),
         };
-        self.record(&key, update, flush.now, retention).await
+        let next = update.entry(
+            key,
+            entry.as_deref(),
+            self.clock.now(),
+            flush.now,
+            retention,
+        );
+        self.store
+            .commit_notification(entry, next, event)
+            .await
+            .map_err(|err| {
+                self.metrics.commit_failed.inc();
+                format!("notification transaction failed: {err}")
+            })
     }
 }
 
 #[async_trait]
 impl Flusher for Notifier {
     async fn flush(&self, flush: Flush) -> Result<(), FlushError> {
-        self.publish(&flush).await.map_err(FlushError)
+        self.commit(&flush).await.map_err(FlushError)
     }
 }
 

@@ -135,7 +135,7 @@ impl Dispatcher {
             .max()
             .unwrap_or(0);
         self.mode
-            .send_replace(DispatchMode::Buffering { inherited_through });
+            .send_replace(DispatchMode::Staged { inherited_through });
         self.publish(batch);
     }
 
@@ -171,7 +171,7 @@ impl Dispatcher {
     pub(crate) fn activate(&self, deadlines: &Deadlines) {
         let mut groups = self.state.groups();
         let now = self.state.clock.now();
-        let DispatchMode::Buffering { inherited_through } =
+        let DispatchMode::Staged { inherited_through } =
             self.mode.send_replace(DispatchMode::Running)
         else {
             unreachable!("only staged dispatchers can be activated");

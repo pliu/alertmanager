@@ -450,6 +450,14 @@ impl SilenceStore for FailingStore {
 }
 #[async_trait]
 impl NotificationLog for FailingStore {
+    async fn commit_notification(
+        &self,
+        previous: Option<Arc<NotificationEntry>>,
+        entry: NotificationEntry,
+        event: Option<alertmanager::queue::Notification>,
+    ) -> Result<(), StoreError> {
+        self.inner.commit_notification(previous, entry, event).await
+    }
     fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
         self.inner.notification(key)
     }
@@ -463,6 +471,9 @@ impl NotificationLog for FailingStore {
 }
 #[async_trait]
 impl StateStore for FailingStore {
+    fn outbox(&self) -> &dyn alertmanager::store::Outbox {
+        self.inner.outbox()
+    }
     fn snapshot(&self) -> Vec<Record> {
         self.inner.snapshot()
     }

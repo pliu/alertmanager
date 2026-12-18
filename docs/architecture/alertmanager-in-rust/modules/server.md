@@ -72,7 +72,7 @@ Import `App`, `Pipeline`, `IngestError` and `ReloadError` from `alertmanager::pi
 
 The lifecycle lock serializes reload and shutdown. `pipeline/ingestion.rs` registers requests in FIFO order. Each request pins the incoming pipeline with a shared generation lock and records the batch time before releasing registration. Timestamp defaults, firing and resolved counters, and merges all use this time. Registration ends as soon as the request has queued for admission. Up to eight batches can prepare routing plans concurrently, including batches waiting to publish. A later batch can finish evaluating its selectors first, but it must wait its turn to publish. Cancelling a request releases its place.
 
-Only the request at the head of the admission queue checks group capacity, reserves reload buffer slots and publishes to the live indexes. At capacity it can discard an already settled resolution before retrying admission. Unknown resolutions still require capacity. The publication lock keeps snapshots consistent while the pipeline stores the latest revision per fingerprint, observes inhibition sources, updates the route cache and dispatches the batch.
+Only the request at the head of the admission queue checks group capacity and publishes to the live indexes. At capacity it can discard an already settled resolution before retrying admission. Unknown resolutions still require capacity. The publication lock keeps snapshots consistent while the pipeline stores the latest revision per fingerprint, observes inhibition sources, updates the route cache and dispatches the batch.
 
 Reload takes the generation lock exclusively for staging and activation. This keeps each batch on the same configuration from timestamp defaults through publication. New submissions during the old dispatcher's drain use the staged pipeline. Garbage collection and shutdown also take the exclusive lock. Persistent purge uses the store writer independently.
 
@@ -90,24 +90,24 @@ sequenceDiagram
   R->>R: load and check file
   R->>N: build
   R->>N: check capacity and seed groups without timers
-  R->>O: stop starting deliveries
+  R->>O: stop starting group flushes
   R->>N: switch ingestion and API reads to staged groups
   par During drain
-    O-->>R: finish deliveries within 5 s and return pending members and deadlines
+    O-->>R: finish local decisions within 5 s and return pending members and deadlines
   and
     N->>N: accept and merge alert updates
   end
   R->>N: reconcile inherited revisions and start timers
 ```
 
-- Validate the configuration and check capacity before the old pipeline stops. A rejected reload leaves the active pipeline in place. The same `Arc<dyn NotificationQueue>` is passed to every generation.
+- Validate the configuration and check capacity before the old pipeline stops. A rejected reload leaves the active pipeline in place. A single publisher owns the queue across generations. A slow queue does not delay reload.
 - The new pipeline gets all firing alerts from the alert store, plus the alerts that the old groups still held. The second part has resolved alerts whose notification is still pending. If an alert is in both, the higher `revision` is used.
 - For the same group, even after a receiver map edit, the dispatcher preserves the running interval deadline when the interval is unchanged. During the initial wait it takes the earlier of the saved and fresh deadlines. Repeated reloads cannot indefinitely delay the first delivery. The server rejects a reload if the new group limit cannot accommodate existing alerts.
 - Preflight and handoff count an ended alert only in groups that still hold it. A grace interruption makes the group due immediately. Accepted events keep their original routing and membership. The inhibitor only receives live sources.
 - During drain, incoming requests use the replacement's defaults, routes, inhibition rules and group limit. The HTTP API shows these changes immediately. The Rust `App::pipeline()` accessor still returns the active delivery pipeline until activation.
-- The replacement's `global.max_reload_buffer_alerts` caps distinct submitted fingerprints during the drain. Inherited alerts take no slots until resubmitted. When full, the server still accepts updates for already buffered fingerprints. A batch exceeding either limit returns HTTP 503 before changing the alert store, route cache, or buffer. The buffer count resets after each drain.
-- The replacement keeps the latest revision per fingerprint in its groups. After drain, it drops inherited resolutions that the old pipeline finished. Newer revisions survive this check because the old pipeline never saw them. The new timers cannot send while old publications are still in flight.
-- Shutdown during drain prevents activation. Buffered alerts are volatile, like other in-memory alerts.
+- Ingestion writes directly into the replacement groups. A batch that would exceed `global.max_groups` returns HTTP 503 before any member of the batch is stored. There is no separate reload queue or fingerprint budget.
+- The replacement keeps the latest revision per fingerprint in its groups. After drain, it drops inherited resolutions that the old pipeline finished. Newer revisions survive this check because the old pipeline never saw them. New group timers start once the old dispatcher has stopped. The publisher can continue sending earlier committed events throughout the handoff.
+- Shutdown during drain prevents activation. Alerts accepted during handoff are volatile, like other in-memory alerts.
 - Flags cannot be reloaded.
 
 ### Periodic work
@@ -119,7 +119,7 @@ sequenceDiagram
 
 ### Shutdown
 
-On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts with 503. It then stops accepting connections, stops the dispatcher with 5 seconds of grace, waits for running store writes, and gives the stdout subscriber up to five seconds to drain. Output errors and drain timeouts are fatal. A second signal exits immediately with code 1. Pending groups are not flushed early, because Prometheus sends the alerts again after the restart.
+On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts with 503. It then stops accepting connections, stops the dispatcher with 5 seconds of grace, gives the outbox publisher up to five more seconds to finish pending work, then allows the stdout subscriber up to five seconds to drain. Unacknowledged entries remain on disk. Output errors and drain timeouts are fatal. A second signal exits immediately with code 1. Pending groups are not flushed early, because Prometheus sends the alerts again after the restart.
 
 ### Logs
 
@@ -140,6 +140,11 @@ Each `App` owns its registry and selector diagnostics. Reloads reuse both.
 | `alertmanager_notifications_acknowledged_total` | Counter | `integration`, `team`, `node` |
 | `alertmanager_notifications_failed_total` | Counter | `integration`, `team`, `node` |
 | `alertmanager_notification_latency_seconds` | Histogram | `integration` |
+| `alertmanager_outbox_pending` | Gauge | |
+| `alertmanager_outbox_oldest_age_seconds` | Gauge | |
+| `alertmanager_outbox_retries_total` | Counter | |
+| `alertmanager_outbox_commit_failures_total` | Counter | |
+| `alertmanager_outbox_storage_failures_total` | Counter | |
 | `alertmanager_selector_errors_total` | Counter | `kind`: `route`, `silence`, `inhibit_rule` |
 | `alertmanager_config_last_reload_successful` | Gauge | |
 | `alertmanager_config_last_reload_success_timestamp_seconds` | Gauge | |

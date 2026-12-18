@@ -108,7 +108,10 @@ async fn scrape(State(app): State<Arc<App>>) -> Response {
         silences[state(&silence, now) as usize] += 1;
     }
 
-    match app.metrics().encode(alerts, silences, groups) {
+    match app
+        .metrics()
+        .encode(alerts, silences, groups, app.store().outbox().stats(), now)
+    {
         Ok(body) => ([(CONTENT_TYPE, prometheus::TEXT_FORMAT)], body).into_response(),
         Err(error) => {
             tracing::error!(%error, "failed to encode metrics");

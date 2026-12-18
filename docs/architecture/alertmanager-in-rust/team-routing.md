@@ -25,7 +25,6 @@ teams_dir: teams
 global:
   resolve_timeout: 5m
   max_groups: 10000
-  max_reload_buffer_alerts: 10000
 route:
   name: fallback
   receivers: {slack: "#triage"}
@@ -92,7 +91,7 @@ For a critical checkout alert the `checkout` group publishes one event containin
 1. Compile team roots in ascending team ID order for reproducible output. For a new fingerprint, evaluate the ordered children of **every** team. There is no implicit match on an alert's `team` label. A cached match set is valid only within its configuration generation.
 2. Within one tree, reuse the existing sibling order, `continue`, nested branch fallback and CEL error handling. A selector error is reported and counts as a nonmatch. An unmatched team root contributes zero targets.
 3. After all teams finish, add the general fallback exactly once if the combined list is empty. This decision precedes time muting, silences, inhibition, queue publishing and deduplication. A muted route or a failed publication still counts as a route match.
-4. Admit the combined targets as one batch. Store the alert once, observe it once for inhibition and share the alert across groups. Each group owns its timer, retries and firing/resolved history. Keep the existing process-wide group limit and reload buffer. One fingerprint submitted during drain uses one buffer slot regardless of fan-out. All distinct groups count toward `max_groups`. A capacity failure rejects the whole batch with HTTP 503.
+4. Admit the combined targets as one batch. Store the alert once, observe it once for inhibition and share the alert across groups. Each group owns its timer, retries and firing/resolved history. During a reload, admit each batch into the replacement groups using the same capacity rules. All distinct groups count toward `max_groups`. A capacity failure rejects the whole batch with HTTP 503.
 
 ## Identity and ownership
 
@@ -102,7 +101,7 @@ For a critical checkout alert the `checkout` group publishes one event containin
 | Team ID | Use the directory name. Require `[a-z][a-z0-9_-]*` and reserve `shared`. Keep a stable ID across edits. Directory enumeration order never enters a key. |
 | Receiver map | Include the matching node’s map in group and dry-run responses and in each queue event. Use team and node in publication metrics. |
 | Route and group IDs | Prefix the existing escaped route path with `team/<id>/`, for example `team/payments/{}/{…}`. Reserve `shared/{}` for general fallback. Keep existing sibling disambiguation and group label encoding. |
-| Notification log | Track acknowledged membership per group. Changing a receiver map preserves timers and history. The next publication uses the new map, even if the next event is a resolution. |
+| Notification log | Track membership committed to the outbox per group. Changing a receiver map preserves timers and history. Pending snapshots retain their original map. The next group decision uses the new map, even if the next event is a resolution. |
 
 The directory layout supports per-team code review and ownership rules. It assumes trusted configuration authors. Every team can match any alert, and queue subscribers can see notifications across teams. Keep credentials in consumers and check destination permissions there. This design provides no tenant access control.
 

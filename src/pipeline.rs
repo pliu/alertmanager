@@ -2,7 +2,7 @@
 mod ingestion;
 use ingestion::Ingestion;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -33,6 +33,7 @@ pub struct App {
     pub started_at: DateTime<Utc>,
     runtime: Arc<PipelineRuntime>,
     maintenance: Mutex<Option<JoinHandle<()>>>,
+    publisher: Mutex<Option<(tokio::sync::oneshot::Sender<()>, JoinHandle<()>)>>,
 }
 
 pub struct Pipeline {
@@ -49,8 +50,6 @@ pub enum IngestError {
     ShuttingDown,
     #[error("global.max_groups exceeded")]
     GroupLimit,
-    #[error("global.max_reload_buffer_alerts exceeded")]
-    ReloadBufferLimit,
     #[error("route evaluation failed")]
     Routing,
 }
@@ -65,9 +64,7 @@ pub enum ReloadError {
 }
 
 struct PipelineResources {
-    queue: Arc<dyn crate::queue::NotificationQueue>,
     alerts: AlertStore,
-    pending: crate::notify::PendingWrites,
     metrics: Arc<metrics::Metrics>,
     silences: Arc<Silences>,
     store: Arc<dyn StateStore>,
@@ -77,45 +74,16 @@ struct PipelineResources {
 }
 
 // During reload, submissions and their API snapshots use the validated
-// replacement. Only the active dispatcher may have publications in flight.
+// replacement. Only the active dispatcher may start group flushes.
 struct Pipelines {
     active: Arc<Pipeline>,
-    staged: Option<StagedPipeline>,
+    staged: Option<Arc<Pipeline>>,
     rejected_reload: Option<Arc<[String]>>,
-}
-
-struct StagedPipeline {
-    pipeline: Arc<Pipeline>,
-    buffered: HashSet<Fingerprint>,
-}
-
-impl StagedPipeline {
-    // Count each submitted fingerprint once per drain, even across routes.
-    // Inherited alerts alone do not use the incoming buffer budget.
-    fn reserve(&mut self, batch: &Batch<Alert>) -> Result<(), IngestError> {
-        let limit = self.pipeline.config.global.max_reload_buffer_alerts;
-        if limit == 0 {
-            return Ok(());
-        }
-        let available = limit - self.buffered.len();
-        let mut added = HashSet::new();
-        for fp in batch.fingerprints() {
-            if self.buffered.contains(&fp) {
-                continue;
-            }
-            added.insert(fp);
-            if added.len() > available {
-                return Err(IngestError::ReloadBufferLimit);
-            }
-        }
-        self.buffered.extend(added);
-        Ok(())
-    }
 }
 
 impl Pipelines {
     fn incoming(&self) -> &Arc<Pipeline> {
-        self.staged.as_ref().map_or(&self.active, |s| &s.pipeline)
+        self.staged.as_ref().unwrap_or(&self.active)
     }
 }
 
@@ -150,9 +118,15 @@ impl App {
             retention,
             metrics.reporter.clone(),
         ));
-        let resources = Arc::new(PipelineResources {
+        let (stop_publisher, stop) = tokio::sync::oneshot::channel();
+        let publisher = tokio::spawn(crate::queue::publisher::run(
+            store.clone(),
             queue,
-            pending: Default::default(),
+            metrics.publications.clone(),
+            stop,
+            SHUTDOWN_GRACE,
+        ));
+        let resources = Arc::new(PipelineResources {
             alerts: AlertStore::new(),
             metrics,
             silences,
@@ -187,6 +161,7 @@ impl App {
             started_at,
             runtime,
             maintenance: Mutex::new(Some(maintenance)),
+            publisher: Mutex::new(Some((stop_publisher, publisher))),
         })
     }
 
@@ -220,7 +195,7 @@ impl App {
     pub(crate) async fn config_status(&self) -> (Arc<Config>, Option<Arc<[String]>>) {
         let pipelines = self.runtime.pipelines.read().await;
         match &pipelines.staged {
-            Some(staged) => (staged.pipeline.config.clone(), None),
+            Some(staged) => (staged.config.clone(), None),
             None => (
                 pipelines.active.config.clone(),
                 pipelines.rejected_reload.clone(),
@@ -273,12 +248,9 @@ impl App {
             }
         }
         // API snapshots see either side of publication, never a partially seeded batch.
-        let mut publication = self.runtime.pipelines.write().await;
+        let _publication = self.runtime.pipelines.write().await;
         if !self.is_ready() {
             return Err(ShuttingDown);
-        }
-        if let Some(staged) = &mut publication.staged {
-            staged.reserve(&batch)?;
         }
         let batch = batch.store(|alert| self.alerts().put(alert, now));
         pipeline.publish(batch, now);
@@ -319,6 +291,12 @@ impl App {
                 tracing::error!(%error, "maintenance task failed");
             }
             maintenance.take();
+        }
+        if let Some((stop, task)) = self.publisher.lock().await.take() {
+            let _ = stop.send(());
+            if let Err(error) = task.await {
+                tracing::error!(%error, "publisher task failed");
+            }
         }
     }
 }
@@ -380,16 +358,12 @@ impl PipelineResources {
             inhibitor,
         };
         let notifier = Notifier::build(
-            self.queue.clone(),
             suppression.clone(),
             self.store.clone(),
             self.clock.clone(),
             self.external_url.clone(),
             self.retention,
-            crate::notify::Runtime {
-                metrics: self.metrics.publications.clone(),
-                pending: self.pending.clone(),
-            },
+            self.metrics.publications.clone(),
         );
         let notifier = Arc::new(notifier);
         let dispatcher = Dispatcher::new(router, notifier.clone(), self.clock.clone());
@@ -443,14 +417,11 @@ impl PipelineRuntime {
             let mut pipelines = self.pipelines.write().await;
             let _running = self.ensure_running()?;
             current.dispatcher.begin_drain(SHUTDOWN_GRACE);
-            pipelines.staged = Some(StagedPipeline {
-                pipeline: replacement.clone(),
-                buffered: HashSet::new(),
-            });
+            pipelines.staged = Some(replacement.clone());
             current
         };
 
-        // No ingestion or publication lock is held over old queue publishes.
+        // Wait for local decisions only. Queue publication spans generations.
         let deadlines = current.dispatcher.finish_drain().await;
         {
             let _generation = self.ingestion.exclusive().await;
@@ -533,7 +504,6 @@ async fn maintain(
         }
         let resources = &runtime.resources;
         if purge_due {
-            resources.pending.purge(resources.clock.now());
             if let Err(error) = resources.store.purge(resources.clock.now()).await {
                 tracing::error!(%error, "failed to purge state store");
             }

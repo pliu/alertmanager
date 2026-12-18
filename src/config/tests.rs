@@ -594,20 +594,20 @@ fn malformed_flow_mapping_keys_do_not_leak_values() {
 }
 
 #[test]
-fn capacity_limits_validate_and_serialize() {
+fn group_limit_validates_and_serializes() {
     let defaults = config(BASIC);
     assert_eq!(defaults.global.max_groups, 0);
-    assert_eq!(defaults.global.max_reload_buffer_alerts, 0);
-    let limits = config(&format!(
-        "global: {{max_groups: 24, max_reload_buffer_alerts: 250}}\n{BASIC}"
-    ));
+    let limits = config(&format!("global: {{max_groups: 24}}\n{BASIC}"));
     let output = yaml::GENERAL.read(&limits.to_redacted_yaml()).unwrap();
     assert_eq!(output["global"]["max_groups"], 24);
-    assert_eq!(output["global"]["max_reload_buffer_alerts"], 250);
-    for key in ["max_groups", "max_reload_buffer_alerts"] {
-        check_paths(
-            &errors(&format!("global: {{{key}: -1}}\n{BASIC}")),
-            &[&format!("global.{key}")],
-        );
-    }
+    check_paths(
+        &errors(&format!("global: {{max_groups: -1}}\n{BASIC}")),
+        &["global.max_groups"],
+    );
+    check_paths(
+        &errors(&format!(
+            "global: {{max_reload_buffer_alerts: 10}}\n{BASIC}"
+        )),
+        &["global.max_reload_buffer_alerts"],
+    );
 }

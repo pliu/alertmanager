@@ -1,35 +1,13 @@
-//! The queue acknowledgement precedes the durable log write. Keep the latest
-//! acknowledgement visible to subsequent flushes, including after cancellation
-//! or a pipeline swap. A group has only one active flush across generations.
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use chrono::{DateTime, TimeDelta, Utc};
-
-use super::Notifier;
-use crate::dispatch::Flush;
+//! Build the history update that commits alongside a notification.
 use crate::{
     alerts::Fingerprint,
+    dispatch::Flush,
     store::{NotificationEntry, NotificationKey, next_updated_at},
     time::rfc3339_millis,
 };
-
-#[derive(Clone, Default)]
-pub(crate) struct PendingWrites(Arc<Mutex<BTreeMap<NotificationKey, Arc<NotificationEntry>>>>);
-
-impl PendingWrites {
-    pub(crate) fn purge(&self, now: DateTime<Utc>) {
-        self.0
-            .lock()
-            .unwrap()
-            .retain(|_, entry| entry.expires_at > now);
-    }
-
-    fn get(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
-        self.0.lock().unwrap().get(key).cloned()
-    }
-}
+use chrono::{DateTime, TimeDelta, Utc};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 pub(super) struct Update {
     pub firing: BTreeSet<Fingerprint>,
@@ -90,82 +68,27 @@ impl Update {
             }
         }
     }
-}
 
-impl Notifier {
-    // Keep the latest version for monotonic writes even if membership expired.
-    pub(super) fn latest(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
-        self.pending
-            .get(key)
-            .or_else(|| self.store.notification(key))
-    }
-
-    pub(super) async fn record(
-        &self,
-        key: &NotificationKey,
-        update: Update,
+    pub fn entry(
+        self,
+        key: NotificationKey,
+        old: Option<&NotificationEntry>,
+        now: DateTime<Utc>,
         flush_now: DateTime<Utc>,
         retention: Duration,
-    ) -> Result<(), String> {
-        let now = self.clock.now();
-        let old = self.latest(key);
+    ) -> NotificationEntry {
         let expires_at = TimeDelta::from_std(retention)
             .ok()
             .and_then(|duration| now.max(flush_now).checked_add_signed(duration))
             .unwrap_or(rfc3339_millis::MAX)
             .min(rfc3339_millis::MAX);
-        let entry = Arc::new(NotificationEntry {
-            key: key.clone(),
-            firing: update.firing,
-            unseen_until_ms: update.unseen_until_ms,
-            notified_at: update.notified_at,
+        NotificationEntry {
+            key,
+            firing: self.firing,
+            unseen_until_ms: self.unseen_until_ms,
+            notified_at: self.notified_at,
             updated_at: next_updated_at(now, old.map(|entry| entry.updated_at)),
             expires_at,
-        });
-        self.pending
-            .0
-            .lock()
-            .unwrap()
-            .insert(key.clone(), entry.clone());
-        self.persist(&entry).await
-    }
-
-    pub(super) async fn retry_pending(&self, key: &NotificationKey) -> Result<(), String> {
-        if let Some(entry) = self.pending.get(key) {
-            self.persist(&entry).await?;
         }
-        Ok(())
-    }
-
-    async fn persist(&self, entry: &Arc<NotificationEntry>) -> Result<(), String> {
-        let key = &entry.key;
-        let result = self
-            .store
-            .write_notification((**entry).clone(), self.clock.now())
-            .await;
-        let reason = match result {
-            Ok(false)
-                if !self.store.notification(key).is_some_and(|stored| {
-                    stored.updated_at >= crate::time::truncate_to_millis(entry.updated_at)
-                        && stored.firing == entry.firing
-                        && stored.unseen_until_ms == entry.unseen_until_ms
-                }) =>
-            {
-                "notification log write was rejected by the store"
-            }
-            Err(_) => "notification log write failed",
-            Ok(_) => {
-                let mut pending = self.pending.0.lock().unwrap();
-                if pending
-                    .get(key)
-                    .is_some_and(|current| Arc::ptr_eq(current, entry))
-                {
-                    pending.remove(key);
-                }
-                return Ok(());
-            }
-        };
-        tracing::error!(reason, "Failed to record queue acknowledgement");
-        Err(reason.to_owned())
     }
 }

@@ -25,6 +25,8 @@ pub(crate) struct Metrics {
     alerts_invalid: IntCounter,
     silences: IntGaugeVec,
     groups: IntGauge,
+    pending: IntGauge,
+    oldest: Gauge,
     pub(crate) publications: PublishMetrics,
     pub(crate) reporter: crate::diagnostics::Reporter,
     reload_successful: IntGauge,
@@ -148,7 +150,37 @@ impl Metrics {
             alerts_invalid,
             silences,
             groups,
+            pending: register_int_gauge_with_registry!(
+                "alertmanager_outbox_pending",
+                "Events awaiting queue acknowledgement and removal.",
+                registry
+            )
+            .unwrap(),
+            oldest: register_gauge_with_registry!(
+                "alertmanager_outbox_oldest_age_seconds",
+                "Age of the earliest pending outbox entry.",
+                registry
+            )
+            .unwrap(),
             publications: PublishMetrics {
+                retries: register_int_counter_with_registry!(
+                    "alertmanager_outbox_retries_total",
+                    "Repeat queue attempts during this process lifetime.",
+                    registry
+                )
+                .unwrap(),
+                commit_failed: register_int_counter_with_registry!(
+                    "alertmanager_outbox_commit_failures_total",
+                    "Failed atomic notification decisions.",
+                    registry
+                )
+                .unwrap(),
+                storage_failed: register_int_counter_with_registry!(
+                    "alertmanager_outbox_storage_failures_total",
+                    "Failed publisher reads or removals.",
+                    registry
+                )
+                .unwrap(),
                 notifications,
                 notifications_failed,
                 acknowledged,
@@ -198,6 +230,9 @@ impl Metrics {
 
 #[derive(Clone)]
 pub(crate) struct PublishMetrics {
+    pub(crate) retries: IntCounter,
+    pub(crate) commit_failed: IntCounter,
+    pub(crate) storage_failed: IntCounter,
     notifications: IntCounterVec,
     notifications_failed: IntCounterVec,
     acknowledged: IntCounterVec,
@@ -212,11 +247,11 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
-    pub(crate) fn start(metrics: &PublishMetrics, route: &crate::dispatch::Route) -> Self {
+    pub(crate) fn start(metrics: &PublishMetrics, event: &crate::queue::Notification) -> Self {
         let labels = &[
             QUEUE,
-            crate::config::Scope::for_team(route.team.as_ref()).name(),
-            &route.name,
+            event.team.as_deref().unwrap_or("shared"),
+            &event.node,
         ];
         let failed = metrics.notifications_failed.with_label_values(labels);
         metrics.notifications.with_label_values(labels).inc();
@@ -247,6 +282,8 @@ impl Metrics {
         alerts: [i64; 2],
         silences: [i64; 3],
         groups: usize,
+        outbox: crate::store::OutboxStats,
+        now: DateTime<Utc>,
     ) -> prometheus::Result<Vec<u8>> {
         let families = {
             let _snapshot = self.snapshot.lock().unwrap();
@@ -259,6 +296,10 @@ impl Metrics {
                     .set(count);
             }
             self.groups.set(groups as i64);
+            self.pending.set(outbox.pending as i64);
+            self.oldest.set(outbox.oldest.map_or(0.0, |old| {
+                (now - old).num_milliseconds().max(0) as f64 / 1000.0
+            }));
             self.registry.gather()
         };
         let encoder = TextEncoder::new();

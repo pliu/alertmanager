@@ -58,7 +58,7 @@ pub struct FlushError(pub String);
 
 #[derive(Clone, Copy)]
 enum DispatchMode {
-    Buffering { inherited_through: u64 },
+    Staged { inherited_through: u64 },
     Running,
     Stopping { deadline: Option<Instant> },
 }
@@ -111,7 +111,7 @@ impl Dispatcher {
         let mut groups = self.state.groups();
         let running = match *self.mode.borrow() {
             DispatchMode::Stopping { .. } => return,
-            DispatchMode::Buffering { .. } => false,
+            DispatchMode::Staged { .. } => false,
             DispatchMode::Running => true,
         };
         for (alert, matches) in batch.0 {

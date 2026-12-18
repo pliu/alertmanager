@@ -1,4 +1,7 @@
 mod disk;
+mod outbox;
+use crate::queue::Notification;
+pub use outbox::{Outbox, OutboxStats};
 
 #[cfg(test)]
 mod tests;
@@ -67,13 +70,13 @@ impl NotificationKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationEntry {
     pub key: NotificationKey,
-    /// Firing alerts in the acknowledged notification history.
+    /// Firing alerts committed to the outbox.
     pub firing: BTreeSet<Fingerprint>,
     /// Deadlines for unreplayed members of an incomplete group after restart.
     /// A subsequent delivery for another member must not extend these.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
-    /// Time of the last acknowledged publication.
+    /// Decision time of the last committed event.
     #[serde(with = "rfc3339_millis")]
     pub notified_at: DateTime<Utc>,
     #[serde(with = "rfc3339_millis")]
@@ -143,6 +146,8 @@ impl Record {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum StoreError {
+    #[error("notification history changed before commit")]
+    StaleNotification,
     #[error("state file is already open")]
     Locked,
     #[error("unsupported state format version {0}")]
@@ -207,6 +212,14 @@ pub trait SilenceStore: Send + Sync {
 
 #[async_trait]
 pub trait NotificationLog: Send + Sync {
+    /// Commit a decision only if it still describes the history we read.
+    /// History and the optional immutable event must become visible together.
+    async fn commit_notification(
+        &self,
+        previous: Option<Arc<NotificationEntry>>,
+        entry: NotificationEntry,
+        event: Option<Notification>,
+    ) -> Result<(), StoreError>;
     fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>>;
     async fn write_notification(
         &self,
@@ -217,6 +230,7 @@ pub trait NotificationLog: Send + Sync {
 
 #[async_trait]
 pub trait StateStore: SilenceStore + NotificationLog {
+    fn outbox(&self) -> &dyn Outbox;
     async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
         match record {
             Record::Silence(silence) => self.write_silence(silence, now).await,
@@ -244,6 +258,7 @@ impl Store {
             inner: Arc::new(StoreInner {
                 state: RwLock::new(state),
                 writer: Arc::new(Mutex::new(Some(disk))),
+                changed: Default::default(),
             }),
         })
     }
@@ -336,6 +351,41 @@ impl SilenceStore for Store {
 
 #[async_trait]
 impl NotificationLog for Store {
+    async fn commit_notification(
+        &self,
+        previous: Option<Arc<NotificationEntry>>,
+        entry: NotificationEntry,
+        event: Option<Notification>,
+    ) -> Result<(), StoreError> {
+        if event
+            .as_ref()
+            .is_some_and(|event| entry.key != NotificationKey::for_group(event.group_key.clone()))
+        {
+            return Err(StoreError::Corrupt(
+                "notification group does not match history".into(),
+            ));
+        }
+        self.inner
+            .update(move |store, database| {
+                let pending = {
+                    let state = store.state.read().unwrap();
+                    if state.notifications.get(&entry.key) != previous.as_ref() {
+                        return Err(StoreError::StaleNotification);
+                    }
+                    event
+                        .map(|event| state.outbox.next().map(|seq| (seq, event)))
+                        .transpose()?
+                };
+                let mut record = Record::Notification(entry);
+                record.truncate_timestamps();
+                if !store.commit(database, std::iter::once(record), pending)? {
+                    return Err(StoreError::StaleNotification);
+                }
+                Ok(())
+            })
+            .await
+    }
+
     fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
         self.inner
             .state
@@ -357,6 +407,10 @@ impl NotificationLog for Store {
 
 #[async_trait]
 impl StateStore for Store {
+    fn outbox(&self) -> &dyn Outbox {
+        self
+    }
+
     fn snapshot(&self) -> Vec<Record> {
         self.inner.state.read().unwrap().snapshot()
     }
@@ -370,6 +424,7 @@ impl StateStore for Store {
 
 #[derive(Debug, Default)]
 struct State {
+    outbox: outbox::Index,
     silences: BTreeMap<Uuid, Arc<Silence>>,
     notifications: BTreeMap<NotificationKey, Arc<NotificationEntry>>,
     silence_revision: u64,
@@ -406,6 +461,7 @@ impl State {
 
 #[derive(Debug, Default)]
 struct StoreInner {
+    changed: tokio::sync::Notify,
     state: RwLock<State>,
     writer: Arc<Mutex<Option<disk::Disk>>>,
 }
@@ -433,11 +489,13 @@ impl StoreInner {
                 // A failed commit may have reached disk. Read back its actual
                 // outcome before evaluating the next merge or purge.
                 store.state.write().unwrap().reconcile(persisted);
+                store.changed.notify_one();
             }
             let database = disk.database.as_ref().expect("recovered database is open");
             let result = operation(&store, Some(database));
             if matches!(&result, Err(StoreError::Io(_))) {
                 disk.needs_reopen = true;
+                store.changed.notify_one();
             }
             result
         })
@@ -449,6 +507,15 @@ impl StoreInner {
         &self,
         database: Option<&redb::Database>,
         records: impl ExactSizeIterator<Item = Record>,
+    ) -> Result<bool, StoreError> {
+        self.commit(database, records, None)
+    }
+
+    fn commit(
+        &self,
+        database: Option<&redb::Database>,
+        records: impl ExactSizeIterator<Item = Record>,
+        pending: Option<(u64, Notification)>,
     ) -> Result<bool, StoreError> {
         let mut writes = Vec::with_capacity(records.len());
         for record in records {
@@ -471,9 +538,13 @@ impl StoreInner {
             writes.push((record, json));
         }
         if let Some(database) = database {
-            disk::insert(database, &writes)?;
+            disk::insert(database, &writes, pending.as_ref())?;
         }
         let mut state = self.state.write().unwrap();
+        if let Some((sequence, event)) = pending {
+            state.outbox.push(sequence, event, database.is_none());
+            self.changed.notify_one();
+        }
         for (record, _) in writes {
             match record {
                 Record::Silence(record) => {

@@ -65,10 +65,6 @@ impl<T: Borrow<Alert>> Lookups<T> {
 }
 
 impl Batch<Alert> {
-    pub(crate) fn fingerprints(&self) -> impl Iterator<Item = Fingerprint> + '_ {
-        self.0.iter().map(|(alert, _)| alert.labels.fingerprint())
-    }
-
     pub(crate) fn store(self, mut put: impl FnMut(Alert) -> Arc<Alert>) -> Batch<Arc<Alert>> {
         let mut latest = BTreeMap::new();
         for (alert, matches) in self.0 {

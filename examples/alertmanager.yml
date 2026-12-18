@@ -2,7 +2,6 @@ teams_dir: teams
 global:
   resolve_timeout: 5m
   max_groups: 10000
-  max_reload_buffer_alerts: 10000
 route:
   name: fallback
   receivers: {slack: "#triage"}

@@ -55,8 +55,8 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 | [silences](modules/silences.md) | Silence lifecycle and matching |
 | [inhibition](modules/inhibition.md) | Decides whether one alert mutes another |
 | [dispatch](modules/dispatch.md) | Routing tree, alert groups and their timers |
-| [notify](modules/notify.md) | Muting, deduplication, publication history and queue handoff |
-| [queue](modules/notify.md#publishing-interface) | Publisher interface, event schema and bounded in-memory subscriptions |
+| [notify](modules/notify.md) | Muting, deduplication and atomic notification commits |
+| [queue](modules/notify.md#publishing-interface) | Outbox publisher, queue interface, event schema and bounded in-memory subscriptions |
 | [api](modules/api.md) | HTTP API |
 | [ui](modules/ui.md) | Web UI, static files in `ui/` embedded in the server binary |
 | [cli](modules/cli.md) | The `amtool` binary, `src/bin/amtool/main.rs` |
@@ -93,7 +93,8 @@ flowchart LR
   M --> S
   N --> ST[store]
   S --> ST
-  N --> W[Notification queue]
+  ST --> B[Outbox publisher]
+  B --> W[Notification queue]
 ```
 
 - `selector` is used by `config`, `silences`, `inhibition`, `dispatch` and `api`. Both `selector` and `alerts` use the CEL label map from `labels`.
@@ -109,6 +110,8 @@ sequenceDiagram
   participant A as api
   participant D as dispatch
   participant N as notify
+  participant S as redb
+  participant B as Publisher
   participant W as Queue
   P->>A: POST /api/v2/alerts
   A->>D: insert into matching groups
@@ -116,10 +119,13 @@ sequenceDiagram
   Note over D: wait group_wait unless a firing member is already older
   D->>N: flush group
   N->>N: drop muted, compare with log
-  N->>W: publish snapshot
-  W-->>N: accepted
-  N->>N: record notification
+  N->>S: commit snapshot and history together
+  S-->>N: committed
   N-->>D: ok, drop resolved alerts
+  B->>S: read pending group head
+  B->>W: publish stored snapshot
+  W-->>B: accepted
+  B->>S: remove acknowledged event
   Note over D: repeat every group_interval
 ```
 
@@ -130,7 +136,7 @@ sequenceDiagram
 1. **When in doubt, notify.** If a selector fails at runtime, it counts as "does not match". A failing silence silences nothing, a failing inhibition rule inhibits nothing, and a failing route leaves the alert eligible for later siblings or fallback.
 2. **Reject mistakes early.** Syntax errors, unknown names and functions, invalid regular expressions and non-boolean expressions are reported when a configuration is loaded or a silence is created.
 3. **A missing label equals an empty one**, as everywhere in Prometheus. `labels.team != "db"` is true for an alert without a `team` label. This also means that selectors never fail because a label is absent.
-4. **Receivers should tolerate duplicate deliveries.** A crash after queue acceptance but before recording success may cause a repeat. Alerts and pending deliveries are in memory and need a sender refresh after restart.
+4. **Receivers should tolerate duplicate deliveries.** A crash between queue acceptance and outbox deletion may cause a replay with the same event ID. Alert ingestion remains volatile.
 
 ### Labels never change
 
@@ -142,13 +148,14 @@ A selector sees only labels, and labels are an alert's identity. An alert's rout
 |---|---|---|
 | Silences | Store | Kept |
 | Notification log | Store | Kept for deduplication until expiry |
-| Development queue | Memory | Unread events are lost |
+| Notification outbox | Store | Pending events replay in order per group until acknowledged |
+| Development queue | Memory | Accepted but unread copies can be lost |
 | Alerts | Memory | Sent again by Prometheus, usually within about a minute |
 | Groups and timers | Memory | Rebuilt as alerts arrive; older firing alerts can flush immediately |
 
-### Ready for clustering
+### Single-instance durability
 
-Only the store would be shared between instances. Its records are whole values with an update time and a deterministic merge rule, so instances can exchange them in any order and more than once. Local writes apply the same merge rules, including both records in a silence replacement. A later clustering layer can wrap the store and forward records. This version contains no network code, peer settings or leader logic for it.
+Outbox entries belong to one data directory. Existing merge rules cover silences and notification history only. Running multiple instances would require a separate plan for pending events, publisher ownership and duplicate handling. Losing the data volume can lose committed notifications.
 
 ### Common conventions
 

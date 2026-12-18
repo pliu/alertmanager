@@ -528,7 +528,7 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn buffered_group_wait_starts_at_ingestion_and_elapsed_wait_fires_on_activation() {
+async fn staged_group_wait_starts_at_ingestion_and_elapsed_wait_fires_on_activation() {
     let (next, _, mut flushes) = scripted(route(3, 30), []);
     next.stage(next.planner.route(Vec::<Arc<Alert>>::new()));
     tick(1).await;

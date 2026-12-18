@@ -25,11 +25,7 @@ pub(super) const GENERAL: Shape = Map(&[
     ("teams_dir", Text),
     (
         "global",
-        Map(&[
-            ("resolve_timeout", Duration),
-            ("max_groups", Unsigned),
-            ("max_reload_buffer_alerts", Unsigned),
-        ]),
+        Map(&[("resolve_timeout", Duration), ("max_groups", Unsigned)]),
     ),
     ROUTING,
     ("inhibit_rules", List(&InhibitRule)),

@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Keeps silences and the notification log durably, and defines how two versions of a record are merged. This is the part that a cluster would share. It does not decide what a silence or record means.
+Keeps silences, group notification history and the local outbox durably, and defines how two versions of a record are merged. This is the part that a cluster would share. It does not decide what a silence or record means.
 
 ## Interface
 
@@ -26,10 +26,10 @@ impl NotificationKey {
 
 pub struct NotificationEntry {
     pub key: NotificationKey,
-    /// Firing members acknowledged by the queue.
+    /// Firing members committed to the outbox.
     pub firing: BTreeSet<Fingerprint>,
     pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
-    /// Flush time of the last acknowledged publication.
+    /// Flush time of the last committed notification.
     pub notified_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -50,11 +50,13 @@ pub trait SilenceStore: Send + Sync {
 }
 #[async_trait]
 pub trait NotificationLog: Send + Sync {
+    async fn commit_notification(&self, previous: Option<Arc<NotificationEntry>>, entry: NotificationEntry, event: Option<Notification>) -> Result<(), StoreError>;
     async fn write_notification(&self, entry: NotificationEntry, now: DateTime<Utc>) -> Result<bool, StoreError>;
     fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>>;
 }
 #[async_trait]
 pub trait StateStore: SilenceStore + NotificationLog {
+    fn outbox(&self) -> &dyn Outbox;
     /// Merges one record. Returns whether it replaced the stored version.
     async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
     /// All records, for a full exchange between instances.
@@ -68,7 +70,7 @@ impl Store {
     pub fn in_memory() -> Store;
 }
 
-pub enum StoreError { Locked, UnsupportedVersion(u32), Corrupt(String), Io(String) }
+pub enum StoreError { StaleNotification, Locked, UnsupportedVersion(u32), Corrupt(String), Io(String) }
 ```
 
 ## Interactions
@@ -87,7 +89,7 @@ Expiration by silence ID recovers any ambiguous write and checks the latest end 
 
 A record whose `expires_at` has passed is ignored, so that an old copy cannot bring back a purged record.
 
-Notification decisions check both the record deadline and each unseen member’s recovery deadline, including pending writes and legacy records. An expired version may still supply the previous `updated_at` for monotonic writes. Only `purge` physically deletes records. Ending a silence is an update of `ends_at`.
+Notification decisions check both the record deadline and each unseen member’s recovery deadline, including legacy records. An expired version may still supply the previous `updated_at` for monotonic writes. Only `purge` physically deletes records. Ending a silence is an update of `ends_at`.
 
 Local writers must set `updated_at` to the later of the current time and the stored `updated_at` plus one millisecond. This keeps updates effective if the system clock goes back.
 
@@ -97,13 +99,17 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | `"version"` | Format version, currently 1 |
+| `meta` | `"version"` | Format version, currently 2 |
 | `silences` | ID as text | Record as JSON |
 | `notifications` | JSON array `[groupKey, "", "queue/v1"]`. The last two fields keep legacy keys readable while queue history varies only by group | Record as JSON |
+| `outbox` | Unsigned 64-bit sequence ordering pending events | Immutable notification JSON including the stable event ID |
 
-- At startup all records are read into memory, and reads never touch the file.
+- On first open, a valid version 1 database gains an empty outbox and advances to version 2 in one transaction. A version 1 binary will reject this file. Back up before upgrading.
+- Startup reads each pending event to rebuild the ordered index. Only metadata stays in memory between publication attempts. The publisher loads complete group heads from disk. The in-memory test store holds complete events.
+- `commit_notification` compares the previous history against recovered state before committing. A stale decision fails without appending an event. Notification history and any new event are committed in one transaction. The publisher removes a row only after a matching acknowledgement. Group history expiry, silence expiry and configuration reload never delete pending events.
+- `snapshot` and `merge` cover silences and history. Outbox rows are local and excluded from state exchange. A full database backup includes them.
 - `commit_silence` compares the previously read silence with the recovered version under the writer lock. A changed or expired version rejects the edit before either record is written.
 - `replace_silence` checks both records, commits them in one transaction and publishes the pair under one cache write lock. A failed comparison changes neither record.
 - `merge` is serialized by one async lock. It compares, commits a durable transaction on a blocking thread, then updates memory. When it returns, the change survives a crash.
-- If the commit fails, memory stays unchanged and the caller gets the error.
+- If a commit returns an I/O error, the writer marks its handle for recovery and wakes the publisher. The next serialized operation reopens the database to resolve an ambiguous commit before proceeding.
 - If another process has the file open, `open` returns `Locked`. Ordinary file access and read failures return `Io`. Malformed headers, truncated files and invalid records return `Corrupt`. An unknown version or unreadable record also prevents startup. The server never discards state by itself.

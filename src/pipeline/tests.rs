@@ -100,7 +100,7 @@ fn assert_initial_metrics(scrape: &Scrape) {
         r#"{integration="queue",node="port",team="data"}"#,
         r#"{integration="queue",node="scheduled",team="data"}"#,
     ];
-    let specs: [(&str, &str, &[&str]); 13] = [
+    let specs: [(&str, &str, &[&str]); 18] = [
         (
             "alerts",
             "gauge",
@@ -122,6 +122,11 @@ fn assert_initial_metrics(scrape: &Scrape) {
             ],
         ),
         ("dispatcher_aggregation_groups", "gauge", &[""]),
+        ("outbox_pending", "gauge", &[""]),
+        ("outbox_oldest_age_seconds", "gauge", &[""]),
+        ("outbox_retries_total", "counter", &[""]),
+        ("outbox_commit_failures_total", "counter", &[""]),
+        ("outbox_storage_failures_total", "counter", &[""]),
         ("notifications_total", "counter", nodes),
         ("notifications_failed_total", "counter", nodes),
         ("notifications_acknowledged_total", "counter", nodes),
@@ -192,11 +197,11 @@ async fn metrics_report_current_state_and_lifecycle_events() {
     impl NotificationQueue for TestQueue {
         async fn publish(&self, _: Arc<Notification>) -> Result<(), PublishError> {
             match self.attempts.fetch_add(1, Ordering::Relaxed) {
-                0 | 1 => Ok(()),
+                0 | 1 | 3 | 5 => Ok(()),
                 2 => Err(PublishError::Full),
-                3 => {
+                4 => {
                     self.in_flight.notify_one();
-                    std::future::pending().await
+                    Err(PublishError::Unavailable)
                 }
                 attempt => panic!("unexpected attempt {attempt}"),
             }
@@ -352,7 +357,16 @@ time_intervals:
         let result = timeout(DEADLINE, notifier.flush(flush(name)))
             .await
             .unwrap();
-        assert_eq!(result.is_err(), failed == 1.0);
+        result.unwrap();
+        timeout(DEADLINE, async {
+            while queue.attempts.load(Ordering::Relaxed)
+                == previous.samples[&format!("notifications_total{QUEUE}")] as usize
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let scrape = Scrape::get(&router).await;
         scrape.delivery_delta(&previous, failed, attempts);
         previous = scrape;
@@ -361,21 +375,23 @@ time_intervals:
     notifier.flush(flush("plain")).await.unwrap();
     assert_eq!(Scrape::get(&router).await.samples, previous.samples);
 
-    {
-        let delivery = notifier.flush(flush("cancelled"));
-        tokio::pin!(delivery);
-        timeout(DEADLINE, async {
-            tokio::select! {
-                result = &mut delivery => panic!("delivery ended unexpectedly: {result:?}"),
-                _ = queue.in_flight.notified() => {}
-            }
-        })
-        .await
-        .unwrap();
-    }
+    assert_eq!(previous.samples["outbox_pending"], 1.0);
+    timeout(DEADLINE, async {
+        while app.store().outbox().stats().pending > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let recovered = Scrape::get(&router).await;
+    recovered.delivery_delta(&previous, 0.0, 1.0);
+    assert_eq!(recovered.samples["outbox_retries_total"], 1.0);
+    assert_eq!(recovered.samples["outbox_pending"], 0.0);
+    notifier.flush(flush("cancelled")).await.unwrap();
+    timeout(DEADLINE, queue.in_flight.notified()).await.unwrap();
     let cancelled = Scrape::get(&router).await;
-    cancelled.delivery_delta(&previous, 1.0, 1.0);
-    assert_eq!(queue.attempts.load(Ordering::Relaxed), 4);
+    cancelled.delivery_delta(&recovered, 1.0, 1.0);
+    assert_eq!(queue.attempts.load(Ordering::Relaxed), 5);
 
     clock.0.store(10, Ordering::Relaxed);
     fs::write(&config_file, "route: {name: fallback, receivers: {}}").unwrap();
@@ -454,10 +470,10 @@ async fn application_registries_do_not_share_alert_counters() {
 }
 
 #[tokio::test]
-async fn staged_multi_team_match_consumes_one_buffer_slot() {
+async fn staged_multi_team_matches_use_normal_group_admission() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("alertmanager.yml");
-    fs::write(&path, "teams_dir: teams\nglobal: {max_reload_buffer_alerts: 1}\nroute: {name: fallback, receivers: {}}\ninhibit_rules:\n- selector: 'int(source.labels.port) > 0 && target.labels.alertname == \"unused\"'").unwrap();
+    fs::write(&path, "teams_dir: teams\nglobal: {max_groups: 2}\nroute: {name: fallback, receivers: {}}\ninhibit_rules:\n- selector: 'int(source.labels.port) > 0 && target.labels.alertname == \"unused\"'").unwrap();
     for id in ["one", "two"] {
         let folder = dir.path().join("teams").join(id);
         fs::create_dir_all(&folder).unwrap();
@@ -487,12 +503,9 @@ async fn staged_multi_team_match_consumes_one_buffer_slot() {
     app.runtime
         .stage(app.pipeline().await.as_ref(), &staged)
         .unwrap();
-    app.runtime.pipelines.write().await.staged = Some(super::StagedPipeline {
-        pipeline: staged.clone(),
-        buffered: Default::default(),
-    });
+    app.runtime.pipelines.write().await.staged = Some(staged.clone());
     let router = server::routes(app.clone());
-    for (name, code) in [("a", 200), ("a", 200), ("b", 503)] {
+    for name in ["a", "a", "b"] {
         let response = request(
             &router,
             Method::POST,
@@ -501,29 +514,17 @@ async fn staged_multi_team_match_consumes_one_buffer_slot() {
             serde_json::json!([{"labels":{"alertname":name}}]).to_string(),
         )
         .await;
-        assert_eq!(response.status(), code);
+        assert_eq!(response.status(), StatusCode::OK);
     }
     // An invalid port exercises the source selector once per successful
     // submission, irrespective of the number of matching teams.
     let samples = Scrape::get(&router).await.samples;
     assert_eq!(
         samples[r#"selector_errors_total{kind="inhibit_rule"}"#],
-        2.0
-    );
-    assert_eq!(
-        app.runtime
-            .pipelines
-            .read()
-            .await
-            .staged
-            .as_ref()
-            .unwrap()
-            .buffered
-            .len(),
-        1
+        3.0
     );
     assert_eq!(staged.group_count(), 2);
-    assert_eq!(app.alerts().fingerprints().len(), 1);
+    assert_eq!(app.alerts().fingerprints().len(), 2);
     app.shutdown().await;
 }
 

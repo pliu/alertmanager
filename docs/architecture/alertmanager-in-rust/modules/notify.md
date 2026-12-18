@@ -4,28 +4,35 @@ Alertmanager publishes one event per due group. It copies the matching node’s 
 
 ## Decision
 
-At flush time the notifier evaluates time intervals, silences and inhibition. It compares the remaining alerts with the latest acknowledged firing set for the `groupKey` in the `queue/v1` namespace. This namespace isolates queue history from old webhook records.
+At flush time the notifier evaluates time intervals, silences and inhibition. It compares the remaining alerts with the latest locally committed firing set for the `groupKey` in the `queue/v1` namespace. This namespace isolates queue history from old webhook records.
 
-- Publish when an eligible firing fingerprint is new, a previously published member resolves, or an unchanged firing set reaches `repeat_interval`. Every publication includes all currently eligible firing members and only the eligible resolutions previously published for the group.
+- Publish when an eligible firing fingerprint is new, a previously committed member resolves, or an unchanged firing set reaches `repeat_interval`. Every publication includes all currently eligible firing members and only the eligible resolutions for members whose firing was committed for this group.
 - Skip empty and unchanged sets between repeats. A muted resolution retires the firing fingerprint without publishing it or resetting the last notification time.
 - Preserve unreplayed members of a partially rebuilt group after restart until their original expiry. A publication for a sibling does not extend their deadline.
-- Keep the latest acknowledged update in memory until redb accepts it. A later flush retries a pending write without republishing an unchanged set. History survives configuration reloads. Its retention is at least twice the repeat interval.
+- Commit the immutable event and updated firing set together. History survives configuration reloads and lasts at least twice the repeat interval. Pending events survive history expiry.
 
-A receiver map edit preserves the group’s publication history and schedule. Accepted events keep their original map. The next publication uses the new map. If the next event is a resolution, a newly added destination may receive it without the earlier firing, and a removed destination will receive no automatic resolution.
+A receiver map edit preserves the group’s publication history and schedule. Events already in the outbox keep their original map. The next publication uses the new map. If the next event is a resolution, a newly added destination may receive it without the earlier firing, and a removed destination will receive no automatic resolution.
 
 ## Publishing interface
 
-`App::new` takes an `Arc<dyn NotificationQueue>`. All configuration generations share the publisher. The interface lives in `src/queue` and has one asynchronous operation.
+`App::new` takes an `Arc<dyn NotificationQueue>`. One publisher drains the outbox independently of configuration generations. The interface lives in `src/queue` and has one asynchronous operation.
 
 ```rust
 async fn publish(&self, event: Arc<Notification>) -> Result<(), PublishError>;
 ```
 
-`Ok(())` means the queue accepted the complete event. It transfers responsibility to the queue. Later changes to alerts, silences, routing and configuration cannot cancel or rewrite it. Consumer downtime alone never triggers a new publication. An intentional repeat or a resolution is a new event with a new ID.
+`Ok(())` transfers responsibility for the snapshot to the queue. For a durable backend it must mean the broker has acknowledged the write. Internal producer buffering alone is insufficient.
 
-A full, unavailable or rejecting queue leaves the group eligible for another attempt at the next group interval. That evaluation uses current state. For example, a firing alert that resolves before any successful publication may produce no event. There is no additional coalescing after acceptance.
+## Transactional outbox
 
-The dispatcher runs one flush at a time per group across reloads. A backend should retry a transport request using the same event ID and snapshot within `publish`. Timeout, cancellation, an unknown acknowledgement or a crash between acceptance and recording can leave the outcome uncertain. A subsequent flush creates a new ID and may duplicate an accepted event. A consumer can use `id` to deduplicate redeliveries of the same record. It cannot infer exactly-once delivery from this ID.
+1. The notifier freezes the event, including its UUID, labels, receiver map and firing or resolved status. The store compares the firing history used by the decision with the current record under the writer lock. A single durable transaction stores the snapshot and advances the history. A muted retirement can update history alone.
+2. Successful commit completes the group flush. The group can forget resolved members. Later changes to routing, silences or alert state cannot rewrite the snapshot. A new repeat or resolution gets its own ID, even while an earlier event awaits publication.
+3. The publisher reads up to 16 groups concurrently, with one unacknowledged head per group. A failed, rejected or ambiguous attempt retains the event. A 30-second timeout also counts as ambiguous. Retries start after one second and double to a maximum of one minute. Backoff is process-local. Other groups can proceed while a group waits.
+4. An acknowledgement removes only that group’s matching head. If deletion fails, the running process retries deletion alone. On restart the publisher resumes every outstanding event without waiting for Prometheus or looking up the original route.
+
+This is at-least-once publication after commit, assuming storage survives and the queue eventually accepts the event. A crash after broker acceptance and before local deletion can replay the same UUID. Consumers should deduplicate by `id`. Use `groupKey` for ordering. Distinct event IDs in the same group can represent intentional repeats.
+
+Alert ingestion and group timers remain in memory. A crash before commit can lose a decision. If a local transaction fails, the group retains its members and evaluates current state on its next flush. A subsequent change can supersede an uncommitted firing. Disk exhaustion can prevent new commits or removal of acknowledged events. There is no age or size eviction policy for pending records. Monitor [outbox metrics and disk capacity](../observability.md).
 
 ## Event version 1
 
@@ -48,8 +55,8 @@ Use the recorded status even if a firing member's `endsAt` passes while waiting.
 
 The binary attaches a single subscriber that outputs newline-delimited JSON to stdout. Logs go to stderr. `--notification-queue-capacity` defaults to 1024 events per subscription. A blocked pipe can fill the queue. A broken pipe causes the binary to report an output error. Shutdown allows up to five seconds for output to drain. Protect the stream as sensitive alert data.
 
-A separate process can read stdout through a pipe. Multiple readers of the same pipe split bytes and do not get independent subscriptions. Use an in-process subscription per module, a local relay that copies each complete line, or a broker for independent processes. There is no durable queue or replay in this build. A crash after redb records an acknowledgement can lose an unread event and suppress a refresh until the next repeat.
+A separate process can read stdout through a pipe. Multiple readers of the same pipe split bytes and do not get independent subscriptions. Use an in-process subscription per module, a local relay that copies each complete line, or a broker for independent processes. The development queue acknowledges admission to its in-memory subscriptions. The outbox can then delete the event before stdout is flushed. A crash in that window loses the unread copy.
 
 ## Future Kafka adapter
 
-Publish with `groupKey` as the record key. Keep a group's partition mapping stable and serialize processing and retries per group. Use a separate consumer group per integration that should receive a copy. Monitor producer buffer saturation and consumer lag. See [Kafka partitions and consumer groups](https://kafka.apache.org/41/getting-started/introduction/) and [producer limits and idempotence](https://kafka.apache.org/41/configuration/producer-configs/). A broker acknowledgement and the local redb write are separate operations.
+Publish with `groupKey` as the record key. Keep a group's partition mapping stable and serialize processing and retries per group. Use a separate consumer group per integration that should receive a copy. Monitor producer buffer saturation and consumer lag. See [Kafka partitions and consumer groups](https://kafka.apache.org/41/getting-started/introduction/) and [producer limits and idempotence](https://kafka.apache.org/41/configuration/producer-configs/). Await a broker acknowledgement before returning success. A broker acknowledgement and local outbox deletion are separate operations.

@@ -624,3 +624,156 @@ async fn expire_recovers_an_ambiguous_extension_before_checking_the_end_time() {
         now
     );
 }
+
+fn decision() -> (NotificationEntry, Notification) {
+    let mut history = notification("group", NOW);
+    history.key = NotificationKey::for_group("group".into());
+    let event = Notification {
+        version: 1,
+        id: Uuid::new_v4(),
+        created_at: NOW,
+        team: Some("ops".into()),
+        node: "page".into(),
+        group_key: "group".into(),
+        group_labels: Default::default(),
+        receivers: [("slack".into(), "#ops".into())].into(),
+        status: crate::queue::Status::Firing,
+        common_labels: Default::default(),
+        common_annotations: Default::default(),
+        external_url: String::new(),
+        alerts: vec![],
+    };
+    (history, event)
+}
+
+#[tokio::test]
+async fn sync_failure_cannot_split_history_from_its_outbox_event() {
+    for fail_at in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, fault) = store_with_sync_fault(dir.path());
+        let (history, event) = decision();
+        fault.store(fail_at, Ordering::Relaxed);
+        let result = store
+            .commit_notification(None, history.clone(), Some(event.clone()))
+            .await;
+        assert!(matches!(result, Err(StoreError::Io(_))));
+        // Reading the outbox also recovers ambiguous writes, even if no
+        // later alert ever causes another transaction.
+        let events = store.heads(&Default::default(), 10).await.unwrap().0;
+        if fail_at == 1 {
+            assert!(events.is_empty());
+            assert!(store.notification(&history.key).is_none());
+            store
+                .commit_notification(None, history.clone(), Some(event.clone()))
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(*events[0], event);
+            assert_eq!(store.notification(&history.key).as_deref(), Some(&history));
+        }
+        let (mut stale, other) = decision();
+        stale.updated_at += TimeDelta::seconds(1);
+        assert_eq!(
+            store.commit_notification(None, stale, Some(other)).await,
+            Err(StoreError::StaleNotification)
+        );
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.stats().pending, 1);
+        assert_eq!(
+            *store.heads(&Default::default(), 1).await.unwrap().0[0],
+            event
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_old_ack_cannot_remove_a_newer_event_even_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (history, first) = decision();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .commit_notification(None, history.clone(), Some(first.clone()))
+        .await
+        .unwrap();
+    store.acknowledge(&first).await.unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    let (mut next, second) = decision();
+    next.updated_at += TimeDelta::seconds(1);
+    store
+        .commit_notification(Some(Arc::new(history)), next, Some(second.clone()))
+        .await
+        .unwrap();
+    store.acknowledge(&first).await.unwrap();
+    assert_eq!(
+        *store.heads(&Default::default(), 1).await.unwrap().0[0],
+        second
+    );
+}
+
+#[tokio::test]
+async fn upgrade_v1_keeps_existing_history_and_allows_new_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = notification("old", NOW);
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .write_notification(original.clone(), NOW)
+        .await
+        .unwrap();
+    drop(store);
+    let database = Database::open(dir.path().join("state.redb")).unwrap();
+    let tx = database.begin_write().unwrap();
+    tx.open_table(disk::META)
+        .unwrap()
+        .insert("version", 1)
+        .unwrap();
+    tx.delete_table(redb::TableDefinition::<u64, &[u8]>::new("outbox"))
+        .unwrap();
+    tx.commit().unwrap();
+    drop(database);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        store.notification(&original.key).as_deref(),
+        Some(&original)
+    );
+    let (entry, event) = decision();
+    store
+        .commit_notification(None, entry, Some(event))
+        .await
+        .unwrap();
+    drop(store);
+    assert_eq!(Store::open(dir.path()).unwrap().stats().pending, 1);
+}
+
+#[tokio::test]
+async fn delete_sync_failure_retries_only_the_acknowledged_event() {
+    for fail_at in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, fault) = store_with_sync_fault(dir.path());
+        let (history, first) = decision();
+        store
+            .commit_notification(None, history.clone(), Some(first.clone()))
+            .await
+            .unwrap();
+        let (mut next, second) = decision();
+        next.updated_at += TimeDelta::seconds(1);
+        store
+            .commit_notification(Some(Arc::new(history)), next, Some(second.clone()))
+            .await
+            .unwrap();
+        fault.store(fail_at, Ordering::Relaxed);
+        assert!(matches!(
+            store.acknowledge(&first).await,
+            Err(StoreError::Io(_))
+        ));
+        store.acknowledge(&first).await.unwrap();
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.stats().pending, 1);
+        assert_eq!(
+            *store.heads(&Default::default(), 1).await.unwrap().0[0],
+            second
+        );
+    }
+}

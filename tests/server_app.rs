@@ -6,7 +6,8 @@ use alertmanager::alerts::{Alert, LabelSet};
 use alertmanager::config;
 use alertmanager::queue::{Notification, NotificationQueue, PublishError};
 use alertmanager::store::{
-    NotificationEntry, NotificationKey, NotificationLog, Record, StateStore, Store,
+    NotificationEntry, NotificationKey, NotificationLog, Outbox, Record, Silence, SilenceStore,
+    StateStore, Store, StoreError,
 };
 use alertmanager::time::{SystemClock, TokioClock};
 use alertmanager::{pipeline::App, server};
@@ -46,6 +47,72 @@ impl Drop for HttpServer {
     }
 }
 
+// Hold a local flush open after the transaction becomes visible. A slow
+// transport no longer keeps the dispatcher in its reload drain.
+struct GatedStore {
+    store: Store,
+    gate: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl SilenceStore for GatedStore {
+    fn silence(&self, id: uuid::Uuid) -> Option<Arc<Silence>> {
+        self.store.silence(id)
+    }
+    fn silences(&self) -> Vec<Arc<Silence>> {
+        self.store.silences()
+    }
+    fn silence_revision(&self) -> u64 {
+        self.store.silence_revision()
+    }
+    async fn commit_silence(
+        &self,
+        previous: Option<Arc<Silence>>,
+        ended: Option<Silence>,
+        new: Silence,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.store.commit_silence(previous, ended, new, now).await
+    }
+}
+#[async_trait::async_trait]
+impl NotificationLog for GatedStore {
+    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
+        self.store.notification(key)
+    }
+    async fn commit_notification(
+        &self,
+        previous: Option<Arc<NotificationEntry>>,
+        entry: NotificationEntry,
+        event: Option<Notification>,
+    ) -> Result<(), StoreError> {
+        self.store
+            .commit_notification(previous, entry, event)
+            .await?;
+        self.gate.notified().await;
+        Ok(())
+    }
+    async fn write_notification(
+        &self,
+        entry: NotificationEntry,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.store.write_notification(entry, now).await
+    }
+}
+#[async_trait::async_trait]
+impl StateStore for GatedStore {
+    fn outbox(&self) -> &dyn Outbox {
+        self.store.outbox()
+    }
+    fn snapshot(&self) -> Vec<Record> {
+        self.store.snapshot()
+    }
+    async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
+        self.store.purge(now).await
+    }
+}
+
 struct TestApp {
     app: Arc<App>,
     config_file: PathBuf,
@@ -55,11 +122,11 @@ struct TestApp {
 
 impl TestApp {
     async fn start() -> Self {
-        Self::start_with_delivery_gate(None).await
+        Self::start_with_flush_gate(None).await
     }
 
-    async fn start_with_delivery_gate(gate: Option<Arc<Notify>>) -> Self {
-        Self::configured(gate, |file| {
+    async fn start_with_flush_gate(gate: Option<Arc<Notify>>) -> Self {
+        Self::configured(gate, None, |file| {
             write_team(file, DATA);
             std::fs::write(file, YAML).unwrap();
             config::load(file).unwrap()
@@ -68,6 +135,7 @@ impl TestApp {
     }
 
     async fn configured(
+        flush_gate: Option<Arc<Notify>>,
         gate: Option<Arc<Notify>>,
         configure: impl FnOnce(&std::path::Path) -> config::Config,
     ) -> Self {
@@ -91,11 +159,16 @@ impl TestApp {
         let dir = tempfile::tempdir().unwrap();
         let config_file = dir.path().join("alertmanager.yml");
         let config = configure(&config_file);
+        let store = Store::in_memory();
+        let store: Arc<dyn StateStore> = match flush_gate {
+            Some(gate) => Arc::new(GatedStore { store, gate }),
+            None => Arc::new(store),
+        };
         let app = Arc::new(
             App::new(
                 config_file.clone(),
                 config,
-                Arc::new(Store::in_memory()),
+                store,
                 Arc::new(SystemClock),
                 Url::parse(EXTERNAL_URL).unwrap(),
                 Duration::from_secs(3600),
@@ -159,6 +232,47 @@ async fn wait_for_notification_record(store: &dyn StateStore) {
     })
     .await
     .expect("delivery was not recorded");
+}
+
+#[tokio::test]
+async fn a_stalled_queue_does_not_block_reload_or_other_groups() {
+    let gate = Arc::new(Notify::new());
+    let mut server = TestApp::configured(None, Some(gate.clone()), |file| {
+        write_team(file, DATA);
+        std::fs::write(file, YAML.replace("1h", "100ms")).unwrap();
+        config::load(file).unwrap()
+    })
+    .await;
+    let mut a = firing_alert("A");
+    server.app.ingest(vec![a.clone()]).await.unwrap();
+    let first = server.deliver().await;
+    assert_eq!(first["receivers"]["slack"], "shared/db");
+    write_team(&server.config_file, &DATA.replace("shared/db", "new"));
+    timeout(Duration::from_secs(1), server.app.reload())
+        .await
+        .unwrap()
+        .unwrap();
+    a.ends_at = Utc::now();
+    server.app.ingest(vec![a, firing_alert("B")]).await.unwrap();
+    let other = server.deliver().await;
+    assert_eq!(other["groupLabels"]["alertname"], "B");
+    assert_eq!(other["receivers"]["slack"], "new");
+    timeout(TEST_TIMEOUT, async {
+        while server.app.store().outbox().stats().pending < 3 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(server.deliveries.try_recv().is_err());
+    gate.notify_waiters();
+    let resolved = server.deliver().await;
+    assert_eq!(resolved["groupKey"], first["groupKey"]);
+    assert_eq!(resolved["status"], "resolved");
+    assert_eq!(resolved["receivers"]["slack"], "new");
+    gate.notify_one();
+    server.app.shutdown().await;
+    assert_eq!(server.app.store().outbox().stats().pending, 0);
 }
 
 #[tokio::test]
@@ -319,9 +433,9 @@ async fn server_and_cli_reject_removed_receiver_settings() {
 }
 
 #[tokio::test]
-async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits() {
+async fn ingestion_during_drain_merges_into_replacement_groups_at_capacity() {
     let gate = Arc::new(Notify::new());
-    let mut server = TestApp::start_with_delivery_gate(Some(gate.clone())).await;
+    let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
     let http = HttpServer::start(server::routes(server.app.clone())).await;
     let original = server.app.pipeline().await;
     server.app.ingest(vec![firing_alert("A")]).await.unwrap();
@@ -332,10 +446,7 @@ async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits(
 
     std::fs::write(
         &server.config_file,
-        format!(
-            "global:\n  max_groups: 2\n  max_reload_buffer_alerts: 1\n  resolve_timeout: 2m\n{}",
-            YAML
-        ),
+        format!("global:\n  max_groups: 2\n  resolve_timeout: 2m\n{}", YAML),
     )
     .unwrap();
     write_team(
@@ -352,7 +463,7 @@ async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits(
     .await
     .unwrap();
 
-    // A response must arrive while A still owns the delivery gate.
+    // A response must arrive while A still owns the local flush gate.
     let client = Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(1))
@@ -379,33 +490,22 @@ async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits(
     assert_eq!(preview[0]["groups"][0]["node"], "replacement");
     let mut extra = input("B", "extra");
     extra["labels"]["instance"] = "another".into();
-    // These two fingerprints fit in one group. Reject both without consuming a slot.
-    let rejected = submit(&[extra.clone(), input("B", "other")]).await.unwrap();
-    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        rejected.json::<String>().await.unwrap(),
-        "global.max_reload_buffer_alerts exceeded"
-    );
-    assert_eq!(server.app.alerts().fingerprints().len(), 1);
-
+    // Two distinct fingerprints fit directly in the same replacement group.
     for items in [
-        vec![input("B", "first"), input("B", "initial")],
+        vec![extra, input("B", "first"), input("B", "initial")],
         vec![input("B", "latest")],
     ] {
         assert_eq!(submit(&items).await.unwrap().status(), StatusCode::OK);
     }
-    // Check both independent limits and atomic rejection of a mixed batch.
-    for (other, key) in [
-        (extra.clone(), "max_reload_buffer_alerts"),
-        (input("C", "extra"), "max_groups"),
-    ] {
-        let rejected = submit(&[input("B", "rejected"), other]).await.unwrap();
-        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            rejected.json::<String>().await.unwrap(),
-            format!("global.{key} exceeded")
-        );
-    }
+    // Reject a mixed batch atomically if it would need another group.
+    let rejected = submit(&[input("B", "rejected"), input("C", "extra")])
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        rejected.json::<String>().await.unwrap(),
+        "global.max_groups exceeded"
+    );
     let alerts = client
         .get(&url)
         .send()
@@ -414,10 +514,10 @@ async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits(
         .json::<Vec<Value>>()
         .await
         .unwrap();
-    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts.len(), 3);
     let b = alerts
         .iter()
-        .find(|a| a["labels"]["alertname"] == "B")
+        .find(|a| a["labels"]["alertname"] == "B" && a["labels"]["instance"].is_null())
         .unwrap();
     assert_eq!(b["annotations"]["value"], "latest");
     let timestamp = |name: &str| DateTime::parse_from_rfc3339(b[name].as_str().unwrap()).unwrap();
@@ -446,10 +546,15 @@ async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits(
     reload.await.unwrap().unwrap();
     let body = server.deliver().await;
     assert_eq!(body["alerts"][0]["labels"]["alertname"], "B");
-    assert_eq!(body["alerts"][0]["annotations"]["value"], "latest");
+    let mut values: Vec<_> = body["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["annotations"]["value"].as_str().unwrap())
+        .collect();
+    values.sort_unstable();
+    assert_eq!(values, ["extra", "latest"]);
     gate.notify_one();
-    // The buffer limit applies only during drain.
-    assert_eq!(submit(&[extra]).await.unwrap().status(), StatusCode::OK);
     server.app.shutdown().await;
     assert!(server.deliveries.try_recv().is_err());
     assert_eq!(server.app.store().snapshot().len(), 2);
@@ -458,7 +563,7 @@ async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits(
 #[tokio::test]
 async fn disconnected_reload_finishes_after_old_flush() {
     let gate = Arc::new(Notify::new());
-    let mut server = TestApp::start_with_delivery_gate(Some(gate.clone())).await;
+    let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
     let http = HttpServer::start(server::routes(server.app.clone())).await;
     let original = server.app.pipeline().await;
     server
@@ -682,7 +787,7 @@ async fn no_dead_source_after_reload() {
 #[tokio::test]
 async fn shutdown_during_drain_never_installs_replacement() {
     let gate = Arc::new(Notify::new());
-    let mut server = TestApp::start_with_delivery_gate(Some(gate.clone())).await;
+    let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
     let original = server.app.pipeline().await;
     server.app.ingest(vec![firing_alert("A")]).await.unwrap();
     server.deliver().await;
@@ -829,7 +934,7 @@ async fn replayed_resolution_does_not_displace_a_live_refresh() {
 #[tokio::test]
 async fn two_teams_share_one_receiver_but_keep_independent_delivery_history() {
     use alertmanager::store::Record;
-    let mut recorder = TestApp::configured(None, |main| {
+    let mut recorder = TestApp::configured(None, None, |main| {
         std::fs::write(main, r#"teams_dir: teams
 global: {max_groups: 2}
 route: {name: fallback, receivers: {slack: fallback}, group_by: [alertname], group_wait: 0s, group_interval: 200ms}
