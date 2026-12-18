@@ -50,13 +50,13 @@ The public `Notification` and `NotificationAlert` structs serialize to JSON. All
 
 Use the recorded status even if a firing member's `endsAt` passes while waiting. The event preserves its actual or defaulted expiry. Each consumer reads its key from the event and can skip events that omit it. Keep credentials in the consumer.
 
-## Development subscriptions
+## Development queue
 
-`InMemoryQueue::subscribe()` returns a Tokio receiver. Subscribe before sending alerts. Every active subscriber gets a shared reference to each subsequent event in FIFO order. A late subscriber gets no replay. Dropping it discards its backlog. The queue reserves space for all live subscriptions before committing. A full subscriber rejects the whole publication. Zero subscribers return `Unavailable`.
+`queue::in_memory(capacity)` returns a publisher and one Tokio receiver. The receiver reads events in FIFO order. Publishing returns `Full` when the channel fills and `Unavailable` after the receiver closes. In either case, the outbox retains the event for retry.
 
-The binary attaches a single subscriber that outputs newline-delimited JSON to stdout. Logs go to stderr. `--notification-queue-capacity` defaults to 1024 events per subscription. A blocked pipe can fill the queue. A broken pipe causes the binary to report an output error. Shutdown allows up to five seconds for output to drain. Protect the stream as sensitive alert data.
+The binary writes newline-delimited JSON to stdout. Logs go to stderr. `--notification-queue-capacity` defaults to 1024 events. A blocked pipe can fill the queue. A broken pipe causes the binary to report an output error. Shutdown allows up to five seconds for output to drain. Protect the stream as sensitive alert data.
 
-A separate process can read stdout through a pipe. Multiple readers of the same pipe split bytes and do not get independent subscriptions. Use an in-process subscription per module, a local relay that copies each complete line, or a broker for independent processes. The development queue acknowledges admission to its in-memory subscriptions. The outbox can then delete the event before stdout is flushed. A crash in that window loses the unread copy.
+A separate process can read stdout through a pipe. Use a relay that copies complete lines or a broker if several processes need independent copies. The development queue acknowledges an event as soon as it enters the channel. The outbox can then delete the event before stdout is flushed. A crash in that window loses the unread copy.
 
 ## Future Kafka adapter
 

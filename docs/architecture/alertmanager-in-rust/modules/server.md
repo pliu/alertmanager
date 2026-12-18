@@ -9,7 +9,7 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 | Flag | Default | Meaning |
 |---|---|---|
 | `--config-file` | `alertmanager.yml` | Configuration file |
-| `--notification-queue-capacity` | `1024` | Positive event capacity of the in-memory queue subscription writing JSON lines to stdout |
+| `--notification-queue-capacity` | `1024` | Positive event capacity of the in-memory queue writing JSON lines to stdout |
 | `--data-dir` | `data` | Folder for the store |
 | `--retention` | `120h` | Positive retention for expired silences and minimum retention for notification history. Each history write also covers twice the longer of the group and repeat intervals. |
 | `--listen-address` | `0.0.0.0:9093` | Address and port |
@@ -119,7 +119,7 @@ sequenceDiagram
 
 ### Shutdown
 
-On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts with 503. It then stops accepting connections, stops the dispatcher with 5 seconds of grace, gives the outbox publisher up to five more seconds to finish pending work, then allows the stdout subscriber up to five seconds to drain. Unacknowledged entries remain on disk. An output error initiates graceful shutdown and returns a failure exit code. Closing the stream during shutdown still allows in-flight HTTP requests to finish within their grace period. Output drain timeouts are fatal. A second signal exits immediately with code 1. Pending groups are not flushed early, because Prometheus sends the alerts again after the restart.
+On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts with 503. It then stops accepting connections, stops the dispatcher with 5 seconds of grace, gives the outbox publisher up to five more seconds to finish pending work, then allows the stdout writer up to five seconds to drain. Unacknowledged entries remain on disk. An output error initiates graceful shutdown and returns a failure exit code. Closing the stream during shutdown still allows in-flight HTTP requests to finish within their grace period. Output drain timeouts are fatal. A second signal exits immediately with code 1. Pending groups are not flushed early, because Prometheus sends the alerts again after the restart.
 
 ### Logs
 

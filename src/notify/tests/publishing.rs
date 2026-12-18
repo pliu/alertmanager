@@ -4,7 +4,7 @@ use crate::{
     inhibition::Inhibitor,
     metrics::Metrics,
     notify::Notifier,
-    queue::{InMemoryQueue, Status},
+    queue::{self, Status},
     silences::Silences,
     store::{NotificationKey, NotificationLog, Outbox, StateStore, Store},
     time::TokioClock,
@@ -51,8 +51,7 @@ async fn outbox_survives_restart_and_history_expiry_without_an_alert_replay() {
 
     let reopened = Arc::new(Store::open(dir.path()).unwrap());
     assert_eq!(reopened.stats().pending, 2);
-    let queue = Arc::new(InMemoryQueue::new(2.try_into().unwrap()));
-    let mut events = queue.subscribe();
+    let (queue, mut events) = queue::in_memory(2.try_into().unwrap());
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(crate::publisher::run(
         reopened.clone(),
@@ -74,11 +73,9 @@ async fn outbox_survives_restart_and_history_expiry_without_an_alert_replay() {
 }
 
 #[tokio::test]
-async fn subscribers_observe_the_same_fifo_without_partial_publication() {
-    use crate::queue::{NotificationQueue, PublishError};
-    let queue = InMemoryQueue::new(1.try_into().unwrap());
-    let mut fast = queue.subscribe();
-    let mut slow = queue.subscribe();
+async fn memory_queue_preserves_fifo_and_reports_full_and_closed() {
+    use crate::queue::PublishError;
+    let (queue, mut events) = queue::in_memory(2.try_into().unwrap());
     let event = |time| {
         let group = flush(vec![alert("n", -1, 1)], at(time));
         Arc::new(Notification::snapshot(&group, &group.alerts, URL))
@@ -86,16 +83,12 @@ async fn subscribers_observe_the_same_fifo_without_partial_publication() {
     let first = event(0);
     let second = event(2);
     queue.publish(first.clone()).await.unwrap();
-    assert!(Arc::ptr_eq(&first, &fast.try_recv().unwrap()));
-    assert_eq!(queue.publish(second.clone()).await, Err(PublishError::Full));
-    assert!(fast.try_recv().is_err());
-    assert!(Arc::ptr_eq(&first, &slow.try_recv().unwrap()));
     queue.publish(second.clone()).await.unwrap();
-    assert!(Arc::ptr_eq(&second, &fast.try_recv().unwrap()));
-    assert!(Arc::ptr_eq(&second, &slow.try_recv().unwrap()));
-    drop(slow);
-    queue.publish(event(3)).await.unwrap();
-    drop(fast);
+    assert_eq!(queue.publish(event(3)).await, Err(PublishError::Full));
+    assert!(Arc::ptr_eq(&first, &events.try_recv().unwrap()));
+    assert!(Arc::ptr_eq(&second, &events.try_recv().unwrap()));
+    assert!(events.try_recv().is_err());
+    drop(events);
     assert_eq!(
         queue.publish(event(4)).await,
         Err(PublishError::Unavailable)
@@ -350,8 +343,7 @@ async fn acknowledgement_panic_retries_only_the_delete() {
         .flush(flush(vec![alert("n", -1, 1)], at(0)))
         .await
         .unwrap();
-    let queue = Arc::new(InMemoryQueue::new(2.try_into().unwrap()));
-    let mut rx = queue.subscribe();
+    let (queue, mut rx) = queue::in_memory(2.try_into().unwrap());
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let metrics = Metrics::new();
     let task = tokio::spawn(crate::publisher::run(

@@ -535,10 +535,7 @@ async fn staged_alerts_are_indexed_once_across_teams() {
         )
         .unwrap();
     }
-    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
-        32.try_into().unwrap(),
-    ));
-    let _events = queue.subscribe();
+    let (queue, _events) = alertmanager::queue::in_memory(32.try_into().unwrap());
     let app = Arc::new(
         App::new(
             path.clone(),

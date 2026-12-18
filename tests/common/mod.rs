@@ -26,10 +26,7 @@ pub fn app_and_router(yaml: &str, team: &str, store: Arc<dyn StateStore>) -> (Ar
     fs::create_dir_all(&team_dir).unwrap();
     fs::write(team_dir.join("alertmanager.yml"), team).unwrap();
     fs::write(&path, format!("teams_dir: teams\n{yaml}")).unwrap();
-    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
-        32.try_into().unwrap(),
-    ));
-    let _events = queue.subscribe();
+    let (queue, _events) = alertmanager::queue::in_memory(32.try_into().unwrap());
     let app = Arc::new(
         App::new(
             path.clone(),

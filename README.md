@@ -40,7 +40,7 @@ target/release/alertmanager --config-file examples/alertmanager.yml \
 
 A group commits its notification and deduplication history together in a redb **transactional outbox**. A process-wide publisher sends pending events in order per `groupKey`. If publication fails, it retries the same snapshot and UUID with backoff. It removes the event only after queue acknowledgement. A restart resumes pending work even if the route has since been removed.
 
-Delivery to the queue is **at least once** after the local commit, assuming the data directory survives and the queue eventually accepts the event. Consumers should deduplicate by `id`. The built-in development queue acknowledges admission to memory and holds up to 1,024 events per subscriber by default. A crash can still lose an accepted event before stdout or a subscriber reads it. Kafka is a future backend. See the [queue contract](docs/architecture/alertmanager-in-rust/modules/notify.md) for details.
+Delivery to the queue is **at least once** after the local commit, assuming the data directory survives and the queue eventually accepts the event. Consumers should deduplicate by `id`. The built-in development queue acknowledges admission to memory and holds up to 1,024 events by default. A crash can still lose an accepted event before it reaches stdout. Kafka is a future backend. See the [queue contract](docs/architecture/alertmanager-in-rust/modules/notify.md) for details.
 
 ## Team configuration
 

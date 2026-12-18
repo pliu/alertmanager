@@ -1,9 +1,9 @@
 //! Notification publishing boundary. Success transfers responsibility to the queue.
-mod memory;
 pub use crate::notification::{Notification, NotificationAlert, Status};
-pub use memory::InMemoryQueue;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
 use async_trait::async_trait;
 
@@ -26,4 +26,28 @@ pub enum PublishError {
     Rejected,
     #[error("queue acknowledgement unknown")]
     Unknown,
+}
+
+/// A bounded development queue with one FIFO reader.
+///
+/// # Panics
+/// Panics if capacity exceeds Tokio's channel limit.
+pub fn in_memory(
+    capacity: NonZeroUsize,
+) -> (
+    Arc<dyn NotificationQueue>,
+    mpsc::Receiver<Arc<Notification>>,
+) {
+    let (tx, rx) = mpsc::channel(capacity.get());
+    (Arc::new(tx), rx)
+}
+
+#[async_trait]
+impl NotificationQueue for mpsc::Sender<Arc<Notification>> {
+    async fn publish(&self, event: Arc<Notification>) -> Result<(), PublishError> {
+        self.try_send(event).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => PublishError::Full,
+            mpsc::error::TrySendError::Closed(_) => PublishError::Unavailable,
+        })
+    }
 }

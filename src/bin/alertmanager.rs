@@ -1,4 +1,4 @@
-use alertmanager::queue::InMemoryQueue;
+use alertmanager::queue;
 use std::future::IntoFuture;
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -176,8 +176,8 @@ async fn stream_notifications(
 }
 
 async fn run(flags: Flags) -> Result<(), ServerError> {
-    let queue = Arc::new(InMemoryQueue::new(flags.notification_queue_capacity));
-    let output = stream_notifications(queue.subscribe());
+    let (queue, events) = queue::in_memory(flags.notification_queue_capacity);
+    let output = stream_notifications(events);
     tokio::pin!(output);
     let mut signals = signals::Signals::new().map_err(ServerError::Signals)?;
     let config = config::load(&flags.config_file)?;

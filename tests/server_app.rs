@@ -645,10 +645,7 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
         "teams_dir: teams\nroute: {name: fallback, receivers: {slack: db}}",
     )
     .unwrap();
-    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
-        32.try_into().unwrap(),
-    ));
-    let _events = queue.subscribe();
+    let (queue, _events) = alertmanager::queue::in_memory(32.try_into().unwrap());
     let app = App::new(
         file.clone(),
         config::load(&file).unwrap(),
@@ -713,10 +710,7 @@ async fn no_dead_source_after_reload() {
     write_team(&file, DATA);
     std::fs::write(&file,"teams_dir: teams\nroute: {name: fallback, receivers: {slack: db}, group_wait: 3m}\ninhibit_rules:\n  - selector: 'source.labels.alertname == \"Source\" && target.labels.alertname == \"Target\"'\n").unwrap();
     let now = DateTime::UNIX_EPOCH;
-    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
-        32.try_into().unwrap(),
-    ));
-    let _events = queue.subscribe();
+    let (queue, _events) = alertmanager::queue::in_memory(32.try_into().unwrap());
     let app = App::new(
         file.clone(),
         config::load(&file).unwrap(),
@@ -814,10 +808,7 @@ route:
 "#,
     );
     let now = Utc::now();
-    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
-        32.try_into().unwrap(),
-    ));
-    let _events = queue.subscribe();
+    let (queue, _events) = alertmanager::queue::in_memory(32.try_into().unwrap());
     let app = App::new(
         file.clone(),
         config::load(&file).unwrap(),
@@ -959,10 +950,7 @@ async fn pending_resolution_belongs_to_its_branch_across_refire_and_reload() {
 "#;
         write_team(&file, team);
         let now = Utc::now();
-        let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
-            32.try_into().unwrap(),
-        ));
-        let mut events = queue.subscribe();
+        let (queue, mut events) = alertmanager::queue::in_memory(32.try_into().unwrap());
         let app = App::new(
             file.clone(),
             config::load(&file).unwrap(),
@@ -1031,10 +1019,7 @@ route:
     );
     std::fs::write(&file, yaml).unwrap();
     let now = Utc::now();
-    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
-        32.try_into().unwrap(),
-    ));
-    let events = queue.subscribe();
+    let (queue, events) = alertmanager::queue::in_memory(32.try_into().unwrap());
     let app = App::new(
         file.clone(),
         config::load(&file).unwrap(),
@@ -1128,10 +1113,7 @@ async fn longer_intervals_renew_history_without_an_extra_publication() {
         std::fs::write(&path, yaml).unwrap()
     };
     write(1, 2);
-    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
-        32.try_into().unwrap(),
-    ));
-    let mut events = queue.subscribe();
+    let (queue, mut events) = alertmanager::queue::in_memory(32.try_into().unwrap());
     let store = Arc::new(Store::in_memory());
     let now = Utc::now();
     let app = App::new(

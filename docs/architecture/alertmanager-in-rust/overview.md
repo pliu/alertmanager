@@ -58,7 +58,7 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 | [notify](modules/notify.md) | Muting, deduplication and atomic notification commits |
 | [notification](modules/notify.md#publishing-interface) | Immutable event shared by the notifier, store and queue |
 | [publisher](modules/notify.md#publishing-interface) | Reads pending events, publishes to the queue and records acknowledgements or retries |
-| [queue](modules/notify.md#publishing-interface) | Queue interface and bounded in-memory subscriptions |
+| [queue](modules/notify.md#publishing-interface) | Queue interface and bounded in-memory channel |
 | [pipeline](modules/server.md#ingestion) | Coordinates ingestion, consistent snapshots, maintenance and configuration changes |
 | [api](modules/api.md) | HTTP API |
 | [ui](modules/ui.md) | Web UI, static files in `ui/` embedded in the server binary |
