@@ -38,6 +38,6 @@ Each rule has an index of its possible sources: a map from the values of the joi
 - `observe` puts an alert into the index of each rule whose source-only part is true for it. An entry is replaced only by a higher `revision`.
 - `inhibited_by` goes through the rules in order. It checks the target-only part, looks up the entries for the target's join label values, and checks the entire forward expression and then condition 4 for each. The full check enforces one CEL budget across all conjuncts. It returns the first match.
 
-A rule without join labels has a single entry list and compares the target with every possible source. At about half a microsecond per comparison, 1000 sources cost about half a millisecond per target. `config` warns about such rules.
+Without an indexed label equality, all eligible sources share one bucket. Source and target filters can still rule out comparisons. The search stops at the first match, but each eligible target may require scanning every source in that bucket. Configuration validation warns about this cost.
 
 The inhibitor evaluates source filters before taking a single write lock to apply all edits. A reader briefly holds the read lock to clone the snapshot handle. When an older snapshot is still in use, updates copy only affected indexes and buckets. Readers release the lock before evaluating targets or awaiting silence data. A runtime error in any part counts as false, except in condition 4: if the swapped expression fails, the source does not inhibit.

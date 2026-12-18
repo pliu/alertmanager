@@ -108,7 +108,7 @@ route: {name: fallback, repeat_interval: 1m}
 
 inhibit_rules:
   - selector: source.labels.node == target.labels.node
-  - selector: source.labels.alertname == "Down"
+  - selector: source.labels.alertname == "Down" && target.labels.severity == "warning"
 time_intervals:
   - name: midnight
     time_intervals: [{times: [{start_time: "00:00", end_time: "00:01"}]}]
@@ -120,7 +120,7 @@ time_intervals:
     assert_eq!(config.warnings.len(), 2);
     for phrase in [
         "repeat_interval is shorter than group_interval",
-        "compares every pair of alerts",
+        r#"inhibition rule "rule-2" has no indexed label equality and may scan all eligible sources per target"#,
     ] {
         assert!(
             config

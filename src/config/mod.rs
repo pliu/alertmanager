@@ -160,7 +160,7 @@ fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> 
                     if let Some(name) = name {
                         if selector.join_labels().is_empty() {
                             validation.warnings.push(format!(
-                                "inhibition rule {name:?} compares every pair of alerts"
+                                "inhibition rule {name:?} has no indexed label equality and may scan all eligible sources per target"
                             ));
                         }
                         inhibit_rules.push(InhibitRule { name, selector });

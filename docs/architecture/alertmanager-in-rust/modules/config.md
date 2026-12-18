@@ -139,7 +139,7 @@ Top-level `receivers`, singular `receiver` references and inline integration blo
 
 Warnings, which do not prevent loading:
 
-- an inhibition rule without any join labels: "compares every pair of alerts"
+- an inhibition rule without an indexed label equality may scan all eligible sources per target
 - `repeat_interval` shorter than `group_interval`
 
 ### Inheritance
