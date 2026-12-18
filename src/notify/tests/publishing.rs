@@ -47,7 +47,7 @@ async fn outbox_survives_restart_and_history_expiry_without_an_alert_replay() {
     let queue = Arc::new(InMemoryQueue::new(2.try_into().unwrap()));
     let mut events = queue.subscribe();
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(crate::queue::publisher::run(
+    let task = tokio::spawn(crate::publisher::run(
         reopened.clone(),
         queue,
         Metrics::new().publications,
@@ -107,13 +107,7 @@ impl crate::store::NotificationLog for FailOnce {
     fn notification(&self, key: &NotificationKey) -> Option<Arc<crate::store::NotificationEntry>> {
         self.backing.notification(key)
     }
-    async fn write_notification(
-        &self,
-        entry: NotificationEntry,
-        now: DateTime<Utc>,
-    ) -> Result<bool, crate::store::StoreError> {
-        self.backing.write_notification(entry, now).await
-    }
+
     async fn commit_notification(
         &self,
         previous: Option<Arc<NotificationEntry>>,
@@ -194,7 +188,7 @@ async fn ambiguous_publications_retry_the_same_snapshot_before_the_resolution() 
     let store = Arc::new(Store::in_memory());
     let notifier = notifier(store.clone());
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(crate::queue::publisher::run(
+    let task = tokio::spawn(crate::publisher::run(
         store.clone(),
         Arc::new(Uncertain {
             observed,

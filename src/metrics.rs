@@ -247,7 +247,10 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
-    pub(crate) fn start(metrics: &PublishMetrics, event: &crate::queue::Notification) -> Self {
+    pub(crate) fn start(
+        metrics: &PublishMetrics,
+        event: &crate::notification::Notification,
+    ) -> Self {
         let labels = &[
             QUEUE,
             event.team.as_deref().unwrap_or("shared"),

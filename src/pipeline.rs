@@ -106,8 +106,8 @@ impl App {
             metrics.reporter.clone(),
         ));
         let (stop_publisher, stop) = tokio::sync::oneshot::channel();
-        let publisher = tokio::spawn(crate::queue::publisher::run(
-            store.clone(),
+        let publisher = tokio::spawn(crate::publisher::run(
+            store.outbox(),
             queue,
             metrics.publications.clone(),
             stop,

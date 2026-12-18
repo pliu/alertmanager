@@ -1,0 +1,48 @@
+//! Immutable event contract shared by notification decisions, storage and transports.
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+/// A self-contained snapshot. Never look up current alert state when consuming it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Notification {
+    pub version: u8,
+    pub id: Uuid,
+    #[serde(with = "crate::time::rfc3339_millis")]
+    pub created_at: DateTime<Utc>,
+    pub team: Option<String>,
+    pub node: String,
+    pub group_key: String,
+    pub group_labels: BTreeMap<String, String>,
+    pub receivers: BTreeMap<String, String>,
+    pub status: Status,
+    pub common_labels: BTreeMap<String, String>,
+    pub common_annotations: BTreeMap<String, String>,
+    #[serde(rename = "externalURL")]
+    pub external_url: String,
+    pub alerts: Vec<NotificationAlert>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationAlert {
+    pub fingerprint: String,
+    pub status: Status,
+    pub labels: BTreeMap<String, String>,
+    pub annotations: BTreeMap<String, String>,
+    #[serde(with = "crate::time::rfc3339_millis")]
+    pub starts_at: DateTime<Utc>,
+    #[serde(with = "crate::time::rfc3339_millis")]
+    pub ends_at: DateTime<Utc>,
+    #[serde(rename = "generatorURL")]
+    pub generator_url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Firing,
+    Resolved,
+}

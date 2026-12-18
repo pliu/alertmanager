@@ -28,6 +28,7 @@ pub struct NotificationEntry {
     pub key: NotificationKey,
     /// Firing members committed to the outbox.
     pub firing: BTreeSet<Fingerprint>,
+    pub muted: BTreeSet<Fingerprint>,
     pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
     /// Flush time of the last committed notification.
     pub notified_at: DateTime<Utc>,
@@ -45,18 +46,16 @@ pub trait SilenceStore: Send + Sync {
     fn silence_revision(&self) -> u64;
     async fn expire_silence(&self, id: Uuid, now: DateTime<Utc>, expires_at: DateTime<Utc>) -> Result<bool, StoreError>;
     async fn commit_silence(&self, previous: Option<Arc<Silence>>, ended: Option<Silence>, new: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
-    async fn write_silence(&self, silence: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
-    async fn replace_silence(&self, ended: Silence, new: Silence, now: DateTime<Utc>) -> Result<bool, StoreError>;
 }
 #[async_trait]
 pub trait NotificationLog: Send + Sync {
+    async fn settle_notifications(&self) -> Result<(), StoreError>;
     async fn commit_notification(&self, previous: Option<Arc<NotificationEntry>>, entry: NotificationEntry, event: Option<Notification>) -> Result<(), StoreError>;
-    async fn write_notification(&self, entry: NotificationEntry, now: DateTime<Utc>) -> Result<bool, StoreError>;
     fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>>;
 }
 #[async_trait]
 pub trait StateStore: SilenceStore + NotificationLog {
-    fn outbox(&self) -> &dyn Outbox;
+    fn outbox(&self) -> Arc<dyn Outbox>;
     /// Merges one record. Returns whether it replaced the stored version.
     async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
     /// All records, for a full exchange between instances.
@@ -111,7 +110,7 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 - The writer uses immediate durability and two-phase commit for the entire batch. It publishes all accepted history and outbox changes under one cache write lock after commit. Cancelling a waiting request removes it from the queue. Once selected, the blocking worker finishes the transaction even if callers cancel.
 - `snapshot` and `merge` cover silences and history. Outbox rows are local and excluded from state exchange. A full database backup includes them.
 - `commit_silence` compares the previously read silence with the recovered version under the writer lock. A changed or expired version rejects the edit before either record is written.
-- `replace_silence` checks both records, commits them in one transaction and publishes the pair under one cache write lock. A failed comparison changes neither record.
+- When replacing a silence, `commit_silence` checks both records, commits them in one transaction and publishes the pair under one cache write lock. A failed comparison changes neither record.
 - `merge` is serialized by one async lock. It compares, commits a durable transaction on a blocking thread, then updates memory. When it returns, the change survives a crash.
 - If a commit returns an I/O error, the writer marks its handle for recovery and wakes the publisher. The next serialized operation reopens the database to resolve an ambiguous commit before proceeding. Surviving group heads keep their retry deadlines by event ID. Recovery errors reach every caller in the selected batch.
 - If another process has the file open, `open` returns `Locked`. Ordinary file access and read failures return `Io`. Malformed headers, truncated files and invalid records return `Corrupt`. An unknown version or unreadable record also prevents startup. The server never discards state by itself.

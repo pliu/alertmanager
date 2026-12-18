@@ -8,7 +8,7 @@ pub use crate::dispatch::FlushError;
 use crate::{
     alerts::Alert,
     dispatch::{Flush, Flusher},
-    queue::Notification,
+    notification::Notification,
     silences::Silences,
     store::{NotificationKey, NotificationLog},
     suppression::Evaluation,

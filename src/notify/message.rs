@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use crate::{
     alerts::Alert,
     dispatch::Flush,
-    queue::{Notification, NotificationAlert, Status},
+    notification::{Notification, NotificationAlert, Status},
 };
 
 impl Notification {

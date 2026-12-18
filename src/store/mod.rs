@@ -1,7 +1,7 @@
 mod batch;
 mod disk;
 mod outbox;
-use crate::queue::Notification;
+use crate::notification::Notification;
 pub use outbox::{Outbox, OutboxStats};
 
 #[cfg(test)]
@@ -177,19 +177,7 @@ pub trait SilenceStore: Send + Sync {
         id: Uuid,
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
-        let Some(old) = self.silence(id) else {
-            return Ok(false);
-        };
-        if old.ends_at > now
-            && !self
-                .commit_silence(Some(old.clone()), None, old.ended(now, expires_at), now)
-                .await?
-        {
-            return Err(StoreError::Io("silence changed during expiration".into()));
-        }
-        Ok(true)
-    }
+    ) -> Result<bool, StoreError>;
 
     /// Compare with the recovered previous version and publish the edit atomically.
     async fn commit_silence(
@@ -199,21 +187,6 @@ pub trait SilenceStore: Send + Sync {
         new: Silence,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError>;
-    async fn write_silence(
-        &self,
-        silence: Silence,
-        now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
-        self.commit_silence(None, None, silence, now).await
-    }
-    async fn replace_silence(
-        &self,
-        ended: Silence,
-        new: Silence,
-        now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
-        self.commit_silence(None, Some(ended), new, now).await
-    }
 }
 
 #[async_trait]
@@ -230,29 +203,20 @@ pub trait NotificationLog: Send + Sync {
         event: Option<Notification>,
     ) -> Result<(), StoreError>;
     fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>>;
-    async fn write_notification(
-        &self,
-        entry: NotificationEntry,
-        now: DateTime<Utc>,
-    ) -> Result<bool, StoreError>;
 }
 
 #[async_trait]
 pub trait StateStore: SilenceStore + NotificationLog {
-    fn outbox(&self) -> &dyn Outbox;
-    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
-        match record {
-            Record::Silence(silence) => self.write_silence(silence, now).await,
-            Record::Notification(entry) => self.write_notification(entry, now).await,
-        }
-    }
+    fn outbox(&self) -> Arc<dyn Outbox>;
+    /// Merge a replicated record without generating a local event.
+    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError>;
     /// All records, for a full exchange between instances.
     fn snapshot(&self) -> Vec<Record>;
     async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
 }
 
 /// Both backends share the same merge and publication logic.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Store {
     inner: Arc<StoreInner>,
 }
@@ -270,14 +234,6 @@ impl Store {
                 ..StoreInner::default()
             }),
         })
-    }
-    async fn write(&self, mut record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
-        if record.truncate_timestamps() <= now {
-            return Ok(false);
-        }
-        self.inner
-            .update(move |store, database| store.merge(database, std::iter::once(record)))
-            .await
     }
 }
 
@@ -402,20 +358,21 @@ impl NotificationLog for Store {
             .get(key)
             .cloned()
     }
-
-    async fn write_notification(
-        &self,
-        entry: NotificationEntry,
-        now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
-        self.write(Record::Notification(entry), now).await
-    }
 }
 
 #[async_trait]
 impl StateStore for Store {
-    fn outbox(&self) -> &dyn Outbox {
-        self
+    fn outbox(&self) -> Arc<dyn Outbox> {
+        Arc::new(self.clone())
+    }
+
+    async fn merge(&self, mut record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        if record.truncate_timestamps() <= now {
+            return Ok(false);
+        }
+        self.inner
+            .update(move |store, database| store.merge(database, std::iter::once(record)))
+            .await
     }
 
     fn snapshot(&self) -> Vec<Record> {

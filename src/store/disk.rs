@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::{NotificationEntry, NotificationKey, Record, Silence, State, StoreError};
 
-use crate::queue::Notification;
+use crate::notification::Notification;
 
 const VERSION: u32 = 2;
 const OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("outbox");

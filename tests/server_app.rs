@@ -65,6 +65,15 @@ impl SilenceStore for GatedStore {
     fn silence_revision(&self) -> u64 {
         self.store.silence_revision()
     }
+    async fn expire_silence(
+        &self,
+        id: uuid::Uuid,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.store.expire_silence(id, now, expires_at).await
+    }
+
     async fn commit_silence(
         &self,
         previous: Option<Arc<Silence>>,
@@ -95,17 +104,13 @@ impl NotificationLog for GatedStore {
         self.gate.notified().await;
         Ok(())
     }
-    async fn write_notification(
-        &self,
-        entry: NotificationEntry,
-        now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
-        self.store.write_notification(entry, now).await
-    }
 }
 #[async_trait::async_trait]
 impl StateStore for GatedStore {
-    fn outbox(&self) -> &dyn Outbox {
+    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        self.store.merge(record, now).await
+    }
+    fn outbox(&self) -> Arc<dyn Outbox> {
         self.store.outbox()
     }
     fn snapshot(&self) -> Vec<Record> {

@@ -486,7 +486,7 @@ async fn replacement_commits_both_silences_or_neither_across_reopen() {
     );
     assert!(
         !store
-            .replace_silence(old.clone(), new.clone(), NOW)
+            .commit_silence(None, Some(old.clone()), new.clone(), NOW)
             .await
             .unwrap()
     );
@@ -495,7 +495,7 @@ async fn replacement_commits_both_silences_or_neither_across_reopen() {
     assert_eq!(store.silences().len(), 1);
     assert!(
         store
-            .replace_silence(ended.clone(), new.clone(), NOW)
+            .commit_silence(None, Some(ended.clone()), new.clone(), NOW)
             .await
             .unwrap()
     );
@@ -520,7 +520,9 @@ async fn sync_failure_cannot_split_a_silence_replacement() {
             .unwrap();
         fail_on_sync.store(fail_at, Ordering::Relaxed);
         assert!(matches!(
-            store.replace_silence(ended.clone(), new.clone(), NOW).await,
+            store
+                .commit_silence(None, Some(ended.clone()), new.clone(), NOW)
+                .await,
             Err(StoreError::Io(_))
         ));
         assert_eq!(store.silence(old.id).as_deref(), Some(&old));
@@ -638,7 +640,7 @@ fn decision() -> (NotificationEntry, Notification) {
         group_key: "group".into(),
         group_labels: Default::default(),
         receivers: [("slack".into(), "#ops".into())].into(),
-        status: crate::queue::Status::Firing,
+        status: crate::notification::Status::Firing,
         common_labels: Default::default(),
         common_annotations: Default::default(),
         external_url: String::new(),
@@ -719,7 +721,7 @@ async fn upgrade_v1_keeps_existing_history_and_allows_new_events() {
     let original = notification("old", NOW);
     let store = Store::open(dir.path()).unwrap();
     store
-        .write_notification(original.clone(), NOW)
+        .merge(Record::Notification(original.clone()), NOW)
         .await
         .unwrap();
     drop(store);

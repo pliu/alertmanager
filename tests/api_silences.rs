@@ -435,6 +435,18 @@ impl SilenceStore for FailingStore {
         self.inner.silence_revision()
     }
 
+    async fn expire_silence(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        if self.fail.load(Ordering::Relaxed) {
+            return Err(StoreError::Io("private store error details".into()));
+        }
+        self.inner.expire_silence(id, now, expires_at).await
+    }
+
     async fn commit_silence(
         &self,
         previous: Option<Arc<Silence>>,
@@ -464,17 +476,13 @@ impl NotificationLog for FailingStore {
     fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
         self.inner.notification(key)
     }
-    async fn write_notification(
-        &self,
-        entry: NotificationEntry,
-        now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
-        self.inner.write_notification(entry, now).await
-    }
 }
 #[async_trait]
 impl StateStore for FailingStore {
-    fn outbox(&self) -> &dyn alertmanager::store::Outbox {
+    async fn merge(&self, record: Record, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        self.inner.merge(record, now).await
+    }
+    fn outbox(&self) -> Arc<dyn alertmanager::store::Outbox> {
         self.inner.outbox()
     }
     fn snapshot(&self) -> Vec<Record> {

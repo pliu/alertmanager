@@ -485,6 +485,15 @@ impl SilenceStore for PausedMergeStore {
         self.memory.silence_revision()
     }
 
+    async fn expire_silence(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.memory.expire_silence(id, now, expires_at).await
+    }
+
     async fn commit_silence(
         &self,
         previous: Option<Arc<Silence>>,

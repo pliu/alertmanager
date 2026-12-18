@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::{
     NotificationEntry, NotificationKey, Record, State, StoreError, StoreInner, disk, winning_json,
 };
-use crate::queue::Notification;
+use crate::notification::Notification;
 
 pub(super) const MAX_BATCH: usize = 128;
 type Reply = oneshot::Sender<Result<(), StoreError>>;

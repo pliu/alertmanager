@@ -7,9 +7,10 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-use super::{Notification, NotificationQueue, PublishError};
 use crate::metrics::{Publication, PublishMetrics};
-use crate::store::{Outbox, StateStore};
+use crate::notification::Notification;
+use crate::queue::{NotificationQueue, PublishError};
+use crate::store::Outbox;
 
 const CONCURRENCY: usize = 16;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -17,13 +18,12 @@ const FIRST_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 
 pub(crate) async fn run(
-    store: Arc<dyn StateStore>,
+    outbox: Arc<dyn Outbox>,
     queue: Arc<dyn NotificationQueue>,
     metrics: PublishMetrics,
     stop: oneshot::Receiver<()>,
     grace: Duration,
 ) {
-    let outbox = store.outbox();
     let mut draining = false;
     let worker = async {
         // Acknowledgements and reads both acquire the store writer lock.
@@ -44,11 +44,11 @@ pub(crate) async fn run(
                                 metrics.retries.inc();
                             }
                             busy.insert(event.id);
-                            let store = store.clone();
+                            let outbox = outbox.clone();
                             let queue = queue.clone();
                             let metrics = metrics.clone();
                             active.spawn(async move {
-                                send(store.outbox(), queue.as_ref(), &metrics, event, previous)
+                                send(outbox.as_ref(), queue.as_ref(), &metrics, event, previous)
                                     .await
                             });
                         }
