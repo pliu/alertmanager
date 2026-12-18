@@ -204,15 +204,7 @@ impl Metrics {
     }
 
     pub(crate) fn config_loaded(&self, config: &Config, now: DateTime<Utc>) {
-        let mut teams = self.snapshot.lock().unwrap();
-        *teams = config
-            .teams
-            .keys()
-            .cloned()
-            .map(Scope::Team)
-            .chain([Scope::Shared])
-            .collect();
-        self.team_silences.reset();
+        let _snapshot = self.snapshot.lock().unwrap();
         self.publications.configure(config);
         // A partial activation has new routes, but preserves the last clean timestamp.
         if config.report.is_partial() {
@@ -230,17 +222,32 @@ impl Metrics {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct MetricsSnapshot {
+    pub alerts: [i64; 2],
+    pub teams: BTreeSet<Scope>,
+    pub silences: BTreeMap<Scope, [i64; 3]>,
+    pub groups: usize,
+    pub outbox: crate::store::OutboxStats,
+    pub now: DateTime<Utc>,
+}
+
 impl Metrics {
-    pub(crate) fn encode(
-        &self,
-        alerts: [i64; 2],
-        silences: BTreeMap<Scope, [i64; 3]>,
-        groups: usize,
-        outbox: crate::store::OutboxStats,
-        now: DateTime<Utc>,
-    ) -> prometheus::Result<Vec<u8>> {
+    pub(crate) fn encode(&self, snapshot: MetricsSnapshot) -> prometheus::Result<Vec<u8>> {
+        let MetricsSnapshot {
+            alerts,
+            teams,
+            silences,
+            groups,
+            outbox,
+            now,
+        } = snapshot;
         let families = {
-            let teams = self.snapshot.lock().unwrap();
+            let mut previous = self.snapshot.lock().unwrap();
+            if *previous != teams {
+                self.team_silences.reset();
+                *previous = teams;
+            }
             for (state, count) in ALERT_STATES.into_iter().zip(alerts) {
                 self.alerts.with_label_values(&[state]).set(count);
             }
@@ -250,7 +257,7 @@ impl Metrics {
                 self.silences
                     .with_label_values(&[state.as_str()])
                     .set(total);
-                for team in teams.iter() {
+                for team in previous.iter() {
                     let count = silences
                         .get(team)
                         .map_or(0, |counts| counts[state as usize]);

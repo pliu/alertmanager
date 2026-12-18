@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub(super) struct MatchCache {
     revision: Option<u64>,
     pub(super) teams: HashMap<Scope, TeamCache>,
+    expired: BTreeMap<Scope, i64>,
     expired_through: Option<DateTime<Utc>>,
     next_expiry: Option<DateTime<Utc>>,
 }
@@ -41,6 +42,22 @@ pub(super) struct AlertMatches {
 }
 
 impl MatchCache {
+    // Use the same records as suppression, including expired owners without
+    // retaining their selectors or alert match caches.
+    pub(super) fn counts(&self, now: DateTime<Utc>) -> BTreeMap<Scope, [i64; 3]> {
+        let mut counts = BTreeMap::new();
+        for (team, expired) in &self.expired {
+            counts.entry(team.clone()).or_insert([0; 3])[SilenceState::Expired as usize] = *expired;
+        }
+        for (team, cache) in &self.teams {
+            let totals = counts.entry(team.clone()).or_insert([0; 3]);
+            for silence in cache.silences.values() {
+                totals[state(&silence.record, now) as usize] += 1;
+            }
+        }
+        counts
+    }
+
     pub(super) fn valid(&self, revision: u64, now: DateTime<Utc>) -> bool {
         self.revision == Some(revision)
             && self.expired_through.is_none_or(|end| now >= end)
@@ -60,6 +77,7 @@ impl MatchCache {
         };
         for record in store.silences() {
             if record.ends_at <= now {
+                *next.expired.entry(record.team.clone()).or_default() += 1;
                 next.expired_through = next.expired_through.max(Some(record.ends_at));
                 continue;
             }

@@ -203,6 +203,10 @@ pub(crate) struct SilenceSnapshot<'a> {
 }
 
 impl SilenceSnapshot<'_> {
+    pub(crate) fn counts(&self) -> std::collections::BTreeMap<Scope, [i64; 3]> {
+        self.cache.counts(self.now)
+    }
+
     pub(crate) fn matches(&self, scope: &Scope, labels: &LabelSet) -> Vec<Uuid> {
         let Some(team) = self.cache.teams.get(scope) else {
             return Vec::new();

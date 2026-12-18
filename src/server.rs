@@ -1,5 +1,4 @@
 use crate::pipeline::{App, ReloadError};
-use crate::silences::{SilenceState, state};
 use axum::Router as HttpRouter;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -87,34 +86,8 @@ fn single_line(text: &str) -> String {
 }
 
 async fn scrape(State(app): State<Arc<App>>) -> Response {
-    let ((firing, groups), evaluation) = app.metrics_snapshot().await;
-    let now = evaluation.now();
-    let mut alerts = [0; 2];
-    for (i, alert) in firing.items.into_iter().enumerate() {
-        if i > 0 && i % 64 == 0 {
-            tokio::task::yield_now().await;
-        }
-        let Some(matches) = firing.matches_by_alert.get(&alert.labels.fingerprint()) else {
-            continue;
-        };
-        let suppressed = evaluation.inhibited_by(&alert.labels).is_some()
-            || !evaluation
-                .silenced_by(&alert.labels, matches.teams().map(|(team, _)| team))
-                .is_empty();
-        alerts[usize::from(suppressed)] += 1;
-    }
-    let mut silences = std::collections::BTreeMap::new();
-    for silence in app.silences().list() {
-        let counts = silences
-            .entry(silence.team.clone())
-            .or_insert([0; SilenceState::ALL.len()]);
-        counts[state(&silence, now) as usize] += 1;
-    }
-
-    match app
-        .metrics()
-        .encode(alerts, silences, groups, app.outbox_stats(), now)
-    {
+    let snapshot = app.metrics_snapshot().await;
+    match app.metrics().encode(snapshot) {
         Ok(body) => ([(CONTENT_TYPE, prometheus::TEXT_FORMAT)], body).into_response(),
         Err(error) => {
             tracing::error!(%error, "failed to encode metrics");

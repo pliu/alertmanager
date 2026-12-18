@@ -53,9 +53,45 @@ impl App {
         .await
     }
 
-    pub(crate) async fn metrics_snapshot(&self) -> ((Routed<Arc<Alert>>, usize), Evaluation<'_>) {
-        self.snapshot(|pipeline, now| (self.routed_alerts(pipeline, now), pipeline.group_count()))
-            .await
+    pub(crate) async fn metrics_snapshot(&self) -> crate::metrics::MetricsSnapshot {
+        let ((firing, groups, config), evaluation) = self
+            .snapshot(|pipeline, now| {
+                (
+                    self.routed_alerts(pipeline, now),
+                    pipeline.group_count(),
+                    pipeline.config.clone(),
+                )
+            })
+            .await;
+        let mut alerts = [0; 2];
+        for (i, alert) in firing.items.into_iter().enumerate() {
+            if i > 0 && i % 64 == 0 {
+                tokio::task::yield_now().await;
+            }
+            let Some(matches) = firing.matches_by_alert.get(&alert.labels.fingerprint()) else {
+                continue;
+            };
+            let suppressed = evaluation.inhibited_by(&alert.labels).is_some()
+                || !evaluation
+                    .silenced_by(&alert.labels, matches.teams().map(|(team, _)| team))
+                    .is_empty();
+            alerts[usize::from(suppressed)] += 1;
+        }
+
+        crate::metrics::MetricsSnapshot {
+            alerts,
+            groups,
+            teams: config
+                .teams
+                .keys()
+                .cloned()
+                .map(crate::config::Scope::Team)
+                .chain([crate::config::Scope::Shared])
+                .collect(),
+            silences: evaluation.silences.counts(),
+            outbox: self.outbox_stats(),
+            now: evaluation.now(),
+        }
     }
 
     // Pin route matches and inhibition alongside the alerts. GC can retire

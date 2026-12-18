@@ -444,6 +444,13 @@ async fn ingestion_during_drain_merges_into_replacement_groups() {
         &server.config_file,
         &DATA.replace("shared/db", "replacement"),
     );
+    let added = server.config_file.parent().unwrap().join("teams/added");
+    std::fs::create_dir(&added).unwrap();
+    std::fs::write(
+        added.join("alertmanager.yml"),
+        DATA.replace("'true'", "'false'"),
+    )
+    .unwrap();
     let app = server.app.clone();
     let reload = tokio::spawn(async move { app.reload().await });
     timeout(TEST_TIMEOUT, async {
@@ -460,6 +467,16 @@ async fn ingestion_during_drain_merges_into_replacement_groups() {
         .timeout(Duration::from_secs(1))
         .build()
         .unwrap();
+    // The incoming routing generation already owns alert and silence gauges.
+    let metrics = client
+        .get(format!("{}/metrics", http.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics.contains(r#"alertmanager_team_silences{state="active",team="added"} 0"#));
     let url = format!("{}/api/v2/alerts", http.url);
     let input = |name: &str, value: &str| {
         serde_json::json!({

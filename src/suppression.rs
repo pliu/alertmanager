@@ -27,7 +27,7 @@ impl AlertState {
 
 pub(crate) struct Evaluation<'a> {
     now: DateTime<Utc>,
-    silences: SilenceSnapshot<'a>,
+    pub(crate) silences: SilenceSnapshot<'a>,
     inhibitor: Snapshot,
 }
 
