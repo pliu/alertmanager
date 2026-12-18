@@ -453,7 +453,10 @@ async fn repeated_reloads_cannot_postpone_first_notification() {
         assert!(flushes.try_recv().is_err());
         let (alerts, deadlines) = dispatcher.drain(Duration::ZERO).await;
         (dispatcher, _, flushes) = scripted(route(10, 20), []);
-        dispatcher.stage(dispatcher.planner.route(alerts));
+        dispatcher.stage(
+            dispatcher.planner.route(alerts),
+            dispatcher.state.clock.now(),
+        );
         dispatcher.activate(&deadlines);
     }
     let flush = flushes.recv().await.unwrap();
@@ -475,7 +478,7 @@ async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
     tick(2).await;
     let (pending, deadlines) = dispatcher.drain(seconds(1)).await;
     let (next, _, mut flushes) = scripted(route(5, 20), []);
-    next.stage(next.planner.route(pending));
+    next.stage(next.planner.route(pending), next.state.clock.now());
     next.activate(&deadlines);
     let _ = flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(20));
@@ -504,7 +507,7 @@ async fn reload_retries_an_interrupted_flush_immediately() {
     flushes.recv().await.unwrap();
     let (pending, deadlines) = dispatcher.drain(seconds(5)).await;
     let (next, _, mut flushes) = scripted(route(0, 300), []);
-    next.stage(next.planner.route(pending));
+    next.stage(next.planner.route(pending), next.state.clock.now());
     next.activate(&deadlines);
     flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(5));
@@ -521,7 +524,10 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
     sent.recv().await.unwrap();
     let (held, _) = old.snapshot();
     let (next, _, mut flushes) = scripted(route(0, 30), []);
-    next.stage(next.planner.route(held.into_values()));
+    next.stage(
+        next.planner.route(held.into_values()),
+        next.state.clock.now(),
+    );
     next.insert(alert("updated", 3, -5, 0));
     next.insert(alert("new", 4, -5, 0));
     let (_, after) = old.drain(seconds(5)).await;
@@ -537,7 +543,10 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
 #[tokio::test(start_paused = true)]
 async fn staged_group_wait_starts_at_ingestion_and_elapsed_wait_fires_on_activation() {
     let (next, _, mut flushes) = scripted(route(3, 30), []);
-    next.stage(next.planner.route(Vec::<Arc<Alert>>::new()));
+    next.stage(
+        next.planner.route(Vec::<Arc<Alert>>::new()),
+        next.state.clock.now(),
+    );
     tick(1).await;
     next.insert(alert("fresh", 1, 1, 90));
     tick(5).await;
@@ -606,10 +615,22 @@ async fn changing_the_interval_never_restarts_the_initial_wait() {
         sent.recv().await.unwrap();
         let (held, deadlines) = old.drain(seconds(2)).await;
         let (new, _, mut sent) = scripted(route(1, new_interval), []);
-        new.stage(new.planner.route(held));
+        new.stage(new.planner.route(held), new.state.clock.now());
         new.activate(&deadlines);
         sent.recv().await.unwrap();
         assert_eq!(start.elapsed(), seconds(expected));
         new.stop(Duration::ZERO).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn preflight_time_is_used_for_cache_admission() {
+    let mut root = route(30, 60);
+    root.receivers.insert("slack".into(), "ops".into());
+    let (old, _, _) = scripted(root.clone(), []);
+    let (replacement, _, _) = scripted(root, []);
+    old.insert(alert("A", 1, 0, 1));
+    // Preflight t=1 classified the alert as ended. The clock now reads t=0.
+    assert!(replacement.stage_from(&old, vec![], at(1), 0));
+    assert_eq!(replacement.planner.cached_count(), 0);
 }

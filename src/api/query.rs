@@ -61,7 +61,11 @@ impl AlertQuery {
         for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
             match name.as_ref() {
                 "filter" => params.filters.push(compile_filter(&value, cache)?),
-                "receiver" => params.receiver = Some(compile_receiver(&value)?),
+                "receiver" => {
+                    params.receiver = (!value.is_empty())
+                        .then(|| compile_receiver(&value))
+                        .transpose()?
+                }
                 "active" => params.active = parse_bool(&name, &value)?,
                 "silenced" => params.silenced = parse_bool(&name, &value)?,
                 "inhibited" => params.inhibited = parse_bool(&name, &value)?,

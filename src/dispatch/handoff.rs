@@ -86,7 +86,7 @@ impl Dispatcher {
         if !self.fits_group_limit(&batch, limit) {
             return false;
         }
-        self.stage(batch);
+        self.stage(batch, now);
         true
     }
 
@@ -140,7 +140,7 @@ impl Dispatcher {
 
     /// Before the replacement is exposed to writers, populate its groups
     /// without starting timers. New submissions use these same groups.
-    pub(super) fn stage(&self, batch: Batch<Arc<Alert>>) {
+    pub(super) fn stage(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
         // AlertStore assigns strictly increasing revisions. Record the latest
         // revision this replacement could have inherited from the old pipeline.
         let inherited_through = batch
@@ -150,7 +150,7 @@ impl Dispatcher {
             .unwrap_or(0);
         self.mode
             .send_replace(DispatchMode::Staged { inherited_through });
-        self.publish(batch);
+        self.publish_at(batch, now);
     }
 
     pub(crate) fn begin_drain(&self, grace: Duration) {

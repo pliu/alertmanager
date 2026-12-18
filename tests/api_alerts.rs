@@ -354,6 +354,12 @@ route:
 
     let expected = json!(sorted(vec![first.clone(), second.clone(), warning.clone()]));
     assert_eq!(get(&router, ALERTS, &[], StatusCode::OK).await, expected);
+    for path in [ALERTS, GROUPS] {
+        assert_eq!(
+            get(&router, path, &[("receiver", "")], StatusCode::OK).await,
+            get(&router, path, &[], StatusCode::OK).await
+        );
+    }
     for (pattern, matches) in [
         ("shared/web|shared/db", true),
         ("(?x) shared/web # comment", true),

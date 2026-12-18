@@ -53,7 +53,8 @@ function TeamReport({ report, team, rejected }) {
 }
 
 export function Status({ team }) {
-  const { data, error, loading } = useApiResource(team ? `status?${new URLSearchParams({ team })}` : "status");
+  const path = team ? `status?${new URLSearchParams({ team })}` : "status";
+  const { data, error, loading } = useApiResource(path, { clearOnNotFound: true });
   return html`
     <div class="page-heading"><h1>Status</h1></div>
     <div role="status">${loading && html`<p>Loading status…</p>`}</div>
@@ -69,7 +70,7 @@ export function Status({ team }) {
       </section>
       <${ReloadRejection} errors=${data.config.rejectedReloadErrors} team=${team} />
       <section class="panel configuration" aria-labelledby="configuration-heading">
-        <h2 id="configuration-heading">Active configuration</h2>
+        <h2 id="configuration-heading">${error ? "Last known configuration (stale)" : "Active configuration"}</h2>
         <${TeamReport} report=${data.config.teams} team=${team} rejected=${data.config.rejectedReloadErrors} />
         <pre><code>${data.config.original}</code></pre>
       </section>

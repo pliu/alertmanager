@@ -24,10 +24,10 @@ export function visibleGroups(groups, { silenced, inhibited }) {
   })).filter(group => group.alerts.length);
 }
 
-export function useApiResource(path) {
+export function useApiResource(path, { clearOnNotFound = false } = {}) {
   const [result, setResult] = useState({ data: null, error: null, loading: true });
   const [revision, setRevision] = useState(0);
-  useLayoutEffect(() => watchApiResource(path, setResult), [path, revision]);
+  useLayoutEffect(() => watchApiResource(path, setResult, clearOnNotFound), [path, revision, clearOnNotFound]);
   return { ...result, reload: () => setRevision(value => value + 1) };
 }
 
@@ -54,7 +54,7 @@ export async function requestApi(path, { method, body, signal } = {}) {
   }
 }
 
-export function watchApiResource(path, setResult) {
+export function watchApiResource(path, setResult, clearOnNotFound = false) {
   let timer;
   let request;
   let deadline;
@@ -66,6 +66,10 @@ export function watchApiResource(path, setResult) {
   }
 
   function reportError(error) {
+    if (clearOnNotFound && error.status === 404) {
+      setResult({ data: null, error, loading: false });
+      return;
+    }
     setResult(previous => ({
       ...previous,
       error,

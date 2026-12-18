@@ -20,15 +20,15 @@ function setup(t) {
     requests.push({
       url,
       signal,
-      respond: body => resolve({ ok: true, json: () => Promise.resolve(body) }),
+      respond: (body, status = 200) => resolve({ ok: status === 200, status, json: () => Promise.resolve(body) }),
     });
   }));
 
   let result = { data: null, error: null, loading: true };
-  function watch(path) {
+  function watch(path, clearOnNotFound) {
     const stop = watchApiResource(path, update => {
       result = typeof update === "function" ? update(result) : update;
-    });
+    }, clearOnNotFound);
     stops.push(stop);
     return stop;
   }
@@ -39,6 +39,27 @@ function setup(t) {
     result: () => result,
   };
 }
+
+test("team status survives transient errors and clears on removal until recovery", async t => {
+  const { watch, requests, tick, result } = setup(t);
+  watch("status?team=demo", true);
+  requests[0].respond("original");
+  await settle();
+  tick(30_000);
+  requests[1].respond("unavailable", 503);
+  await settle();
+  assert.equal(result().data, "original");
+  tick(30_000);
+  requests[2].respond("removed", 404);
+  await settle();
+  assert.equal(result().error.status, 404);
+  assert.equal(result().data, null);
+  tick(30_000);
+  requests[3].respond("current");
+  await settle();
+  assert.equal(result().data, "current");
+  assert.equal(result().error, null);
+});
 
 test("a stalled initial request reports a timeout and recovers on the next poll", async t => {
   const { watch, requests, tick, result } = setup(t);
