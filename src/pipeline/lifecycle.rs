@@ -1,13 +1,9 @@
 //! Single owner of configuration transitions and orderly shutdown.
 use super::{
-    App, IngestError, Pipeline, PipelineResources, ReloadError, SHUTDOWN_GRACE,
-    ingestion::{Ingestion, Turn},
+    App, Pipeline, PipelineResources, ReloadError, SHUTDOWN_GRACE, ingestion::Ingestion,
     log_config_error, log_config_warnings,
 };
-use crate::alerts::Alert;
 use crate::config::{self, Config};
-use crate::dispatch::Batch;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -59,30 +55,6 @@ impl App {
     ) -> T {
         let pipelines = self.runtime.pipelines.read().await;
         read(pipelines.incoming())
-    }
-
-    // Holding Turn pins the generation until the entire batch is visible.
-    pub(super) async fn publish_batch(
-        &self,
-        turn: Turn<'_>,
-        batch: Batch<Alert>,
-    ) -> Result<(), IngestError> {
-        let pipelines = self.runtime.pipelines.write().await;
-        if !self.is_ready() {
-            return Err(IngestError::ShuttingDown);
-        }
-        // Apply every update in input order. Only the final revision of
-        // each fingerprint should reach the dispatcher and inhibitor.
-        let mut latest = BTreeMap::new();
-        for (alert, routes) in batch {
-            let stored = self.alerts().put(alert, turn.now);
-            latest.insert(stored.labels.fingerprint(), (stored, routes));
-        }
-        pipelines
-            .incoming()
-            .dispatcher
-            .publish_at(latest.into_values().collect(), turn.now);
-        Ok(())
     }
 
     pub(crate) async fn config_status(&self) -> (Arc<Config>, Option<Arc<[String]>>) {
@@ -169,20 +141,17 @@ impl PipelineRuntime {
         self.pipelines.read().await
     }
 
-    pub(super) async fn collect_expired(&self) {
-        let _generation = self.ingestion.exclusive().await;
-        let existing = {
-            let pipelines = self.pipelines.write().await;
-            if *self.stopping.borrow() {
-                return;
-            }
-            let resources = &self.resources;
-            let removed = resources.alerts.collect_garbage(resources.clock.now());
-            let existing = resources.alerts.fingerprints();
-            pipelines.incoming().dispatcher.collect(&removed, &existing);
-            existing
-        };
-        self.resources.silences.retain_cache(&existing);
+    // Callers hold an ingestion turn or exclusive generation guard. Keep the
+    // write lock private and never suspend while changing the incoming indexes.
+    pub(super) async fn update_incoming<T>(
+        &self,
+        update: impl FnOnce(&Pipeline) -> T,
+    ) -> Option<T> {
+        let pipelines = self.pipelines.write().await;
+        if *self.stopping.borrow() {
+            return None;
+        }
+        Some(update(pipelines.incoming()))
     }
 
     fn ensure_running(&self) -> Result<watch::Ref<'_, bool>, ReloadError> {

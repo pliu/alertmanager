@@ -42,3 +42,21 @@ pub(super) async fn maintain(
         }
     }
 }
+
+impl PipelineRuntime {
+    pub(super) async fn collect_expired(&self) {
+        let _generation = self.ingestion.exclusive().await;
+        let resources = &self.resources;
+        let existing = self
+            .update_incoming(|pipeline| {
+                let removed = resources.alerts.collect_garbage(resources.clock.now());
+                let existing = resources.alerts.fingerprints();
+                pipeline.dispatcher.collect(&removed, &existing);
+                existing
+            })
+            .await;
+        if let Some(existing) = existing {
+            resources.silences.retain_cache(&existing);
+        }
+    }
+}

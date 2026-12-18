@@ -1,4 +1,9 @@
 //! Plan concurrently within one generation, then publish batches in registration order.
+use super::{App, IngestError, IngestError::ShuttingDown};
+use crate::{alerts::Alert, config::Config};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -10,7 +15,7 @@ pub(super) struct Ingestion {
     publication: Mutex<()>,
 }
 
-pub(super) struct Turn<'a> {
+struct Turn<'a> {
     pub now: DateTime<Utc>,
     _publication: MutexGuard<'a, ()>,
     _generation: RwLockReadGuard<'a, ()>,
@@ -30,7 +35,7 @@ impl Ingestion {
         self.generation.write().await
     }
 
-    pub async fn plan<F: Future>(
+    async fn plan<F: Future>(
         &self,
         clock: &dyn Clock,
         plan: impl FnOnce(DateTime<Utc>) -> F,
@@ -67,10 +72,6 @@ impl Ingestion {
     }
 }
 
-use super::{App, IngestError, IngestError::ShuttingDown};
-use crate::{alerts::Alert, config::Config};
-use std::sync::Arc;
-
 impl App {
     pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), IngestError> {
         self.ingest_with(|_, _| alerts).await
@@ -98,6 +99,22 @@ impl App {
                 })
             })
             .await;
-        self.publish_batch(turn, plan?).await
+        let batch = plan?;
+        // Turn pins the generation and publication order through the last write.
+        self.runtime
+            .update_incoming(|pipeline| {
+                // Apply every update in input order. Only the final revision of
+                // each fingerprint should reach the dispatcher and inhibitor.
+                let mut latest = BTreeMap::new();
+                for (alert, routes) in batch {
+                    let stored = self.alerts().put(alert, turn.now);
+                    latest.insert(stored.labels.fingerprint(), (stored, routes));
+                }
+                pipeline
+                    .dispatcher
+                    .publish_at(latest.into_values().collect(), turn.now);
+            })
+            .await
+            .ok_or(ShuttingDown)
     }
 }
