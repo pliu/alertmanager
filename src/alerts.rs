@@ -48,6 +48,10 @@ impl AlertStore {
         let fingerprint = alert.labels.fingerprint();
         let mut state = self.state.lock().expect("alert store lock poisoned");
         if let Some(existing) = state.alerts.get(&fingerprint).filter(|a| a.is_firing(now)) {
+            // A replay of the previous incident must not close a refiring.
+            if !alert.is_firing(now) && alert.ends_at < existing.starts_at {
+                return Arc::clone(existing);
+            }
             alert.starts_at = alert.starts_at.min(existing.starts_at);
             // Keep the explicit deadline on ties so a subsequent refresh
             // without an end time cannot shorten it.
@@ -219,6 +223,17 @@ mod tests {
             updated_at: DateTime::UNIX_EPOCH,
             revision: 0,
         }
+    }
+
+    #[test]
+    fn only_strictly_older_resolutions_leave_the_live_revision_untouched() {
+        let store = AlertStore::new();
+        let live = store.put(alert("A", -5, 30, false), now());
+        let stale = store.put(alert("A", -20, -6, false), now());
+        assert!(Arc::ptr_eq(&live, &stale));
+        let boundary = store.put(alert("A", -20, -5, false), now());
+        assert!(!boundary.is_firing(now()));
+        assert_eq!(boundary.revision, live.revision + 1);
     }
 
     #[test]

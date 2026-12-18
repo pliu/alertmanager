@@ -1114,3 +1114,65 @@ async fn pending_resolution_belongs_to_its_branch_across_refire_and_capacity_che
         app.shutdown().await;
     }
 }
+
+fn timed_app(
+    retention: u64,
+    wait: u64,
+    interval: u64,
+    repeat: u64,
+) -> (App, mpsc::Receiver<Arc<Notification>>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("am.yml");
+    write_team(&file, DATA);
+    let yaml = format!(
+        "teams_dir: teams
+global: {{max_groups: 1}}
+route:
+  name: fallback
+  group_by: [alertname]
+  group_wait: {wait}s
+  group_interval: {interval}s
+  repeat_interval: {repeat}s
+"
+    );
+    std::fs::write(&file, yaml).unwrap();
+    let now = Utc::now();
+    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
+        32.try_into().unwrap(),
+    ));
+    let events = queue.subscribe();
+    let app = App::new(
+        file.clone(),
+        config::load(&file).unwrap(),
+        Arc::new(Store::in_memory()),
+        Arc::new(TokioClock::new(now)),
+        Url::parse(EXTERNAL_URL).unwrap(),
+        Duration::from_secs(retention),
+        queue,
+    )
+    .unwrap();
+    (app, events)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replayed_resolution_cannot_close_a_new_incident() {
+    let (app, mut events) = timed_app(3600, 0, 5, 100);
+    let mut old = firing_alert("old");
+    app.ingest(vec![old.clone()]).await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert!(events.try_recv().is_ok());
+    old.ends_at = app.now();
+    app.ingest(vec![old.clone()]).await.unwrap();
+    sleep(Duration::from_secs(6)).await;
+    assert!(events.try_recv().is_ok());
+    let mut live = firing_alert("old");
+    live.starts_at = app.now();
+    app.ingest(vec![live, old.clone()]).await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert!(events.try_recv().is_ok());
+    app.ingest(vec![old.clone()]).await.unwrap();
+    sleep(Duration::from_secs(6)).await;
+    assert!(events.try_recv().is_err());
+    assert_eq!(app.alerts().firing(app.now()).len(), 1);
+    app.shutdown().await;
+}
