@@ -301,3 +301,60 @@ async fn refire_waits_for_cancelled_resolution_commit() {
     }
     assert_eq!(events, [Status::Firing, Status::Resolved, Status::Firing]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn acknowledgement_panic_retries_only_the_delete() {
+    use crate::store::{OutboxStats, StoreError};
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::time::Instant;
+    use uuid::Uuid;
+    struct BrokenAck(Arc<Store>, AtomicBool);
+    #[async_trait::async_trait]
+    impl Outbox for BrokenAck {
+        fn stats(&self) -> OutboxStats {
+            self.0.stats()
+        }
+        fn changed(&self) -> &tokio::sync::Notify {
+            self.0.changed()
+        }
+        fn defer(&self, event: &Notification, until: Instant) {
+            self.0.defer(event, until);
+        }
+        async fn heads(
+            &self,
+            skip: &HashSet<Uuid>,
+            limit: usize,
+        ) -> Result<(Vec<Arc<Notification>>, Option<Instant>), StoreError> {
+            self.0.heads(skip, limit).await
+        }
+        async fn acknowledge(&self, event: &Notification) -> Result<(), StoreError> {
+            assert!(!self.1.swap(false, Ordering::Relaxed), "injected failure");
+            self.0.acknowledge(event).await
+        }
+    }
+    let store = Arc::new(Store::in_memory());
+    let notifier = notifier(store.clone());
+    notifier
+        .flush(flush(vec![alert("n", -1, 1)], at(0)))
+        .await
+        .unwrap();
+    let queue = Arc::new(InMemoryQueue::new(2.try_into().unwrap()));
+    let mut rx = queue.subscribe();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let metrics = Metrics::new();
+    let task = tokio::spawn(crate::publisher::run(
+        Arc::new(BrokenAck(store.clone(), AtomicBool::new(true))),
+        queue,
+        metrics.publications.clone(),
+        stopped,
+        Duration::from_secs(1),
+    ));
+    rx.recv().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(metrics.publications.storage_failed.get(), 1);
+    assert_eq!(store.stats().pending, 0);
+    assert!(rx.try_recv().is_err());
+    stop.send(()).unwrap();
+    task.await.unwrap();
+}

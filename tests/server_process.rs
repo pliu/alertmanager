@@ -156,6 +156,7 @@ mod unix {
         let server = ServerProcess(
             files
                 .command("127.0.0.1:0")
+                .stdout(Stdio::piped())
                 .stderr(Stdio::from(fs::File::create(&log).unwrap()))
                 .spawn()
                 .unwrap(),
@@ -223,6 +224,64 @@ mod unix {
         server.signal("TERM");
         assert_eq!(server.wait(Duration::from_secs(8)).await.code(), Some(0));
         assert!(Store::open(&files.data).is_ok());
+    }
+
+    #[tokio::test]
+    async fn broken_stdout_runs_shutdown_and_returns_failure() {
+        let files = ProcessFiles::new(&CONFIG.replace("receivers: {}", "group_wait: 0s"));
+        let (mut server, log, line) = start(&files).await;
+        let fields: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let address = fields["fields"]["address"].as_str().unwrap();
+        drop(server.0.stdout.take().unwrap());
+        Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .post(format!("http://{address}/api/v2/alerts"))
+            .json(&serde_json::json!([{"labels":{"alertname":"BrokenPipe"}}]))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(server.wait(Duration::from_secs(8)).await.code(), Some(1));
+        let logs = fs::read_to_string(log).unwrap();
+        assert!(
+            logs.contains("shutting down") && logs.contains("notification output failed"),
+            "{logs}"
+        );
+        assert!(Store::open(&files.data).is_ok());
+    }
+
+    #[tokio::test]
+    async fn closing_output_during_shutdown_does_not_cancel_inflight_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let files = ProcessFiles::new(CONFIG);
+        let (mut server, log, line) = start(&files).await;
+        let fields: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let address = fields["fields"]["address"].as_str().unwrap();
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.write_all(b"POST /api/v2/alerts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n").await.unwrap();
+        let continued = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let mut buf = [0; 25];
+        timeout(Duration::from_secs(3), socket.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, continued);
+        socket.write_all(b"[").await.unwrap();
+        server.signal("TERM");
+        wait_for_log(&log, "shutting down").await;
+        sleep(Duration::from_millis(100)).await;
+        socket.write_all(b"]").await.unwrap();
+        let mut response = String::new();
+        timeout(Duration::from_secs(3), socket.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(server.wait(Duration::from_secs(8)).await.success());
     }
 
     #[tokio::test]

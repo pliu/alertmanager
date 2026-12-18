@@ -24,66 +24,30 @@ pub(crate) async fn run(
     stop: oneshot::Receiver<()>,
     grace: Duration,
 ) {
-    let mut draining = false;
     let worker = async {
-        // Acknowledgements and reads both acquire the store writer lock.
-        // Poll each attempt independently so a queued writer cannot stall
-        // behind a read awaiting the same lock.
-        let mut active = JoinSet::new();
-        let mut busy = HashSet::new();
-        let mut retries = HashMap::new();
         loop {
-            let mut wake = None;
-            if active.len() < CONCURRENCY {
-                match outbox.heads(&busy, CONCURRENCY - active.len()).await {
-                    Ok((events, next_retry)) => {
-                        wake = next_retry;
-                        for event in events {
-                            let previous = retries.remove(&event.id);
-                            if previous.is_some() {
-                                metrics.retries.inc();
-                            }
-                            busy.insert(event.id);
-                            let outbox = outbox.clone();
-                            let queue = queue.clone();
-                            let metrics = metrics.clone();
-                            active.spawn(async move {
-                                send(outbox.as_ref(), queue.as_ref(), &metrics, event, previous)
-                                    .await
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        metrics.storage_failed.inc();
-                        tracing::error!(%err, "outbox read failed");
-                        sleep(FIRST_RETRY).await;
-                        continue;
-                    }
+            // A failed worker drops its outstanding tasks. The durable
+            // outbox supplies any unacknowledged UUIDs on restart.
+            let result = std::panic::AssertUnwindSafe(publish_ready(&outbox, &queue, &metrics))
+                .catch_unwind()
+                .await;
+            metrics.storage_failed.inc();
+            match result {
+                Ok(Err(err)) => {
+                    tracing::error!(%err, "publication task failed, restarting publisher")
                 }
+                Err(_) => tracing::error!("outbox worker panicked, restarting publisher"),
+                Ok(Ok(())) => return,
             }
-            tokio::select! {
-                Some(result) = active.join_next(), if !active.is_empty() => {
-                    // One durable commit can finish many acknowledgements.
-                    // Refill all available slots in the next outbox read.
-                    for result in std::iter::once(result).chain(std::iter::from_fn(|| active.try_join_next())) {
-                        let (id, retry) = result.expect("outbox publish task failed");
-                        busy.remove(&id);
-                        if let Some(delay) = retry {
-                            retries.insert(id, delay);
-                        }
-                    }
-                }
-                _ = outbox.changed().notified(), if active.len() < CONCURRENCY => {}
-                _ = async { sleep_until(wake.unwrap()).await }, if wake.is_some() && active.len() < CONCURRENCY => {}
-            }
+            sleep(FIRST_RETRY).await;
         }
     };
     tokio::pin!(worker);
     tokio::select! {
-        _ = &mut worker => {}
-        result = stop => { draining = result.is_ok(); }
+        _ = &mut worker => return,
+        result = stop => if result.is_err() { return; },
     }
-    if draining && outbox.stats().pending != 0 {
+    if outbox.stats().pending != 0 {
         // Any incomplete attempts remain on disk. A broker outage cannot
         // hold shutdown open indefinitely.
         let wait = async {
@@ -94,6 +58,63 @@ pub(crate) async fn run(
         tokio::select! {
             _ = worker => {}
             _ = timeout(grace, wait) => {}
+        }
+    }
+}
+
+async fn publish_ready(
+    outbox: &Arc<dyn Outbox>,
+    queue: &Arc<dyn NotificationQueue>,
+    metrics: &PublishMetrics,
+) -> Result<(), tokio::task::JoinError> {
+    // Acknowledgements and reads both acquire the store writer lock.
+    // Poll each attempt independently so a queued writer cannot stall
+    // behind a read awaiting the same lock.
+    let mut active = JoinSet::new();
+    let mut busy = HashSet::new();
+    let mut retries = HashMap::new();
+    loop {
+        let mut wake = None;
+        if active.len() < CONCURRENCY {
+            match outbox.heads(&busy, CONCURRENCY - active.len()).await {
+                Ok((events, next_retry)) => {
+                    wake = next_retry;
+                    for event in events {
+                        let previous = retries.remove(&event.id);
+                        if previous.is_some() {
+                            metrics.retries.inc();
+                        }
+                        busy.insert(event.id);
+                        let outbox = outbox.clone();
+                        let queue = queue.clone();
+                        let metrics = metrics.clone();
+                        active.spawn(async move {
+                            send(outbox.as_ref(), queue.as_ref(), &metrics, event, previous).await
+                        });
+                    }
+                }
+                Err(err) => {
+                    metrics.storage_failed.inc();
+                    tracing::error!(%err, "outbox read failed");
+                    sleep(FIRST_RETRY).await;
+                    continue;
+                }
+            }
+        }
+        tokio::select! {
+            Some(result) = active.join_next(), if !active.is_empty() => {
+                // One durable commit can finish many acknowledgements.
+                // Refill all available slots in the next outbox read.
+                for result in std::iter::once(result).chain(std::iter::from_fn(|| active.try_join_next())) {
+                    let (id, retry) = result?;
+                    busy.remove(&id);
+                    if let Some(delay) = retry {
+                        retries.insert(id, delay);
+                    }
+                }
+            }
+            _ = outbox.changed().notified(), if active.len() < CONCURRENCY => {}
+            _ = async { sleep_until(wake.unwrap()).await }, if wake.is_some() && active.len() < CONCURRENCY => {}
         }
     }
 }
@@ -122,9 +143,16 @@ async fn send(
     }
     publication.succeed();
     // Retry a failed local delete without resending an acknowledged record.
-    while let Err(err) = outbox.acknowledge(&event).await {
+    loop {
+        let ack = std::panic::AssertUnwindSafe(async { outbox.acknowledge(&event).await });
+        match ack.catch_unwind().await {
+            Ok(Ok(())) => break,
+            Ok(Err(err)) => {
+                tracing::error!(%err, event_id = %event.id, "outbox acknowledgement write failed")
+            }
+            Err(_) => tracing::error!(event_id = %event.id, "outbox acknowledgement panicked"),
+        }
         metrics.storage_failed.inc();
-        tracing::error!(%err, event_id = %event.id, "outbox acknowledgement write failed");
         sleep(FIRST_RETRY).await;
     }
     (event.id, None)

@@ -1,4 +1,4 @@
-use alertmanager::queue::{InMemoryQueue, NotificationQueue};
+use alertmanager::queue::InMemoryQueue;
 use std::future::IntoFuture;
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -151,20 +151,6 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(flags: Flags) -> Result<(), ServerError> {
-    let queue = Arc::new(InMemoryQueue::new(flags.notification_queue_capacity));
-    let output = stream_notifications(queue.subscribe());
-    tokio::pin!(output);
-    tokio::select! {
-        result = serve(flags, queue) => result?,
-        result = &mut output => return result.map_err(ServerError::Output),
-    }
-    tokio::time::timeout(SHUTDOWN_GRACE, output)
-        .await
-        .map_err(|_| ServerError::Output(io::ErrorKind::TimedOut.into()))?
-        .map_err(ServerError::Output)
-}
-
 async fn stream_notifications(
     mut events: tokio::sync::mpsc::Receiver<Arc<alertmanager::queue::Notification>>,
 ) -> io::Result<()> {
@@ -189,7 +175,10 @@ async fn stream_notifications(
         .map_err(|_| io::Error::other("notification output thread stopped"))?
 }
 
-async fn serve(flags: Flags, queue: Arc<dyn NotificationQueue>) -> Result<(), ServerError> {
+async fn run(flags: Flags) -> Result<(), ServerError> {
+    let queue = Arc::new(InMemoryQueue::new(flags.notification_queue_capacity));
+    let output = stream_notifications(queue.subscribe());
+    tokio::pin!(output);
     let mut signals = signals::Signals::new().map_err(ServerError::Signals)?;
     let config = config::load(&flags.config_file)?;
     pipeline::log_config_warnings(&config);
@@ -234,23 +223,40 @@ async fn serve(flags: Flags, queue: Arc<dyn NotificationQueue>) -> Result<(), Se
             .with_graceful_shutdown(async move { shutdown_app.wait_for_shutdown().await })
             .into_future(),
     );
+    // The output stream normally ends when shutdown drops the publisher.
+    // Its completion must never cancel a graceful HTTP drain.
+    let mut output_done = false;
+    let mut http_done = false;
     let result = tokio::select! {
         biased;
         result = signals.wait(&app) => result.map_err(ServerError::Signals),
         result = &mut http => {
-            app.shutdown().await;
-            return result.map_err(ServerError::Http);
+            http_done = true;
+            result.map_err(ServerError::Http)
+        }
+        result = &mut output => {
+            output_done = true;
+            Err(ServerError::Output(result.err().unwrap_or_else(|| io::Error::other("publisher stopped unexpectedly"))))
         }
     };
-
     app.begin_shutdown();
     tracing::info!("shutting down");
-    let (http_result, ()) = tokio::join!(tokio::time::timeout(SHUTDOWN_GRACE, http), async {
-        let _ = stopped_accepting.await;
+    if http_done {
         app.shutdown().await;
-    });
-    if let Ok(result) = http_result {
-        result.map_err(ServerError::Http)?;
+    } else {
+        let (http_result, ()) = tokio::join!(tokio::time::timeout(SHUTDOWN_GRACE, http), async {
+            let _ = stopped_accepting.await;
+            app.shutdown().await;
+        });
+        if let Ok(result) = http_result {
+            result.map_err(ServerError::Http)?;
+        }
+    }
+    if !output_done {
+        tokio::time::timeout(SHUTDOWN_GRACE, output)
+            .await
+            .map_err(|_| ServerError::Output(io::ErrorKind::TimedOut.into()))?
+            .map_err(ServerError::Output)?;
     }
     result
 }

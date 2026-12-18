@@ -119,7 +119,7 @@ sequenceDiagram
 
 ### Shutdown
 
-On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts with 503. It then stops accepting connections, stops the dispatcher with 5 seconds of grace, gives the outbox publisher up to five more seconds to finish pending work, then allows the stdout subscriber up to five seconds to drain. Unacknowledged entries remain on disk. Output errors and drain timeouts are fatal. A second signal exits immediately with code 1. Pending groups are not flushed early, because Prometheus sends the alerts again after the restart.
+On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts with 503. It then stops accepting connections, stops the dispatcher with 5 seconds of grace, gives the outbox publisher up to five more seconds to finish pending work, then allows the stdout subscriber up to five seconds to drain. Unacknowledged entries remain on disk. An output error initiates graceful shutdown and returns a failure exit code. Closing the stream during shutdown still allows in-flight HTTP requests to finish within their grace period. Output drain timeouts are fatal. A second signal exits immediately with code 1. Pending groups are not flushed early, because Prometheus sends the alerts again after the restart.
 
 ### Logs
 
