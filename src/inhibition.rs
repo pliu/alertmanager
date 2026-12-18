@@ -23,7 +23,29 @@ pub struct Snapshot {
     sources: Arc<[Arc<SourceIndex>]>,
 }
 
-pub(crate) struct Edits<'a>(Vec<(usize, Vec<String>, &'a Arc<Alert>, bool)>);
+#[derive(Clone)]
+pub(crate) struct SourceMatcher(Arc<[IndexedRule]>);
+
+pub(crate) struct SourcePlan(Vec<(usize, Vec<String>)>);
+
+impl SourceMatcher {
+    pub(crate) fn rule_count(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn plan(&self, labels: &LabelSet) -> SourcePlan {
+        SourcePlan(
+            self.0
+                .iter()
+                .enumerate()
+                .filter(|(_, rule)| {
+                    rule.evaluate(rule.definition.selector.source_matches(labels)) == Some(true)
+                })
+                .map(|(index, rule)| (index, rule.join_key(|(source, _)| labels.get(source))))
+                .collect(),
+        )
+    }
+}
 
 struct IndexedRule {
     reporter: Reporter,
@@ -60,13 +82,13 @@ impl Inhibitor {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn observe(&self, alert: &Arc<Alert>) {
-        self.apply(self.prepare([(alert, true)]));
+    pub(crate) fn matcher(&self) -> SourceMatcher {
+        SourceMatcher(self.rules.clone())
     }
 
-    pub fn remove(&self, alerts: &[Arc<Alert>]) {
-        self.apply(self.prepare(alerts.iter().map(|a| (a, false))));
+    #[cfg(test)]
+    pub(crate) fn observe(&self, alert: &Arc<Alert>) {
+        self.apply([(alert, &self.matcher().plan(&alert.labels), true)]);
     }
 
     #[cfg(test)]
@@ -75,36 +97,31 @@ impl Inhibitor {
         alerts: impl Iterator<Item = &'a Arc<Alert>>,
         now: DateTime<Utc>,
     ) {
-        self.apply(self.prepare(alerts.map(|a| (a, a.is_firing(now)))));
+        let matcher = self.matcher();
+        let plans: Vec<_> = alerts.map(|a| (a, matcher.plan(&a.labels))).collect();
+        self.apply(plans.iter().map(|(a, p)| (*a, p, a.is_firing(now))));
     }
 
-    pub(crate) fn prepare<'a>(
+    #[cfg(test)]
+    pub(crate) fn remove(&self, alerts: &[Arc<Alert>]) {
+        for alert in alerts {
+            self.apply([(alert, &self.matcher().plan(&alert.labels), false)]);
+        }
+    }
+
+    pub(crate) fn apply<'a>(
         &self,
-        changes: impl IntoIterator<Item = (&'a Arc<Alert>, bool)>,
-    ) -> Edits<'a> {
-        if self.rules.is_empty() {
-            return Edits(Vec::new());
-        }
-        // Evaluate CEL before taking the write lock. Only overlapping readers
-        // force copies, and untouched rules and buckets stay shared.
-        let mut edits = Vec::new();
-        for (alert, firing) in changes {
-            for (index, rule) in self.rules.iter().enumerate() {
-                if firing
-                    && rule.evaluate(rule.definition.selector.source_matches(&alert.labels))
-                        != Some(true)
-                {
-                    continue;
-                }
-                let key = rule.join_key(|(source, _)| alert.labels.get(source));
-                edits.push((index, key, alert, firing));
-            }
-        }
-        Edits(edits)
-    }
-
-    pub(crate) fn apply(&self, Edits(edits): Edits<'_>) {
-        if edits.is_empty() {
+        changes: impl IntoIterator<Item = (&'a Arc<Alert>, &'a SourcePlan, bool)>,
+    ) {
+        let mut edits = changes
+            .into_iter()
+            .flat_map(|(alert, plan, firing)| {
+                plan.0
+                    .iter()
+                    .map(move |(index, key)| (*index, key, alert, firing))
+            })
+            .peekable();
+        if edits.peek().is_none() {
             return;
         }
         let mut sources = self
@@ -115,18 +132,18 @@ impl Inhibitor {
         for (index, key, alert, firing) in edits {
             let fp = alert.labels.fingerprint();
             let sources = &mut indexes[index];
-            let current = sources.get(&key).and_then(|bucket| bucket.get(&fp));
+            let current = sources.get(key).and_then(|bucket| bucket.get(&fp));
             if firing {
                 if current.is_none_or(|old| old.revision < alert.revision) {
-                    let bucket = Arc::make_mut(sources).entry(key).or_default();
+                    let bucket = Arc::make_mut(sources).entry(key.clone()).or_default();
                     Arc::make_mut(bucket).insert(fp, alert.clone());
                 }
             } else if current.is_some_and(|old| old.revision <= alert.revision) {
                 let sources = Arc::make_mut(sources);
-                let bucket = Arc::make_mut(sources.get_mut(&key).unwrap());
+                let bucket = Arc::make_mut(sources.get_mut(key).unwrap());
                 bucket.remove(&fp);
                 if bucket.is_empty() {
-                    sources.remove(&key);
+                    sources.remove(key);
                 }
             }
         }

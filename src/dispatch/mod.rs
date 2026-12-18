@@ -154,7 +154,7 @@ impl Dispatcher {
         inhibitor: Inhibitor,
     ) -> Self {
         Self {
-            planner: planning::Planner::new(router),
+            planner: planning::Planner::new(router, inhibitor.matcher()),
             state: Arc::new(DispatchState {
                 inhibitor,
                 groups: Mutex::default(),
@@ -193,8 +193,15 @@ impl Dispatcher {
         removed: &[Arc<Alert>],
         existing: &std::collections::HashSet<Fingerprint>,
     ) {
+        // Every indexed source was cached when its firing was published.
+        let plans = self.planner.matches_for(removed.iter());
+        self.state
+            .inhibitor
+            .apply(removed.iter().filter_map(|alert| {
+                let plan = plans.get(&alert.labels.fingerprint())?;
+                Some((alert, &plan.sources, false))
+            }));
         self.planner.retain_routes(existing);
-        self.state.inhibitor.remove(removed);
     }
 
     #[cfg(test)]
@@ -208,10 +215,6 @@ impl Dispatcher {
 
     fn apply_batch(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>, inherited: bool) {
         self.planner.cache_routes(&batch, now);
-        let edits = self
-            .state
-            .inhibitor
-            .prepare(batch.iter().map(|(a, _)| (a, a.is_firing(now))));
         let mut groups = self.state.groups();
         let running = match *self.mode.borrow() {
             DispatchMode::Stopping { .. } => return,
@@ -219,7 +222,11 @@ impl Dispatcher {
             DispatchMode::Running => true,
         };
         // Timer snapshots take this same lock. CEL evaluation stays outside it.
-        self.state.inhibitor.apply(edits);
+        self.state.inhibitor.apply(
+            batch
+                .iter()
+                .map(|(alert, matches)| (alert, &matches.sources, alert.is_firing(now))),
+        );
         for (alert, matches) in batch {
             for target in &matches.targets {
                 let group = self.group_for(&mut groups, target, running);

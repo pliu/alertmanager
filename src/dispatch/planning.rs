@@ -1,6 +1,7 @@
 //! Plan each fingerprint once per batch and cache firing routes.
 use super::{Router, Target};
 use crate::alerts::{Alert, Fingerprint, LabelSet};
+use crate::inhibition::{SourceMatcher, SourcePlan};
 use crate::team::Scope;
 use chrono::{DateTime, Utc};
 use std::borrow::Borrow;
@@ -8,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 // Amortize thread handoff across many team evaluations. Cached alerts do no CEL work.
-const TEAM_CHECKS_PER_JOB: usize = 2048;
+const CHECKS_PER_JOB: usize = 2048;
 static MAX_JOBS: LazyLock<usize> = LazyLock::new(|| {
     std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -17,10 +18,10 @@ static MAX_JOBS: LazyLock<usize> = LazyLock::new(|| {
 
 fn worker_count(missing: usize, checks: usize, limit: usize) -> usize {
     let work = missing.saturating_mul(checks);
-    if work < 2 * TEAM_CHECKS_PER_JOB {
+    if work < 2 * CHECKS_PER_JOB {
         return 0;
     }
-    (work / TEAM_CHECKS_PER_JOB).min(missing).min(limit)
+    (work / CHECKS_PER_JOB).min(missing).min(limit)
 }
 
 #[test]
@@ -34,16 +35,20 @@ pub(crate) type MatchMap = HashMap<Fingerprint, Arc<Matches>>;
 
 pub(crate) struct Matches {
     pub(super) targets: Vec<Target>,
+    pub(super) sources: SourcePlan,
 }
 
 impl Matches {
-    fn new(router: &Router, labels: &LabelSet) -> Self {
+    fn new(router: &Router, matcher: &SourceMatcher, labels: &LabelSet) -> Self {
         let routes = router.find(labels);
         let targets = routes
             .into_iter()
             .map(|route| Target::new(route, labels))
             .collect();
-        Self { targets }
+        Self {
+            targets,
+            sources: matcher.plan(labels),
+        }
     }
 
     // The router visits each team tree once, so its targets are contiguous.
@@ -75,7 +80,7 @@ pub(crate) type Batch<T> = Vec<(T, Arc<Matches>)>;
 struct Lookups<T>(Vec<(T, Option<Arc<Matches>>)>);
 
 impl<T: Borrow<Alert>> Lookups<T> {
-    fn finish(self, router: &Router, mut fresh: HashMap<Fingerprint, Arc<Matches>>) -> Batch<T> {
+    fn finish(self, planner: &Planner, mut fresh: HashMap<Fingerprint, Arc<Matches>>) -> Batch<T> {
         self.0
             .into_iter()
             .map(|(alert, cached)| {
@@ -83,7 +88,9 @@ impl<T: Borrow<Alert>> Lookups<T> {
                     let labels = &alert.borrow().labels;
                     fresh
                         .entry(labels.fingerprint())
-                        .or_insert_with(|| Arc::new(Matches::new(router, labels)))
+                        .or_insert_with(|| {
+                            Arc::new(Matches::new(&planner.router, &planner.matcher, labels))
+                        })
                         .clone()
                 });
                 (alert, matches)
@@ -94,13 +101,15 @@ impl<T: Borrow<Alert>> Lookups<T> {
 
 pub(super) struct Planner {
     pub(super) router: Arc<Router>,
+    matcher: SourceMatcher,
     routes: std::sync::RwLock<HashMap<Fingerprint, Arc<Matches>>>,
 }
 
 impl Planner {
-    pub(super) fn new(router: Arc<Router>) -> Self {
+    pub(super) fn new(router: Arc<Router>, matcher: SourceMatcher) -> Self {
         Self {
             router,
+            matcher,
             routes: Default::default(),
         }
     }
@@ -146,15 +155,15 @@ impl Planner {
     }
 
     pub(super) fn route<T: Borrow<Alert>>(&self, alerts: impl IntoIterator<Item = T>) -> Batch<T> {
-        self.lookups(alerts).finish(&self.router, HashMap::new())
+        self.lookups(alerts).finish(self, HashMap::new())
     }
 
     pub(super) async fn plan<T: Borrow<Alert>>(
         &self,
         alerts: Vec<T>,
     ) -> Result<Batch<T>, tokio::task::JoinError> {
-        let teams = self.router.team_count().max(1);
-        if alerts.len().saturating_mul(teams) < 2 * TEAM_CHECKS_PER_JOB {
+        let checks = (self.router.team_count() + self.matcher.rule_count()).max(1);
+        if alerts.len().saturating_mul(checks) < 2 * CHECKS_PER_JOB {
             return Ok(self.route(alerts));
         }
         let lookups = self.lookups(alerts);
@@ -167,13 +176,14 @@ impl Planner {
             })
             .map(|(alert, _)| alert.borrow().labels.clone())
             .collect();
-        let jobs = worker_count(missing.len(), teams, *MAX_JOBS);
+        let jobs = worker_count(missing.len(), checks, *MAX_JOBS);
         if jobs == 0 {
-            return Ok(lookups.finish(&self.router, HashMap::new()));
+            return Ok(lookups.finish(self, HashMap::new()));
         }
 
         let chunks = missing.chunks(missing.len().div_ceil(jobs)).map(|chunk| {
             let router = self.router.clone();
+            let matcher = self.matcher.clone();
             let labels = chunk.to_vec();
             crate::blocking::OPERATIONAL.run(move || {
                 labels
@@ -181,14 +191,14 @@ impl Planner {
                     .map(|labels| {
                         (
                             labels.fingerprint(),
-                            Arc::new(Matches::new(&router, &labels)),
+                            Arc::new(Matches::new(&router, &matcher, &labels)),
                         )
                     })
                     .collect::<Vec<_>>()
             })
         });
         let results = futures_util::future::try_join_all(chunks).await?;
-        Ok(lookups.finish(&self.router, results.into_iter().flatten().collect()))
+        Ok(lookups.finish(self, results.into_iter().flatten().collect()))
     }
 
     pub(super) fn cache_routes(&self, batch: &Batch<Arc<Alert>>, now: DateTime<Utc>) {

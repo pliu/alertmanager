@@ -6,7 +6,7 @@ Decides whether an alert (the target) is muted because another alert (the source
 
 ## Interface
 
-The internal `Inhibitor` separates selector evaluation in `prepare` from atomic index publication in `apply`. The dispatcher passes an immutable `Snapshot` to suppression evaluation, which queries `inhibited_by` using one fixed time. Keeping the snapshot in the flush request prevents a later batch from changing the source set for members already selected.
+The generation’s `SourceMatcher` prepares matching rule indexes and join keys during routing. The dispatcher caches this plan with each firing fingerprint. Only the final merged revision and firing state determine which changes `Inhibitor::apply` publishes. The dispatcher passes an immutable `Snapshot` to suppression evaluation, which queries `inhibited_by` using one fixed time. Keeping the snapshot in the flush request prevents a later batch from changing the source set for members already selected.
 
 ## Interactions
 
@@ -35,7 +35,7 @@ A source counts even if it is silenced or inhibited itself. Time intervals do no
 
 Each rule has an index of its possible sources: a map from the values of the join labels to a set of alerts ordered by fingerprint.
 
-- `observe` puts an alert into the index of each rule whose source-only part is true for it. An entry is replaced only by a higher `revision`.
+- `apply` puts a firing alert into the index of each rule whose source-only part is true for it. An entry is replaced only by a higher `revision`.
 - `inhibited_by` goes through the rules in order. It checks the target-only part, looks up the entries for the target's join label values, and checks the entire forward expression and then condition 4 for each. The full check enforces one CEL budget across all conjuncts. It returns the first match.
 
 Without an indexed label equality, all eligible sources share one bucket. Source and target filters can still rule out comparisons. The search stops at the first match, but each eligible target may require scanning every source in that bucket. Configuration validation warns about this cost.

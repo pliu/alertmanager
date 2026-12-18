@@ -581,12 +581,12 @@ inhibit_rules:
         .await;
         assert_eq!(response.status(), StatusCode::OK);
     }
-    // An invalid port exercises the source selector once per successful
-    // submission, irrespective of the number of matching teams.
+    // An invalid port exercises the source selector once per uncached
+    // fingerprint, irrespective of the number of matching teams.
     let samples = Scrape::get(&router).await.samples;
     assert_eq!(
         samples[r#"selector_errors_total{kind="inhibit_rule"}"#],
-        3.0
+        2.0
     );
     assert_eq!(staged.group_count(), 2);
     let (alerts, _) = app.alert_snapshot().await;
