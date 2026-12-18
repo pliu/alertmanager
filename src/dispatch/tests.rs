@@ -455,13 +455,9 @@ async fn repeated_reloads_cannot_postpone_first_notification() {
     for _ in 0..3 {
         tick(3).await;
         assert!(flushes.try_recv().is_err());
-        let (alerts, deadlines) = dispatcher.drain(Duration::ZERO).await;
+        let old = dispatcher;
         (dispatcher, _, flushes) = scripted(route(10, 20), []);
-        dispatcher.stage(
-            dispatcher.planner.route(alerts),
-            dispatcher.state.clock.now(),
-        );
-        dispatcher.activate(&deadlines);
+        dispatcher.reload_from(&old, Duration::ZERO).await;
     }
     let flush = flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(10));
@@ -480,10 +476,8 @@ async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
     assert_eq!(initial.alerts.len(), 2);
     assert!(initial.alerts[0].is_firing(initial.now));
     tick(2).await;
-    let (pending, deadlines) = dispatcher.drain(seconds(1)).await;
     let (next, _, mut flushes) = scripted(route(5, 20), []);
-    next.stage(next.planner.route(pending), next.state.clock.now());
-    next.activate(&deadlines);
+    next.reload_from(&dispatcher, seconds(1)).await;
     let _ = flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(20));
     next.stop(Duration::ZERO).await;
@@ -509,10 +503,8 @@ async fn reload_retries_an_interrupted_flush_immediately() {
     let (dispatcher, _, mut flushes) = scripted(route(0, 300), [Step::Hang]);
     dispatcher.insert(alert("page", 1, 0, 30));
     flushes.recv().await.unwrap();
-    let (pending, deadlines) = dispatcher.drain(seconds(5)).await;
     let (next, _, mut flushes) = scripted(route(0, 300), []);
-    next.stage(next.planner.route(pending), next.state.clock.now());
-    next.activate(&deadlines);
+    next.reload_from(&dispatcher, seconds(5)).await;
     flushes.recv().await.unwrap();
     assert_eq!(start.elapsed(), seconds(5));
     next.stop(Duration::ZERO).await;
@@ -535,7 +527,8 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
     Arc::make_mut(&mut corrected).generator_url = "corrected".into();
     next.insert(corrected);
     next.insert(alert("new", 5, -5, 0));
-    let (_, after) = old.drain(seconds(5)).await;
+    old.begin_drain(seconds(5));
+    let after = old.finish_drain().await;
     assert!(after.is_empty());
     assert!(flushes.try_recv().is_err());
     next.activate(&after);
@@ -548,10 +541,8 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
 #[tokio::test(start_paused = true)]
 async fn staged_group_wait_starts_at_ingestion_and_elapsed_wait_fires_on_activation() {
     let (next, _, mut flushes) = scripted(route(3, 30), []);
-    next.stage(
-        next.planner.route(Vec::<Arc<Alert>>::new()),
-        next.state.clock.now(),
-    );
+    let (old, _, _) = scripted(route(3, 30), []);
+    next.stage_from(&old, vec![], EPOCH).await.unwrap();
     tick(1).await;
     next.insert(alert("fresh", 1, 1, 90));
     tick(5).await;
@@ -650,10 +641,8 @@ async fn changing_the_interval_never_restarts_the_initial_wait() {
         let (old, _, mut sent) = scripted(route(1, 20), []);
         old.insert(alert("old", 1, -100, 100));
         sent.recv().await.unwrap();
-        let (held, deadlines) = old.drain(seconds(2)).await;
         let (new, _, mut sent) = scripted(route(1, new_interval), []);
-        new.stage(new.planner.route(held), new.state.clock.now());
-        new.activate(&deadlines);
+        new.reload_from(&old, seconds(2)).await;
         sent.recv().await.unwrap();
         assert_eq!(start.elapsed(), seconds(expected));
         new.stop(Duration::ZERO).await;
@@ -673,9 +662,11 @@ async fn preflight_time_determines_which_routes_are_cached() {
 }
 
 impl Dispatcher {
-    async fn stop_and_collect(&self, grace: Duration) -> Vec<Arc<Alert>> {
-        let (held, _) = self.drain(grace).await;
-        self.state.groups().clear();
-        held
+    async fn reload_from(&self, old: &Self, grace: Duration) {
+        self.stage_from(old, vec![], self.state.clock.now())
+            .await
+            .unwrap();
+        old.begin_drain(grace);
+        self.activate(&old.finish_drain().await);
     }
 }

@@ -24,7 +24,7 @@ pub(crate) type ReceiverMap = HashMap<Fingerprint, Arc<[Receiver]>>;
 
 pub(crate) struct Matches {
     pub(super) targets: Vec<Target>,
-    pub(super) receivers: Arc<[Receiver]>,
+    receivers: Arc<[Receiver]>,
 }
 
 impl Matches {
@@ -177,7 +177,6 @@ impl Planner {
     pub(super) fn cache_routes(&self, batch: &Batch<Arc<Alert>>, now: DateTime<Utc>) {
         let mut routes = self.routes.write().unwrap();
         for (alert, matches) in batch {
-            // Ended members may carry a partial plan for this delivery only.
             if !alert.is_firing(now) {
                 continue;
             }

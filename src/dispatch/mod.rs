@@ -173,19 +173,7 @@ impl Dispatcher {
         self.state.inhibitor.apply(edits);
         for (alert, matches) in batch {
             for target in &matches.targets {
-                let group = groups.entry(target.key.clone()).or_insert_with(|| {
-                    let group = Group {
-                        initial_wake: Some(Arc::new(Notify::new())),
-                        next_flush: Instant::now().checked_add(target.route.group_wait),
-                        labels: target.labels.clone(),
-                        route: target.route.clone(),
-                        alerts: BTreeMap::new(),
-                    };
-                    if running {
-                        self.start_group(&target.key, &group);
-                    }
-                    group
-                });
+                let group = self.group_for(&mut groups, target, running);
                 // A slow branch can still hold a pending resolution after
                 // AlertStore garbage collection forgot its revision.
                 if group
@@ -204,6 +192,27 @@ impl Dispatcher {
                 }
             }
         }
+    }
+
+    fn group_for<'a>(
+        &self,
+        groups: &'a mut BTreeMap<String, Group>,
+        target: &Target,
+        running: bool,
+    ) -> &'a mut Group {
+        groups.entry(target.key.clone()).or_insert_with(|| {
+            let group = Group {
+                initial_wake: Some(Arc::new(Notify::new())),
+                next_flush: Instant::now().checked_add(target.route.group_wait),
+                labels: target.labels.clone(),
+                route: target.route.clone(),
+                alerts: BTreeMap::new(),
+            };
+            if running {
+                self.start_group(&target.key, &group);
+            }
+            group
+        })
     }
 
     pub(crate) fn is_draining(&self) -> bool {

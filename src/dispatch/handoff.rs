@@ -1,7 +1,5 @@
 //! Preserve membership and scheduling across a configuration change.
-use super::{
-    Alerts, Batch, DispatchMode, Dispatcher, Group, Target, keep_latest, planning::Matches,
-};
+use super::{Alerts, DispatchMode, Dispatcher, Group, Target, keep_latest};
 use crate::alerts::{Alert, Fingerprint};
 use chrono::{DateTime, Utc};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -88,10 +86,15 @@ impl Dispatcher {
         }
         // Preflight has its own empty route cache. Reuse the bounded planner
         // without holding the old dispatcher's group lock across worker tasks.
+        // Include ended revisions so activation can distinguish inherited
+        // resolutions from updates accepted during the drain.
+        let inherited_through = latest.values().map(|a| a.revision).max().unwrap_or(0);
         let live = latest.into_values().filter(|a| a.is_firing(now)).collect();
-        let mut batch = self.planner.plan(live).await?;
-        self.restore_pending(&mut batch, pending);
-        self.stage(batch, now);
+        let batch = self.planner.plan(live).await?;
+        self.mode
+            .send_replace(DispatchMode::Staged { inherited_through });
+        self.publish_at(batch, now);
+        self.restore_pending(pending);
         Ok(())
     }
 
@@ -121,11 +124,12 @@ impl Dispatcher {
 
     /// Ended members bypass current sibling matching. Their original
     /// branch and exact group key must still exist.
-    fn restore_pending(&self, batch: &mut Batch<Arc<Alert>>, pending: Vec<Pending>) {
+    fn restore_pending(&self, pending: Vec<Pending>) {
         if pending.is_empty() {
             return;
         }
         let routes = self.planner.router.routes_by_id();
+        let mut groups = self.state.groups();
         // A newer firing on a different branch cannot supersede a pending
         // resolution. Compare revisions only within the same target group.
         for Pending {
@@ -140,31 +144,11 @@ impl Dispatcher {
             for alert in ended {
                 let target = Target::new(Arc::clone(route), &alert.labels);
                 if target.key == key {
-                    batch.push((
-                        alert,
-                        Arc::new(Matches {
-                            targets: vec![target],
-                            receivers: Arc::default(),
-                        }),
-                    ));
+                    let group = self.group_for(&mut groups, &target, false);
+                    keep_latest(&mut group.alerts, alert);
                 }
             }
         }
-    }
-
-    /// Before the replacement is exposed to writers, populate its groups
-    /// without starting timers. New submissions use these same groups.
-    pub(super) fn stage(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
-        // AlertStore assigns strictly increasing revisions. Record the latest
-        // revision this replacement could have inherited from the old pipeline.
-        let inherited_through = batch
-            .iter()
-            .map(|(alert, _)| alert.revision)
-            .max()
-            .unwrap_or(0);
-        self.mode
-            .send_replace(DispatchMode::Staged { inherited_through });
-        self.publish_at(batch, now);
     }
 
     pub(crate) fn begin_drain(&self, grace: Duration) {
@@ -187,16 +171,12 @@ impl Dispatcher {
     }
 
     #[cfg(test)]
-    pub(super) async fn drain(&self, grace: Duration) -> (Vec<Arc<Alert>>, Deadlines) {
+    pub(super) async fn stop_and_collect(&self, grace: Duration) -> Vec<Arc<Alert>> {
         self.begin_drain(grace);
-        let deadlines = self.finish_drain().await;
-        let mut held = Alerts::new();
-        for group in self.state.groups().values() {
-            for alert in group.alerts.values() {
-                keep_latest(&mut held, alert.clone());
-            }
-        }
-        (held.into_values().collect(), deadlines)
+        self.mode.closed().await;
+        let (held, _) = self.preflight(self.state.clock.now());
+        self.state.groups().clear();
+        held.into_values().collect()
     }
 
     /// Reconcile only inherited revisions with the old dispatcher's final
