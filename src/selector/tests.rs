@@ -1,5 +1,7 @@
+use super::environment::cached_regex;
 use super::*;
 use crate::alerts::test_support::labels;
+use std::{collections::BTreeMap, thread};
 
 fn assert_matches(source: &str, labels: &LabelSet, expected: bool) {
     let selector = Selector::compile(source).unwrap_or_else(|error| panic!("{source}: {error}"));

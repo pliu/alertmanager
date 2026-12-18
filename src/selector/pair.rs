@@ -3,8 +3,10 @@ use cel::common::value::CowVal;
 use cel::context::VariableResolver;
 
 use super::{
-    EvalError, LABEL_LOOKUP, LabelMap, LabelScope, SOURCE_LABELS, SelectorError, TARGET_LABELS,
-    evaluate_bool, guard_value, prepare, validate_result,
+    EvalError, LabelMap, SelectorError,
+    compiler::{LabelScope, guard_value, prepare},
+    environment::{LABEL_LOOKUP, SOURCE_LABELS, TARGET_LABELS},
+    evaluate_bool, validate_result,
 };
 use crate::labels::LabelSet;
 
