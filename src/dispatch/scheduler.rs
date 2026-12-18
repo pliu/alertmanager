@@ -16,7 +16,7 @@ impl Dispatcher {
             self.mode.subscribe(),
             key.to_owned(),
             group.next_flush,
-            group.wake.clone(),
+            group.initial_wake.clone(),
         ));
     }
 }
@@ -27,26 +27,24 @@ impl DispatchState {
         mut shutdown: watch::Receiver<DispatchMode>,
         key: String,
         mut next_flush: Option<Instant>,
-        wake: Arc<Notify>,
+        mut initial_wake: Option<Arc<Notify>>,
     ) {
-        let mut waiting = true;
         loop {
-            let early = tokio::select! {
+            tokio::select! {
                 biased;
                 _ = stopping(&mut shutdown) => return,
-                _ = wait_until(next_flush) => false,
-                _ = wake.notified(), if waiting => true,
-            };
+                _ = wait_until(next_flush) => {},
+                _ = wait_for_initial_wake(initial_wake.take()) => {},
+            }
 
-            let (started_at, mut flush, first) = {
+            let (started_at, flush) = {
                 let mut groups = self.groups();
                 // Share the lock with stop so a flush can only start while running.
                 if !matches!(*shutdown.borrow(), DispatchMode::Running) {
                     return;
                 }
                 let group = groups.get_mut(&key).expect("active group");
-                let first = std::mem::take(&mut group.first);
-                waiting = false;
+                group.initial_wake = None;
                 let started_at = Instant::now();
                 let flush = Flush {
                     sources: self.inhibitor.snapshot(),
@@ -56,11 +54,8 @@ impl DispatchState {
                     alerts: group.alerts.values().cloned().collect(),
                     now: self.clock.now(),
                 };
-                (started_at, flush, first)
+                (started_at, flush)
             };
-            flush
-                .alerts
-                .sort_unstable_by_key(|alert| (alert.starts_at, alert.labels.fingerprint()));
             let resolved = flush
                 .alerts
                 .iter()
@@ -68,9 +63,7 @@ impl DispatchState {
                 .map(|alert| (alert.labels.fingerprint(), alert.revision))
                 .collect::<Vec<_>>();
             let interval = flush.route.group_interval;
-            if !early || first {
-                next_flush = started_at.checked_add(interval);
-            }
+            next_flush = started_at.checked_add(interval);
             let deadline = started_at.checked_add(interval.max(Duration::from_secs(10)));
             let result = self.flush(flush, deadline, &mut shutdown).await;
             let mut groups = self.groups();
@@ -148,6 +141,13 @@ async fn stopping(shutdown: &mut watch::Receiver<DispatchMode>) -> Option<Dispat
         .await
         .ok()
         .map(|state| *state)
+}
+
+async fn wait_for_initial_wake(wake: Option<Arc<Notify>>) {
+    match wake {
+        Some(wake) => wake.notified().await,
+        None => pending().await,
+    }
 }
 
 async fn wait_until(deadline: Option<Instant>) {

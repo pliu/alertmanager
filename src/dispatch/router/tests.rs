@@ -16,6 +16,23 @@ fn parse(general: &str, team: &str) -> Router {
 }
 
 #[test]
+fn router_shares_the_compiled_nodes() {
+    let mut config = config::general_fixture("route: {name: fallback}").unwrap();
+    config::add_test_team(
+        &mut config,
+        "route: {name: root, routes: [{name: all, selector: 'true'}]}",
+    )
+    .unwrap();
+    let router = Router::from_config(&config);
+    let team = config.teams.values().next().unwrap();
+    assert!(Arc::ptr_eq(&config.route, &router.root));
+    assert!(Arc::ptr_eq(
+        &team.root.routes[0],
+        &router.find(&LabelSet::empty())[0]
+    ));
+}
+
+#[test]
 fn finds_deepest_matches_in_order_and_respects_continue_at_each_level() {
     let router = parse(
         r#"
@@ -344,10 +361,10 @@ fn team_root_key_depends_only_on_its_own_name() {
     let db = config::TeamId::parse("db").unwrap();
     for sibling in ["audit", "storage"] {
         let other = config::TeamId::parse(sibling).unwrap();
-        assert_ne!(Router::root_id(Some(&db)), Router::root_id(Some(&other)));
-        assert_eq!(Router::root_id(Some(&db)), "team/db/{}");
+        assert_ne!(Route::root_id(Some(&db)), Route::root_id(Some(&other)));
+        assert_eq!(Route::root_id(Some(&db)), "team/db/{}");
     }
-    assert_eq!(Router::root_id(None), "shared/{}");
+    assert_eq!(Route::root_id(None), "shared/{}");
 }
 
 #[test]

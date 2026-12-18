@@ -21,14 +21,7 @@ impl Router {
     pub fn predict(&self, labels: &LabelSet) -> Prediction;
 }
 
-pub struct Route {
-    pub team: Option<TeamId>,
-    pub name: String,
-    pub id: String,
-    pub options: RouteOptions,
-    pub mute_time_intervals: Vec<TimeInterval>,
-    pub active_time_intervals: Vec<TimeInterval>,
-}
+pub use crate::config::RouteConfig as Route;
 
 pub struct Dispatcher;
 impl Dispatcher {
@@ -53,10 +46,11 @@ pub trait Flusher: Send + Sync {
     async fn flush(&self, flush: Flush) -> Result<(), FlushError>;
 }
 pub struct Flush {
+    pub sources: Snapshot,
     pub group_key: String,
     pub group_labels: BTreeMap<String, String>,
     pub route: Arc<Route>,
-    pub alerts: Vec<Arc<Alert>>, // ordered by starts_at, then fingerprint
+    pub alerts: Vec<Arc<Alert>>, // fingerprint order
     pub now: DateTime<Utc>,      // decides which alerts are firing in this flush
 }
 ```
@@ -112,7 +106,7 @@ stateDiagram-v2
 - A group has at most one version of each alert. A version with a lower `revision` than the stored one is ignored, so concurrent requests cannot bring back an old state.
 - The first flush waits `group_wait` from group creation unless a firing member has already been firing longer. A later arrival can wake this initial wait. Subsequent intervals keep their cadence. An unchanged reload preserves a running interval. When the interval changes, an established group uses the earlier of its saved deadline and one new interval from activation. Pending first flushes keep the earlier deadline.
 - Further flushes happen every `group_interval`, measured between the starts of flushes. If a flush takes longer, the next one follows immediately. Flushes of one group never overlap.
-- A flush takes a copy of the alerts and fixes `now`. Its flush budget is the longer of `group_interval` and 10 seconds. Reload and shutdown grace still take precedence. A late firing uses the original snapshot and the next flush checks for resolution.
+- A flush pins group membership, inhibition sources and `now` under the same lock. Only outgoing events are sorted by start time and fingerprint. Its flush budget is the longer of `group_interval` and 10 seconds. Reload and shutdown grace still take precedence. A late firing uses the original snapshot and the next flush checks for resolution.
 - A notification flush succeeds once the outbox and history commit. Queue publication is independent of the timer. If the flush succeeds, alerts that were resolved at `now` and have not been updated since are removed. If it fails, all alerts stay and are tried again at the next flush.
 - An empty group is removed. This is checked and done under the map lock, so that a simultaneous `insert` either reaches the group or creates a new one.
 

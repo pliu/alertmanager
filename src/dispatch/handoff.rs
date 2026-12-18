@@ -20,7 +20,7 @@ pub(crate) struct Schedule {
 impl Group {
     fn schedule(&self) -> Schedule {
         Schedule {
-            first: self.first,
+            first: self.initial_wake.is_some(),
             next: self.next_flush,
             interval: self.route.group_interval,
             route_id: self.route.id.clone(),
@@ -43,7 +43,9 @@ impl Group {
             return false;
         }
         if let Some(d) = saved {
-            self.first = d.first;
+            if !d.first {
+                self.initial_wake = None;
+            }
             self.next_flush = if d.first {
                 self.next_flush.into_iter().chain(d.next).min()
             } else if d.interval == self.route.group_interval {
@@ -58,8 +60,10 @@ impl Group {
                     .min()
             };
         }
-        if self.first && self.alerts.values().any(|a| self.overdue(a, now)) {
-            self.wake.notify_one();
+        if let Some(wake) = &self.initial_wake
+            && self.alerts.values().any(|a| self.overdue(a, now))
+        {
+            wake.notify_one();
         }
         true
     }
@@ -209,10 +213,9 @@ fn reconciliation_retains_only_pending_live_and_new_members_without_starting_tim
     let live = alert("live", 3, 0, 50);
     let new = alert("new", 4, 0, 2);
     let mut group = Group {
-        first: true,
         next_flush: None,
         labels: BTreeMap::new(),
-        wake: Arc::default(),
+        initial_wake: Some(Arc::default()),
         route: router.find(&pending.labels).pop().unwrap(),
         alerts: Alerts::new(),
     };
@@ -225,7 +228,7 @@ fn reconciliation_retains_only_pending_live_and_new_members_without_starting_tim
     saved.next = Some(Instant::now() + Duration::from_secs(20));
     assert!(group.reconcile(Some(&saved), 3, at(3)));
     assert_eq!(group.next_flush, saved.next);
-    assert!(!group.first);
+    assert!(group.initial_wake.is_none());
     assert!(!group.alerts.contains_key(&delivered.labels.fingerprint()));
     for kept in [pending, live, new] {
         assert!(group.alerts.contains_key(&kept.labels.fingerprint()));

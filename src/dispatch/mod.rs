@@ -49,7 +49,7 @@ pub struct Flush {
     pub group_key: String,
     pub group_labels: BTreeMap<String, String>,
     pub route: Arc<Route>,
-    /// Ordered by start time, then fingerprint.
+    /// Snapshot in fingerprint order. Only outgoing events need time ordering.
     pub alerts: Vec<Arc<Alert>>,
     /// Determines which alerts are firing for this flush.
     pub now: DateTime<Utc>,
@@ -69,8 +69,8 @@ enum DispatchMode {
 type Alerts = BTreeMap<Fingerprint, Arc<Alert>>;
 
 struct Group {
-    wake: Arc<Notify>,
-    first: bool,
+    /// Only the initial group_wait can be shortened by an overdue alert.
+    initial_wake: Option<Arc<Notify>>,
     next_flush: Option<Instant>,
     labels: BTreeMap<String, String>,
     route: Arc<Route>,
@@ -165,8 +165,7 @@ impl Dispatcher {
             for target in &matches.targets {
                 let group = groups.entry(target.key.clone()).or_insert_with(|| {
                     let group = Group {
-                        wake: Arc::new(Notify::new()),
-                        first: true,
+                        initial_wake: Some(Arc::new(Notify::new())),
                         next_flush: Instant::now().checked_add(target.route.group_wait),
                         labels: target.labels.clone(),
                         route: target.route.clone(),
@@ -178,8 +177,11 @@ impl Dispatcher {
                     group
                 });
                 keep_latest(&mut group.alerts, alert.clone());
-                if running && group.first && group.overdue(&alert, now) {
-                    group.wake.notify_one();
+                if running
+                    && let Some(wake) = &group.initial_wake
+                    && group.overdue(&alert, now)
+                {
+                    wake.notify_one();
                 }
             }
         }

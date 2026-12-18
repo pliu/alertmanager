@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Validates the general file and team trees and produces an immutable `Config` with compiled selectors. Evaluates time intervals.
+Validates the general file and team trees and produces an immutable `Config` with compiled selectors. The router and active groups share these nodes. Nodes own their time-window checks. Reload retains the last valid declaration for an invalid team and recompiles it against the new general defaults and named intervals.
 
 ## Interface
 
@@ -16,7 +16,7 @@ pub struct Global {
 }
 pub struct Config {
     pub global: Global,
-    pub route: RouteConfig,
+    pub route: Arc<RouteConfig>,
     pub teams_dir: String,
     pub teams: BTreeMap<TeamId, Team>,
     pub report: ReloadReport,
@@ -34,6 +34,8 @@ impl Config {
 }
 
 pub struct RouteConfig {
+    pub team: Option<TeamId>,
+    pub id: String,
     pub name: String,
     pub receivers: BTreeMap<String, String>,
     pub selector: Option<Selector>,        // None only for the root
@@ -41,7 +43,7 @@ pub struct RouteConfig {
     pub options: RouteOptions,
     pub mute_time_intervals: Vec<TimeInterval>,
     pub active_time_intervals: Vec<TimeInterval>,
-    pub routes: Vec<RouteConfig>,
+    pub routes: Vec<Arc<RouteConfig>>,
 }
 pub struct RouteOptions {
     pub group_by: GroupBy,

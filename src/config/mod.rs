@@ -50,7 +50,7 @@ pub struct Global {
 #[derive(Debug)]
 pub struct Config {
     pub global: Global,
-    pub route: RouteConfig,
+    pub route: std::sync::Arc<RouteConfig>,
     pub teams: BTreeMap<TeamId, Team>,
     pub teams_dir: String,
     pub report: ReloadReport,
@@ -129,6 +129,7 @@ pub(crate) fn general_fixture(yaml: &str) -> Result<Config, ConfigError> {
 pub(crate) fn add_test_team(config: &mut Config, yaml: &str) -> Result<(), ConfigError> {
     let id = TeamId::parse("test").unwrap();
     let (team, warnings) = teams::compile_team(
+        &id,
         std::path::Path::new("teams/test/alertmanager.yml"),
         yaml,
         config,
@@ -212,7 +213,9 @@ fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> 
             resolve_timeout,
             max_groups,
         },
-        route: route.expect("validated configuration has a root route"),
+        route: route
+            .expect("validated configuration has a root route")
+            .into_tree(None),
         teams: BTreeMap::new(),
         teams_dir: root
             .text("teams_dir")
@@ -355,7 +358,7 @@ impl Config {
                 global: None,
                 route: None,
                 teams_dir: "",
-                teams: BTreeMap::from([(id, &team.root)]),
+                teams: BTreeMap::from([(id, team.root.as_ref())]),
                 inhibit_rules: None,
                 time_intervals: intervals.into_values().collect(),
             }
@@ -368,7 +371,7 @@ impl Config {
                     .teams
                     .iter()
                     .filter(|(id, _)| filter.matches(Some(id)))
-                    .map(|(id, t)| (id, &t.root))
+                    .map(|(id, t)| (id, t.root.as_ref()))
                     .collect(),
                 inhibit_rules: Some(&self.inhibit_rules),
                 time_intervals: self.time_intervals.values().collect(),

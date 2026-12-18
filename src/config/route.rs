@@ -1,11 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 
 use serde::{Serialize, Serializer};
 
-use super::{TimeInterval, Validation, serialize_duration, yaml::Node};
+use super::{TeamId, TimeInterval, Validation, serialize_duration, yaml::Node};
 use crate::selector::Selector;
 
 /// Grouping and timing settings that child routes can inherit.
@@ -20,8 +21,11 @@ pub struct RouteOptions {
     pub repeat_interval: Duration,
 }
 
-#[derive(Debug, Default)]
+/// One compiled node, shared by config views, routing and active groups.
+#[derive(Clone, Debug, Default)]
 pub struct RouteConfig {
+    pub team: Option<TeamId>,
+    pub id: String,
     pub name: String,
     pub receivers: BTreeMap<String, String>,
     pub selector: Option<Selector>,
@@ -29,10 +33,62 @@ pub struct RouteConfig {
     pub options: RouteOptions,
     pub mute_time_intervals: Vec<TimeInterval>,
     pub active_time_intervals: Vec<TimeInterval>,
-    pub routes: Vec<RouteConfig>,
+    pub routes: Vec<Arc<RouteConfig>>,
 }
 
 impl RouteConfig {
+    pub fn root_id(team: Option<&TeamId>) -> String {
+        match team {
+            Some(team) => format!("team/{team}/{{}}"),
+            None => super::Scope::Shared.qualify("{}"),
+        }
+    }
+
+    pub(crate) fn into_tree(mut self, team: Option<&TeamId>) -> Arc<Self> {
+        self.assign_ids(Self::root_id(team), team);
+        Arc::new(self)
+    }
+
+    fn assign_ids(&mut self, id: String, team: Option<&TeamId>) {
+        self.team = team.cloned();
+        self.id = id;
+        let mut siblings = BTreeMap::new();
+        for child in &mut self.routes {
+            let source = child.selector.as_ref().map_or("", Selector::source);
+            // A literal closing brace must never terminate a path component.
+            let escaped = source.replace('%', "%25").replace('}', "%7D");
+            let mut child_id = format!("{}/{{{escaped}}}", self.id);
+            let count = siblings.entry(escaped).or_insert(0);
+            *count += 1;
+            if *count > 1 {
+                child_id.push_str(&format!("#{count}"));
+            }
+            Arc::make_mut(child).assign_ids(child_id, team);
+        }
+    }
+
+    /// Names of the intervals that mute this route now.
+    pub fn muted_by_time(&self, now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+        let mut muted: Vec<_> = self
+            .mute_time_intervals
+            .iter()
+            .filter(|interval| interval.contains(now))
+            .map(|interval| interval.name().to_owned())
+            .collect();
+        if !self
+            .active_time_intervals
+            .iter()
+            .any(|interval| interval.contains(now))
+        {
+            muted.extend(
+                self.active_time_intervals
+                    .iter()
+                    .map(|interval| interval.name().to_owned()),
+            );
+        }
+        muted
+    }
+
     pub(crate) fn visit<'a>(&'a self, visit: &mut impl FnMut(&'a Self)) {
         visit(self);
         for child in &self.routes {
@@ -166,6 +222,8 @@ impl Compiler<'_> {
             ));
         }
         let mut route = RouteConfig {
+            id: String::new(),
+            team: None,
             name,
             selector,
             continue_matching: node.boolean("continue", false),
@@ -183,7 +241,7 @@ impl Compiler<'_> {
         route.routes = node
             .list("routes")
             .iter()
-            .map(|child| self.route(child, &route.options, false))
+            .map(|child| Arc::new(self.route(child, &route.options, false)))
             .collect();
         route
     }
@@ -252,7 +310,7 @@ impl Serialize for RouteConfig {
             options: &'a RouteOptions,
             #[serde(flatten)]
             child: Option<Child<'a>>,
-            routes: &'a [RouteConfig],
+            routes: &'a [Arc<RouteConfig>],
         }
         #[derive(Serialize)]
         struct Child<'a> {

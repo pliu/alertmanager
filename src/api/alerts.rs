@@ -10,7 +10,7 @@ use serde_json::value::RawValue;
 use crate::alerts::{Alert, LabelSet};
 use crate::config::Config;
 use crate::pipeline::App;
-use crate::suppression::{AlertState, Causes, Evaluation, muted_by_time};
+use crate::suppression::{AlertState, Causes, Evaluation};
 use crate::time::rfc3339_millis;
 
 use super::error::ApiError;
@@ -195,7 +195,7 @@ pub(super) async fn groups(
         .into_iter()
         .filter(|group| query.matches_receivers(group.route.receivers.keys()))
     {
-        let muted_by = muted_by_time(&group.route, now);
+        let muted_by = group.route.muted_by_time(now);
         let mut alerts = Vec::new();
         for alert in &group.alerts {
             scanned += 1;

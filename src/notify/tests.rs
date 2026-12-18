@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use super::{DecideInput, Decision, decide, muted_by_time};
+use super::{DecideInput, Decision, decide};
 use crate::queue::Notification;
 use crate::{
     alerts::{Alert, Fingerprint, test_support::labels},
@@ -381,25 +381,25 @@ time_intervals:
     let route = router.find(&labels(&[("alertname", "Down")])).remove(0);
     let root = router.find(&labels(&[("alertname", "Up")])).remove(0);
 
-    assert!(muted_by_time(&root, at(0)).is_empty());
+    assert!(root.muted_by_time(at(0)).is_empty());
     assert_eq!(
-        muted_by_time(&route, at(0)),
+        route.muted_by_time(at(0)),
         ["morning", "midday", "afternoon", "office"]
     );
-    assert_eq!(muted_by_time(&route, at(3600)), ["midday"]);
-    assert!(muted_by_time(&route, at(7200)).is_empty());
-    assert_eq!(muted_by_time(&route, at(7 * 3600)), ["afternoon", "office"]);
+    assert_eq!(route.muted_by_time(at(3600)), ["midday"]);
+    assert!(route.muted_by_time(at(7200)).is_empty());
+    assert_eq!(route.muted_by_time(at(7 * 3600)), ["afternoon", "office"]);
 
     let mute_only = RouteConfig {
         mute_time_intervals: vec![config.time_intervals["morning"].clone()],
         ..RouteConfig::default()
     };
-    config.route = mute_only;
+    config.route = mute_only.into_tree(None);
     let route = Router::from_config(&config)
         .find(&labels(&[("alertname", "Up")]))
         .remove(0);
-    assert_eq!(muted_by_time(&route, at(0)), ["morning"]);
-    assert!(muted_by_time(&route, at(3600)).is_empty());
+    assert_eq!(route.muted_by_time(at(0)), ["morning"]);
+    assert!(route.muted_by_time(at(3600)).is_empty());
 }
 
 #[test]

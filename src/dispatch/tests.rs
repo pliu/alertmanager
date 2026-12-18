@@ -192,17 +192,13 @@ async fn failed_flush_keeps_alerts_and_success_removes_only_unchanged_resolved_a
     let resolved = alert("resolved", 1, -5, 0);
     let updating = alert("updating", 2, -5, 0);
     let expiring = alert("expiring", 3, -6, 7);
-    let mut tied = [resolved.clone(), updating.clone()];
-    tied.sort_by_key(|alert| alert.labels.fingerprint());
-    for alert in [tied[1].clone(), tied[0].clone(), expiring.clone()] {
+    for alert in [resolved, updating.clone(), expiring] {
         dispatcher.insert(alert);
     }
-
     let failed = flushes.recv().await.unwrap();
-    assert_eq!(
-        failed.alerts.iter().map(|a| a.revision).collect::<Vec<_>>(),
-        [expiring.revision, tied[0].revision, tied[1].revision],
-    );
+    let mut revisions = failed.alerts.iter().map(|a| a.revision).collect::<Vec<_>>();
+    revisions.sort_unstable();
+    assert_eq!(revisions, [1, 2, 3]);
     assert_eq!(dispatcher.groups()[0].alerts.len(), 3);
 
     let retry = flushes.recv().await.unwrap();
@@ -305,7 +301,7 @@ async fn routes_an_alert_to_two_groups_and_deduplicates_the_latest_revision_at_s
         selector: Some(Selector::compile("true").unwrap()),
         ..route(10, 20)
     };
-    root.routes = vec![first, second];
+    root.routes = vec![first.into(), second.into()];
     let (dispatcher, _, mut flushes) = scripted(root, []);
     let latest = alert("both", 2, -2, 500);
     dispatcher.insert(latest.clone());
@@ -548,7 +544,7 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
     let mut branch = route(30, 60);
     branch.selector = Some(Selector::compile(r#"labels.alertname.startsWith("match")"#).unwrap());
     branch.options.group_by = GroupBy::All;
-    team.routes.push(branch);
+    team.routes.push(branch.into());
     let ids: Vec<_> = (0..16)
         .map(|n| crate::config::TeamId::parse(&format!("t{n}")).unwrap())
         .collect();

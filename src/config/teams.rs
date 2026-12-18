@@ -2,12 +2,13 @@ use super::{Config, ConfigError, RouteConfig, TeamId, Validation, route, yaml};
 use serde_yaml_ng::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct Team {
-    pub root: RouteConfig,
+    pub root: Arc<RouteConfig>,
     pub path: PathBuf,
-    declaration: Value,
+    declaration: Arc<Value>,
     version: [u8; 32],
 }
 
@@ -41,17 +42,37 @@ fn parse_team(yaml: &str) -> Result<(Value, Validation), ConfigError> {
 }
 
 pub(super) fn compile_team(
+    id: &TeamId,
     path: &Path,
     yaml: &str,
     base: &Config,
 ) -> Result<(Team, Vec<String>), ConfigError> {
-    let (value, mut check) = parse_team(yaml)?;
-    let Some(declaration) = value.get("route") else {
+    let (mut value, check) = parse_team(yaml)?;
+    let Some(declaration) = value.get_mut("route") else {
         return Err(ConfigError {
             problems: check.problems,
         });
     };
-    let route = yaml::Node::route(declaration);
+    bind(
+        id,
+        path,
+        Arc::new(std::mem::take(declaration)),
+        Sha256::digest(yaml).into(),
+        base,
+        check,
+    )
+}
+
+// New and retained declarations must resolve defaults and windows identically.
+fn bind(
+    id: &TeamId,
+    path: &Path,
+    declaration: Arc<Value>,
+    version: [u8; 32],
+    base: &Config,
+    mut check: Validation,
+) -> Result<(Team, Vec<String>), ConfigError> {
+    let route = yaml::Node::route(&declaration);
     let root = route::compile_team(
         &route,
         &base.route.options,
@@ -65,10 +86,10 @@ pub(super) fn compile_team(
     }
     Ok((
         Team {
-            root,
+            root: root.into_tree(Some(id)),
             path: path.to_owned(),
-            version: Sha256::digest(yaml).into(),
-            declaration: declaration.clone(),
+            version,
+            declaration,
         },
         check.warnings,
     ))
@@ -90,30 +111,19 @@ impl ReloadReport {
 }
 
 /// Rebind the retained tree to the new timing defaults and time intervals.
-fn rebind(old: &Team, base: &Config) -> Result<(Team, Vec<String>), ConfigError> {
-    let mut check = Validation {
-        problems: vec![],
-        warnings: vec![],
-    };
-    let node = yaml::Node::route(&old.declaration);
-    let root = route::compile_team(&node, &base.route.options, &base.time_intervals, &mut check);
-    if !check.problems.is_empty() {
-        return Err(at(
-            &old.path,
-            ConfigError {
-                problems: check.problems,
-            },
-        ));
-    }
-    Ok((
-        Team {
-            root,
-            path: old.path.clone(),
-            declaration: old.declaration.clone(),
-            version: old.version,
+fn rebind(id: &TeamId, old: &Team, base: &Config) -> Result<(Team, Vec<String>), ConfigError> {
+    bind(
+        id,
+        &old.path,
+        old.declaration.clone(),
+        old.version,
+        base,
+        Validation {
+            problems: Vec::new(),
+            warnings: Vec::new(),
         },
-        check.warnings,
-    ))
+    )
+    .map_err(|error| at(&old.path, error))
 }
 
 mod selection;

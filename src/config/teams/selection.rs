@@ -98,7 +98,7 @@ fn select_teams(
     let mut fatal = !config.report.removed.is_empty() && !problems.is_empty();
     for (id, source) in sources {
         let result = source.yaml.and_then(|yaml| {
-            compile_team(&source.path, &yaml, config).map_err(|e| at(&source.path, e))
+            compile_team(&id, &source.path, &yaml, config).map_err(|e| at(&source.path, e))
         });
         let (team, warnings) = match result {
             Ok(pair) => {
@@ -111,7 +111,7 @@ fn select_teams(
                     config.report.skipped.push(id);
                     continue;
                 };
-                match rebind(old, config) {
+                match rebind(&id, old, config) {
                     Ok(pair) => {
                         config.report.retained.push(id.clone());
                         pair

@@ -65,7 +65,7 @@ impl Notifier {
     }
     async fn classify(&self, flush: &Flush) -> FlushAlerts {
         let mut classified = FlushAlerts::default();
-        let time_muted = !muted_by_time(&flush.route, flush.now).is_empty();
+        let time_muted = !flush.route.muted_by_time(flush.now).is_empty();
         if time_muted {
             classified.muted_resolved.extend(
                 flush
@@ -155,8 +155,6 @@ impl Flusher for Notifier {
         self.commit(&flush).await.map_err(FlushError)
     }
 }
-
-pub use crate::suppression::muted_by_time;
 
 #[cfg(test)]
 mod tests;
