@@ -99,6 +99,14 @@ impl Notifier {
         let retention = self
             .retention
             .max(flush.route.repeat_interval.saturating_mul(2));
+        // A cancelled firing can still commit on the blocking worker. A
+        // skipped resolution has no compare-and-swap to detect a stale read.
+        if !alerts.resolved.is_empty() || !alerts.muted_resolved.is_empty() {
+            self.store.settle_notifications().await.map_err(|err| {
+                self.metrics.commit_failed.inc();
+                format!("notification recovery failed: {err}")
+            })?;
+        }
         let entry = self.store.notification(&key);
         let input = DecideInput {
             entry: entry.as_deref(),

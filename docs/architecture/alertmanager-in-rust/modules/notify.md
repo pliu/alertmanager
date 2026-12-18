@@ -8,6 +8,7 @@ At flush time the notifier evaluates time intervals, silences and inhibition. It
 
 - Publish when an eligible firing fingerprint is new, a previously committed member resolves, or an unchanged firing set reaches `repeat_interval`. Every publication includes all currently eligible firing members and only the eligible resolutions for members whose firing was committed for this group.
 - Skip empty and unchanged sets between repeats. A muted resolution retires the firing fingerprint without publishing it or resetting the last notification time.
+- A sibling publication preserves the obligation to resolve previously published members that are muted but still firing. If they become eligible while still firing, publish them again. Before discarding resolutions, wait for selected writes and recover any ambiguous commit.
 - Preserve unreplayed members of a partially rebuilt group after restart until their original expiry. A publication for a sibling does not extend their deadline.
 - Commit the immutable event and updated firing set together. History survives configuration reloads and lasts at least twice the repeat interval. Pending events survive history expiry.
 

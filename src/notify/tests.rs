@@ -44,6 +44,7 @@ fn fingerprints(alerts: &[Arc<Alert>]) -> BTreeSet<Fingerprint> {
 
 fn entry(firing: BTreeSet<Fingerprint>, now: DateTime<Utc>) -> NotificationEntry {
     NotificationEntry {
+        muted: Default::default(),
         unseen_until_ms: Default::default(),
         key: NotificationKey::for_group(r#"{}:{alertname="Down"}"#.into()),
         firing,
@@ -436,3 +437,24 @@ fn history_expires_before_purge_and_retirement_cannot_revive_a_member() {
 }
 
 mod publishing;
+
+#[test]
+fn a_sibling_publication_does_not_forget_muted_firings() {
+    use super::history::Update;
+    let a = alert("a", 0, 10);
+    let b = alert("b", 0, 90);
+    let hidden = alert("never-published", 0, 10);
+    let old = entry(fingerprints(std::slice::from_ref(&a)), at(0));
+    let group = flush(vec![a.clone(), b.clone(), hidden.clone()], at(5));
+    let update = Update::sent(&group, Some(&old), fingerprints(std::slice::from_ref(&b)));
+    let saved = update.entry(old.key.clone(), Some(&old), at(5), at(5), REPEAT);
+    assert!(matches!(
+        run(Some(&saved), std::slice::from_ref(&a), &[], &[], 6),
+        Decision::Send { .. }
+    ));
+    sent(
+        run(Some(&saved), &[], &[a.clone(), hidden], &[], 11),
+        &[a],
+        &[],
+    );
+}

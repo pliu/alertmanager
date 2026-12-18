@@ -60,8 +60,12 @@ pub fn decide(input: DecideInput<'_>) -> Decision {
         .cloned()
         .collect();
 
-    if input.firing.iter().any(|alert| !input.known(alert))
-        || !reported.is_empty()
+    if input.firing.iter().any(|alert| {
+        !input.known(alert)
+            || input
+                .entry
+                .is_some_and(|entry| entry.muted.contains(&alert.labels.fingerprint()))
+    }) || !reported.is_empty()
         || (!input.firing.is_empty()
             && input.entry.is_some_and(|entry| {
                 input

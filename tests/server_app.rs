@@ -77,6 +77,9 @@ impl SilenceStore for GatedStore {
 }
 #[async_trait::async_trait]
 impl NotificationLog for GatedStore {
+    async fn settle_notifications(&self) -> Result<(), StoreError> {
+        self.store.settle_notifications().await
+    }
     fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
         self.store.notification(key)
     }
@@ -634,6 +637,7 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
     let now = DateTime::UNIX_EPOCH;
     let store = Arc::new(Store::in_memory());
     let record = NotificationEntry {
+        muted: Default::default(),
         unseen_until_ms: Default::default(),
         key: NotificationKey::for_group("group".into()),
         firing: Default::default(),

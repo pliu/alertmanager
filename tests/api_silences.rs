@@ -450,6 +450,9 @@ impl SilenceStore for FailingStore {
 }
 #[async_trait]
 impl NotificationLog for FailingStore {
+    async fn settle_notifications(&self) -> Result<(), StoreError> {
+        self.inner.settle_notifications().await
+    }
     async fn commit_notification(
         &self,
         previous: Option<Arc<NotificationEntry>>,

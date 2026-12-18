@@ -26,6 +26,7 @@ fn silence(id: u128, comment: &str, updated_at: DateTime<Utc>) -> Silence {
 
 fn notification(group_key: &str, notified_at: DateTime<Utc>) -> NotificationEntry {
     NotificationEntry {
+        muted: Default::default(),
         unseen_until_ms: Default::default(),
         key: NotificationKey {
             group_key: group_key.into(),
@@ -327,7 +328,7 @@ async fn cancelling_callers_keeps_disk_and_memory_in_sync() {
     assert!(Store::open(dir.path()).unwrap().snapshot().is_empty());
 }
 
-async fn pause_disk_writes(store: &Store) -> redb::WriteTransaction {
+pub(crate) async fn pause_disk_writes(store: &Store) -> redb::WriteTransaction {
     let guard = store.inner.writer.lock().await;
     guard
         .as_ref()

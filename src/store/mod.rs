@@ -5,7 +5,7 @@ use crate::queue::Notification;
 pub use outbox::{Outbox, OutboxStats};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -73,6 +73,9 @@ pub struct NotificationEntry {
     pub key: NotificationKey,
     /// Firing alerts committed to the outbox.
     pub firing: BTreeSet<Fingerprint>,
+    /// Known firing members omitted from the last event due to suppression.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub muted: BTreeSet<Fingerprint>,
     /// Deadlines for unreplayed members of an incomplete group after restart.
     /// A subsequent delivery for another member must not extend these.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -215,6 +218,9 @@ pub trait SilenceStore: Send + Sync {
 
 #[async_trait]
 pub trait NotificationLog: Send + Sync {
+    /// Wait for selected writes and recover uncertain commits before
+    /// discarding resolutions, including decisions that do not write.
+    async fn settle_notifications(&self) -> Result<(), StoreError>;
     /// Commit a decision only if it still describes the history we read.
     /// History and the optional immutable event must become visible together.
     async fn commit_notification(
@@ -354,6 +360,14 @@ impl SilenceStore for Store {
 
 #[async_trait]
 impl NotificationLog for Store {
+    async fn settle_notifications(&self) -> Result<(), StoreError> {
+        let guard = self.inner.writer.clone().lock_owned().await;
+        if guard.as_ref().is_some_and(|disk| disk.needs_reopen) {
+            self.inner.update_locked(guard, |_, _| Ok(())).await?;
+        }
+        Ok(())
+    }
+
     async fn commit_notification(
         &self,
         previous: Option<Arc<NotificationEntry>>,

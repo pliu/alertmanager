@@ -105,6 +105,9 @@ struct FailOnce {
 }
 #[async_trait::async_trait]
 impl crate::store::NotificationLog for FailOnce {
+    async fn settle_notifications(&self) -> Result<(), crate::store::StoreError> {
+        self.backing.settle_notifications().await
+    }
     fn notification(&self, key: &NotificationKey) -> Option<Arc<crate::store::NotificationEntry>> {
         self.backing.notification(key)
     }
@@ -232,4 +235,33 @@ async fn ambiguous_publications_retry_the_same_snapshot_before_the_resolution() 
     stop.send(()).unwrap();
     task.await.unwrap();
     assert_eq!(store.stats().pending, 0);
+}
+
+#[tokio::test]
+async fn resolution_waits_for_cancelled_firing_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let n = notifier(store.clone());
+    n.suppression.at(at(0)).await;
+    let tx = crate::store::tests::pause_disk_writes(&store).await;
+    let member = alert("n", -1, 1);
+    let mut firing = n.flush(flush(vec![member.clone()], at(0)));
+    assert!(futures_util::poll!(&mut firing).is_pending());
+    drop(firing);
+    let mut resolution = n.flush(flush(vec![member], at(12)));
+    assert!(futures_util::poll!(&mut resolution).is_pending());
+    tx.abort().unwrap();
+    resolution.await.unwrap();
+    assert_eq!(store.stats().pending, 2);
+    for expected in [Status::Firing, Status::Resolved] {
+        let event = store
+            .heads(&Default::default(), 1)
+            .await
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+        assert_eq!(event.status, expected);
+        store.acknowledge(&event).await.unwrap();
+    }
 }

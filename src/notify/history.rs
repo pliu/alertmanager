@@ -11,6 +11,7 @@ use std::time::Duration;
 
 pub(super) struct Update {
     pub firing: BTreeSet<Fingerprint>,
+    pub muted: BTreeSet<Fingerprint>,
     pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
     pub notified_at: DateTime<Utc>,
 }
@@ -23,10 +24,23 @@ impl Update {
     ) -> Self {
         let mut update = Self {
             firing,
+            muted: BTreeSet::new(),
             unseen_until_ms: BTreeMap::new(),
             notified_at: flush.now,
         };
         if let Some(old) = old {
+            // A previously published firing can be absent from this event
+            // while still needing a resolution. Never mark a new muted member.
+            for alert in &flush.alerts {
+                let fp = alert.labels.fingerprint();
+                if alert.is_firing(flush.now)
+                    && !update.firing.contains(&fp)
+                    && old.knows(fp, flush.now)
+                {
+                    update.muted.insert(fp);
+                    update.firing.insert(fp);
+                }
+            }
             let missing = old.firing.difference(&update.firing).copied().collect();
             update.preserve_unseen(flush, old, missing);
         }
@@ -35,6 +49,7 @@ impl Update {
 
     pub fn retire(flush: &Flush, old: &NotificationEntry, firing: BTreeSet<Fingerprint>) -> Self {
         let mut update = Self {
+            muted: old.muted.intersection(&firing).copied().collect(),
             firing,
             unseen_until_ms: BTreeMap::new(),
             notified_at: old.notified_at,
@@ -63,6 +78,9 @@ impl Update {
                 let until = old.unseen_until_ms.get(&fp).copied().unwrap_or(expiry);
                 self.unseen_until_ms.insert(fp, until.min(expiry));
                 self.firing.insert(fp);
+                if old.muted.contains(&fp) {
+                    self.muted.insert(fp);
+                }
             } else {
                 self.firing.remove(&fp);
             }
@@ -85,6 +103,7 @@ impl Update {
         NotificationEntry {
             key,
             firing: self.firing,
+            muted: self.muted,
             unseen_until_ms: self.unseen_until_ms,
             notified_at: self.notified_at,
             updated_at: next_updated_at(now, old.map(|entry| entry.updated_at)),
