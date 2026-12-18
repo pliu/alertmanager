@@ -19,6 +19,19 @@ pub struct Alert {
 }
 
 impl Alert {
+    /// Compare resolutions for one fingerprint. An absent start on a
+    /// replay defaults to its end, so retain any earlier known start.
+    pub(crate) fn repeats_resolution(&self, previous: &Self, now: DateTime<Utc>) -> bool {
+        if self.is_firing(now) || previous.is_firing(now) {
+            return false;
+        }
+        self.ends_at < previous.ends_at
+            || (self.ends_at == previous.ends_at
+                && self.starts_at >= previous.starts_at
+                && self.annotations == previous.annotations
+                && self.generator_url == previous.generator_url)
+    }
+
     pub fn is_firing(&self, now: DateTime<Utc>) -> bool {
         self.ends_at > now
     }
@@ -47,12 +60,15 @@ impl AlertStore {
     pub(crate) fn put(&self, mut alert: Alert, now: DateTime<Utc>) -> Arc<Alert> {
         let fingerprint = alert.labels.fingerprint();
         let mut state = self.state.lock().expect("alert store lock poisoned");
-        if let Some(existing) = state.alerts.get(&fingerprint).filter(|a| a.is_firing(now)) {
-            // A replay of the previous incident must not close a refiring.
-            if !alert.is_firing(now) && alert.ends_at < existing.starts_at {
+        if let Some(existing) = state.alerts.get(&fingerprint) {
+            if alert.repeats_resolution(existing, now)
+                || (!alert.is_firing(now) && alert.ends_at < existing.starts_at)
+            {
                 return Arc::clone(existing);
             }
-            alert.starts_at = alert.starts_at.min(existing.starts_at);
+            if existing.is_firing(now) || alert.ends_at == existing.ends_at {
+                alert.starts_at = alert.starts_at.min(existing.starts_at);
+            }
             // Keep the explicit deadline on ties so a subsequent refresh
             // without an end time cannot shorten it.
             if alert.is_firing(now)
@@ -234,6 +250,21 @@ mod tests {
         let boundary = store.put(alert("A", -20, -5, false), now());
         assert!(!boundary.is_firing(now()));
         assert_eq!(boundary.revision, live.revision + 1);
+    }
+
+    #[test]
+    fn repeated_end_preserves_revision_but_a_correction_is_visible() {
+        let store = AlertStore::new();
+        let ended = store.put(alert("A", -10, -1, false), now());
+        for replay in [alert("A", -10, -5, false), alert("A", -1, -1, false)] {
+            assert!(Arc::ptr_eq(&ended, &store.put(replay, now())));
+        }
+        let mut corrected = alert("A", -1, -1, false);
+        corrected.generator_url = "new".into();
+        let changed = store.put(corrected, now());
+        assert_eq!(changed.revision, ended.revision + 1);
+        assert_eq!(changed.starts_at, ended.starts_at);
+        assert_eq!(changed.generator_url, "new");
     }
 
     #[test]

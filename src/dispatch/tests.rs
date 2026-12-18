@@ -524,15 +524,20 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
     sent.recv().await.unwrap();
     let (next, _, mut flushes) = scripted(route(0, 30), []);
     assert!(next.stage_from(&old, Vec::new(), EPOCH, 0));
-    next.insert(alert("updated", 3, -5, 0));
-    next.insert(alert("new", 4, -5, 0));
+    // An exact replay is already covered by the old flush. A metadata
+    // correction is a new revision that the old dispatcher never saw.
+    next.insert(alert("done", 3, -5, 0));
+    let mut corrected = alert("updated", 4, -5, 0);
+    Arc::make_mut(&mut corrected).generator_url = "corrected".into();
+    next.insert(corrected);
+    next.insert(alert("new", 5, -5, 0));
     let (_, after) = old.drain(seconds(5)).await;
     assert!(after.is_empty());
     assert!(flushes.try_recv().is_err());
     next.activate(&after);
     let sent = flushes.recv().await.unwrap();
     let revisions: BTreeSet<_> = sent.alerts.iter().map(|a| a.revision).collect();
-    assert_eq!(revisions, BTreeSet::from([3, 4]));
+    assert_eq!(revisions, BTreeSet::from([4, 5]));
     next.stop(Duration::ZERO).await;
 }
 

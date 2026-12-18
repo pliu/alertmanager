@@ -1269,3 +1269,57 @@ async fn longer_intervals_renew_history_without_an_extra_publication() {
     );
     app.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn replay_during_resolution_commit_releases_the_group_slot() {
+    let gate = Arc::new(Notify::new());
+    let mut server = TestApp::configured(Some(gate.clone()), None, |file| {
+        write_team(file, DATA);
+        std::fs::write(file, format!("global: {{max_groups: 1}}\n{YAML}")).unwrap();
+        config::load(file).unwrap()
+    })
+    .await;
+    let mut a = firing_alert("A");
+    server.app.ingest(vec![a.clone()]).await.unwrap();
+    assert_eq!(server.deliver().await["status"], "firing");
+    gate.notify_one();
+    sleep(Duration::from_millis(50)).await;
+    a.ends_at = Utc::now();
+    server.app.ingest(vec![a.clone()]).await.unwrap();
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    assert_eq!(server.deliver().await["status"], "resolved");
+    server.app.ingest(vec![a]).await.unwrap();
+    gate.notify_one();
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(server.app.active_pipeline().await.group_count(), 0);
+    gate.notify_one();
+    server.app.ingest(vec![firing_alert("B")]).await.unwrap();
+    assert_eq!(server.deliver().await["status"], "firing");
+    server.app.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_resolution_after_newer_resolution() {
+    let (app, mut events) = timed_app(3600, 0, 10, 100);
+    let mut a = firing_alert("A");
+    a.starts_at = app.now() - TimeDelta::seconds(5);
+    app.ingest(vec![a.clone()]).await.unwrap();
+    assert_eq!(
+        events.recv().await.unwrap().status,
+        alertmanager::queue::Status::Firing
+    );
+    sleep(Duration::from_secs(1)).await;
+    a.ends_at = app.now();
+    a.annotations.insert("which".into(), "latest".into());
+    app.ingest(vec![a.clone()]).await.unwrap();
+    let mut older = a.clone();
+    older.starts_at = a.starts_at - TimeDelta::minutes(5);
+    older.ends_at = a.starts_at - TimeDelta::minutes(1);
+    older.annotations.insert("which".into(), "earlier".into());
+    app.ingest(vec![older]).await.unwrap();
+    sleep(Duration::from_secs(11)).await;
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.status, alertmanager::queue::Status::Resolved);
+    assert_eq!(event.alerts[0].annotations["which"], "latest");
+    app.shutdown().await;
+}

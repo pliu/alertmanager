@@ -177,6 +177,15 @@ impl Dispatcher {
                     }
                     group
                 });
+                // A slow branch can still hold a pending resolution after
+                // AlertStore garbage collection forgot its revision.
+                if group
+                    .alerts
+                    .get(&alert.labels.fingerprint())
+                    .is_some_and(|old| alert.repeats_resolution(old, now))
+                {
+                    continue;
+                }
                 keep_latest(&mut group.alerts, alert.clone());
                 if running
                     && let Some(wake) = &group.initial_wake
