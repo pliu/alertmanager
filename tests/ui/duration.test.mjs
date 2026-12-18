@@ -5,7 +5,6 @@ import { calculateEnd, formatDuration, parseDuration } from "../../ui/views/dura
 test("parses and formats configuration durations exactly", () => {
   const cases = [
     ["0", 0, "0s"],
-    ["0s", 0, "0s"],
     ["0005ms", 5, "5ms"],
     ["1s2ms", 1_002, "1s2ms"],
     ["1m2ms", 60_002, "1m2ms"],

@@ -257,7 +257,6 @@ route:
             "payments/alertmanager.yml:route.routes[0].receivers.pagerduty",
             "platform/alertmanager.yml:global",
             "platform/alertmanager.yml:route.routes",
-            "platform/alertmanager.yml:route.routes",
         ] {
             assert!(err.contains(field), "{err}");
         }

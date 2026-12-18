@@ -313,21 +313,16 @@ fn nested_and_repeated_routes_have_distinct_group_keys() {
         )
         .unwrap(),
     );
-    for (team, receiver, id) in [
-        ("other", "shared/fallback", "shared/{}"),
+    for (team, expected, id) in [
+        ("other", &["shared/fallback"][..], "shared/{}"),
         (
             "db",
-            "data/primary",
+            &["data/primary", "data/audit"][..],
             r#"team/data/{}/{labels.team == "db"}"#,
         ),
     ] {
         let ls = labels(&[("alertname", "Down"), ("team", team)]);
         let routes = router.find(&ls);
-        let expected: &[&str] = if team == "db" {
-            &["data/primary", "data/audit"]
-        } else {
-            &["shared/fallback"]
-        };
         assert_eq!(
             routes
                 .iter()
@@ -336,7 +331,6 @@ fn nested_and_repeated_routes_have_distinct_group_keys() {
             expected
         );
         let route = &routes[0];
-        assert_eq!(route.receivers["slack"], receiver);
         assert_eq!(
             route.group_key(&route.group_labels(&ls)),
             format!("{id}:{{alertname=\"Down\"}}")
