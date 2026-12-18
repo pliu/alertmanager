@@ -205,7 +205,7 @@ impl Metrics {
     }
 
     pub(crate) fn config_loaded(&self, config: &Config, now: DateTime<Utc>) {
-        let _snapshot = self.snapshot.lock().unwrap();
+        let _snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
         self.publications.configure(config);
         // A partial activation has new routes, but preserves the last clean timestamp.
         if config.report.is_partial() {
@@ -218,7 +218,7 @@ impl Metrics {
     }
 
     pub(crate) fn config_load_failed(&self) {
-        let _snapshot = self.snapshot.lock().unwrap();
+        let _snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
         self.reload_successful.set(0);
     }
 }
@@ -244,7 +244,7 @@ impl Metrics {
             now,
         } = snapshot;
         let families = {
-            let mut previous = self.snapshot.lock().unwrap();
+            let mut previous = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             if *previous != teams {
                 self.team_silences.reset();
                 *previous = teams;
@@ -272,7 +272,9 @@ impl Metrics {
             self.oldest.set(outbox.oldest.map_or(0.0, |old| {
                 (now - old).num_milliseconds().max(0) as f64 / 1000.0
             }));
-            self.registry.gather()
+            let mut families = self.registry.gather();
+            self.publications.collect(&mut families);
+            families
         };
         let encoder = TextEncoder::new();
         let mut body = Vec::new();

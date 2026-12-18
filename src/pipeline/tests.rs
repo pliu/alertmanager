@@ -50,7 +50,7 @@ async fn empty_ok(response: Response) {
 
 struct Fixture {
     _dir: tempfile::TempDir,
-    _events: tokio::sync::mpsc::Receiver<Arc<Notification>>,
+    events: tokio::sync::mpsc::Receiver<Arc<Notification>>,
 }
 
 fn pipeline(yaml: &str, teams: &[(&str, &str)]) -> (Fixture, Arc<App>, Router) {
@@ -73,14 +73,7 @@ fn pipeline(yaml: &str, teams: &[(&str, &str)]) -> (Fixture, Arc<App>, Router) {
         queue,
     ));
     let router = server::routes(app.clone());
-    (
-        Fixture {
-            _dir: dir,
-            _events: events,
-        },
-        app,
-        router,
-    )
+    (Fixture { _dir: dir, events }, app, router)
 }
 
 const RETENTION: Duration = Duration::from_secs(3600);
@@ -777,5 +770,53 @@ async fn shutdown_during_invalid_reload_preserves_validation_state() {
         Scrape::get(&router).await.samples["config_last_reload_successful"],
         1.0
     );
+    app.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn distinct_publication_labels_survive_reload_with_equal_concatenations() {
+    let team =
+        |name: &str| format!("route: {{name: root, routes: [{{name: {name}, selector: 'true'}}]}}");
+    let (mut fixture, app, router) = pipeline(
+        "route: {name: fallback, group_wait: 0s}",
+        &[("ops", &team("dbpage")), ("opsdb", &team("page"))],
+    );
+    let send = |name| {
+        post(
+            &router,
+            serde_json::json!([{"labels":{"alertname":name}}]).to_string(),
+        )
+    };
+    empty_ok(send("before").await).await;
+    for _ in 0..2 {
+        timeout(DEADLINE, fixture.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let scrape = Scrape::get(&router).await;
+    for (owner, node) in [("ops", "dbpage"), ("opsdb", "page")] {
+        assert_eq!(
+            scrape.samples[&format!(r#"notifications_total{{node="{node}",team="{owner}"}}"#)],
+            1.0
+        );
+        fs::write(
+            fixture
+                ._dir
+                .path()
+                .join("teams")
+                .join(owner)
+                .join("alertmanager.yml"),
+            team("renamed"),
+        )
+        .unwrap();
+    }
+    app.reload().await.unwrap();
+    empty_ok(send("after").await).await;
+    let event = timeout(DEADLINE, fixture.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.node, "renamed");
     app.shutdown().await;
 }
