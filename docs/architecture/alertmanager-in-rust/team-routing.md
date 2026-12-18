@@ -64,7 +64,7 @@ route:
       receivers: {slack: "#incidents"}
 ```
 
-Give each node a `name`, including the general fallback and every team root. Names are unique across all levels of a tree. Different teams may reuse a name. The UI and group API distinguish these with `team/name` or `shared/name` for the fallback. Renaming a node leaves the route ID, group keys and delivery history unchanged.
+Give each node a `name`, including the general fallback and every team root. Names are unique across all levels of a tree. Different teams may reuse a name. The UI and group API distinguish these with `team/name` or `shared/name` for the fallback. Renaming a delivery node changes its route ID and group keys. Renaming a team root leaves its children’s keys unchanged.
 
 The team root supplies optional grouping and timing overrides and a nonempty `routes` list. It never produces a group and cannot declare `receivers`. A team can subscribe to everything with `selector: 'true'` on a branch.
 
@@ -99,7 +99,7 @@ For a critical checkout alert the `checkout` group publishes one event containin
 | Discovery | Resolve `teams_dir` relative to the general file. Inspect each immediate non-hidden team directory for exactly `alertmanager.yml`. No recursive includes or central list. |
 | Team ID | Use the directory name. Require `[a-z][a-z0-9_-]*` and reserve `shared`. Keep a stable ID across edits. Directory enumeration order never enters a key. |
 | Receiver map | Include the matching node’s map in group and dry-run responses and in each queue event. Use team and node in publication metrics. |
-| Route and group IDs | Prefix the existing escaped route path with `team/<id>/`, for example `team/payments/{}/{…}`. Reserve `shared/{}` for general fallback. Keep existing sibling disambiguation and group label encoding. |
+| Route and group IDs | Use `team/<id>/<node>` or `shared/<fallback>`, then append the sorted group labels to form the [group key](modules/dispatch.md#groups). Node position, selectors and receiver maps do not enter the key. |
 | Notification log | Track membership committed to the outbox per group. Changing a receiver map preserves timers and history. Pending snapshots retain their original map. The next group decision uses the new map, even if the next event is a resolution. |
 
 The directory layout supports per-team code review and ownership rules. It assumes trusted configuration authors. Every team can match any alert, and queue subscribers can see notifications across teams. Keep credentials in consumers and check destination permissions there. This design provides no tenant access control.

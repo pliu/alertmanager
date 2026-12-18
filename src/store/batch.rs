@@ -6,9 +6,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::{
-    NotificationEntry, NotificationKey, State, StoreError, StoreInner, disk, winning_json,
-};
+use super::{NotificationEntry, State, StoreError, StoreInner, disk, winning_json};
 use crate::notification::Notification;
 
 pub(super) const MAX_BATCH: usize = 128;
@@ -135,7 +133,7 @@ fn writer_stopped(error: impl std::fmt::Display) -> StoreError {
 
 #[derive(Default)]
 struct Batch {
-    histories: BTreeMap<NotificationKey, (NotificationEntry, Vec<u8>)>,
+    histories: BTreeMap<String, (NotificationEntry, Vec<u8>)>,
     events: Vec<(u64, Notification)>,
     acknowledged: BTreeMap<String, u64>,
 }
@@ -157,9 +155,9 @@ impl Batch {
                 entry.truncate_timestamps();
                 // A second decision for the same group must see the first
                 // one's history, even though neither is visible to readers yet.
-                let current = match self.histories.get(&entry.key) {
+                let current = match self.histories.get(&entry.group_key) {
                     Some((staged, _)) => Some(staged),
-                    None => state.notifications.get(&entry.key).map(Arc::as_ref),
+                    None => state.notifications.get(&entry.group_key).map(Arc::as_ref),
                 };
                 if current != previous.as_deref() {
                     return Err(StoreError::StaleNotification);
@@ -170,7 +168,8 @@ impl Batch {
                     let sequence = state.outbox.next(self.events.len())?;
                     self.events.push((sequence, event));
                 }
-                self.histories.insert(entry.key.clone(), (entry, json));
+                self.histories
+                    .insert(entry.group_key.clone(), (entry, json));
             }
         }
         Ok(())

@@ -6,7 +6,7 @@ use crate::{
     notify::Notifier,
     queue::{self, Status},
     silences::Silences,
-    store::{NotificationKey, NotificationLog, Outbox, StateStore, Store},
+    store::{NotificationLog, Outbox, StateStore, Store},
     time::TokioClock,
 };
 
@@ -41,11 +41,7 @@ async fn outbox_survives_restart_and_history_expiry_without_an_alert_replay() {
     assert_eq!(heads.len(), 1);
     assert_eq!(heads[0].status, Status::Firing);
     assert_eq!(store.purge(at(1_000_000)).await.unwrap(), 1);
-    assert!(
-        store
-            .notification(&NotificationKey::for_group(heads[0].group_key.clone()))
-            .is_none()
-    );
+    assert!(store.notification(&heads[0].group_key).is_none());
     drop(notifier);
     drop(store);
 
@@ -104,7 +100,7 @@ impl crate::store::NotificationLog for FailOnce {
     async fn settle_notifications(&self) -> Result<(), crate::store::StoreError> {
         self.backing.settle_notifications().await
     }
-    fn notification(&self, key: &NotificationKey) -> Option<Arc<crate::store::NotificationEntry>> {
+    fn notification(&self, key: &str) -> Option<Arc<crate::store::NotificationEntry>> {
         self.backing.notification(key)
     }
 

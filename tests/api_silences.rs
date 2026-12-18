@@ -5,8 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use alertmanager::store::{
-    NotificationEntry, NotificationKey, NotificationLog, Silence, SilenceStore, StateStore, Store,
-    StoreError,
+    NotificationEntry, NotificationLog, Silence, SilenceStore, StateStore, Store, StoreError,
 };
 use async_trait::async_trait;
 use axum::Router;
@@ -488,7 +487,7 @@ impl NotificationLog for FailingStore {
     ) -> Result<(), StoreError> {
         self.inner.commit_notification(previous, entry, event).await
     }
-    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
+    fn notification(&self, key: &str) -> Option<Arc<NotificationEntry>> {
         self.inner.notification(key)
     }
 }

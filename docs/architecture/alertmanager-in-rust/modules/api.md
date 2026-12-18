@@ -81,7 +81,7 @@ For example, with the bundled configuration this alert reaches the general fallb
     "groups": [
       {
         "node": "fallback",
-        "groupKey": "shared/{}:{alertname=\"InstanceDown\", cluster=\"east\"}",
+        "groupKey": "shared/fallback:{alertname=\"InstanceDown\", cluster=\"east\"}",
         "labels": {"alertname":"InstanceDown","cluster":"east"},
         "receivers": {"slack":"#triage"}
       }

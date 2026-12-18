@@ -29,8 +29,8 @@ fn router_shares_the_compiled_nodes() {
     assert!(Arc::ptr_eq(&config.route, &router.root));
     let lookup = router.routes_by_id();
     assert_eq!(lookup.len(), config.route_count());
-    assert!(!lookup.contains_key("team/test/{}"));
-    assert!(lookup.contains_key("shared/{}"));
+    assert!(!lookup.contains_key("team/test/root"));
+    assert!(lookup.contains_key("shared/fallback"));
     assert!(Arc::ptr_eq(
         &team.root.routes[0],
         &router.find(&LabelSet::empty())[0]
@@ -72,23 +72,20 @@ route:
 
     assert_eq!(
         route_ids(&router.find(&labels(&[("team", "db"), ("cluster", "a")]))),
-        [
-            r#"team/test/{}/{labels.team == "db"}/{labels.cluster == "a"}"#,
-            r#"team/test/{}/{labels.team.startsWith("d")}/{labels.cluster == "a"}"#,
-        ]
+        ["team/test/cluster-a", "team/test/primary-cluster",]
     );
     assert_eq!(
         route_ids(&router.find(&labels(&[("team", "db")]))),
-        [
-            r#"team/test/{}/{labels.team == "db"}"#,
-            r#"team/test/{}/{labels.team.startsWith("d")}"#
-        ]
+        ["team/test/database", "team/test/starts-with-d"]
     );
-    assert_eq!(route_ids(&router.find(&LabelSet::empty())), ["shared/{}"]);
+    assert_eq!(
+        route_ids(&router.find(&LabelSet::empty())),
+        ["shared/fallback"]
+    );
 }
 
 #[test]
-fn numbers_duplicate_selectors_per_parent_and_preserves_configured_text() {
+fn uses_node_names_even_when_selectors_repeat_across_levels() {
     let router = parse(
         r#"
 route:
@@ -128,11 +125,11 @@ route:
     assert_eq!(
         route_ids(&router.find(&LabelSet::empty())),
         [
-            "team/test/{}/{true}/{true}",
-            "team/test/{}/{true}/{true}#2",
-            "team/test/{}/{ true }",
-            "team/test/{}/{true}#2/{true}",
-            "team/test/{}/{true}#3",
+            "team/test/child-one",
+            "team/test/child-two",
+            "team/test/spaced",
+            "team/test/nested",
+            "team/test/third",
         ]
     );
 }
@@ -160,11 +157,11 @@ route:
 
     assert_eq!(
         route_ids(&router.find(&labels(&[("port", "bad")]))),
-        ["team/test/{}/{has(labels.port)}"]
+        ["team/test/any-port"]
     );
     assert!(
         log.text()
-            .contains(r#"kind="route" id="team/test/{}/{int(labels.port) > 80}""#)
+            .contains(r#"kind="route" id="team/test/high-port""#)
     );
 }
 
@@ -198,7 +195,7 @@ time_intervals:
     let labels = labels(&[("cluster", "a"), ("team", "db"), ("alertname", "Down")]);
     let routes = router.find(&labels);
     let route = &routes[0];
-    assert_eq!(route.id, r#"team/test/{}/{labels.team == "db"}"#);
+    assert_eq!(route.id, "team/test/scheduled");
     assert_eq!(route.receivers["slack"], "shared/default");
     assert_eq!(route.group_wait, Duration::from_secs(7));
     assert_eq!(route.group_interval, Duration::from_secs(120));
@@ -229,7 +226,7 @@ time_intervals:
     );
     assert_eq!(
         route.group_key(&group_labels),
-        r#"team/test/{}/{labels.team == "db"}:{alertname="Down", cluster="a"}"#
+        r#"team/test/scheduled:{alertname="Down", cluster="a"}"#
     );
 }
 
@@ -257,21 +254,18 @@ route:
     assert_eq!(&group_labels, all.as_map());
     assert_eq!(
         routes[0].group_key(&group_labels),
-        r#"shared/{}:{a="quote\"\nline\\", z="last"}"#
+        r#"shared/fallback:{a="quote\"\nline\\", z="last"}"#
     );
 
     let ungrouped = labels(&[("ungrouped", "yes")]);
     let routes = router.find(&ungrouped);
     let group_labels = routes[0].group_labels(&ungrouped);
     assert!(group_labels.is_empty());
-    assert_eq!(
-        routes[0].group_key(&group_labels),
-        "team/test/{}/{has(labels.ungrouped)}:{}"
-    );
+    assert_eq!(routes[0].group_key(&group_labels), "team/test/ungrouped:{}");
 }
 
 #[test]
-fn delimiters_in_labels_and_selector_comments_cannot_merge_groups() {
+fn delimiters_in_labels_and_node_names_cannot_merge_groups() {
     let router = parse(
         r#"
 route:
@@ -282,21 +276,21 @@ route:
         r#"route:
   name: root
   routes:
-    - name: parent
-      selector: 'true // parent'
-      receivers: {slack: shared/default}
+    - name: 'node:{'
+      selector: 'true'
       continue: true
-      routes: [{name: child, selector: 'true'}]
-    - name: sibling
-      selector: 'true // parent}/{true'
-      receivers: {slack: shared/second}
+    - name: 'node:%7B'
+      selector: 'true'
 "#,
     );
     let first = labels(&[("a", "b"), ("c", "d")]);
     let second = labels(&[(r#"a="b", c"#, "d")]);
     let routes = router.find(&first);
     assert_eq!(routes.len(), 2);
-    assert_ne!(routes[0].id, routes[1].id);
+    assert_eq!(
+        route_ids(&routes),
+        ["team/test/node:%7B", "team/test/node:%257B"]
+    );
     assert_ne!(
         routes[0].group_key(first.as_map()),
         routes[0].group_key(second.as_map())
@@ -314,11 +308,11 @@ fn nested_and_repeated_routes_have_distinct_group_keys() {
         .unwrap(),
     );
     for (team, expected, id) in [
-        ("other", &["shared/fallback"][..], "shared/{}"),
+        ("other", &["shared/fallback"][..], "shared/fallback"),
         (
             "db",
             &["data/primary", "data/audit"][..],
-            r#"team/data/{}/{labels.team == "db"}"#,
+            "team/data/database",
         ),
     ] {
         let ls = labels(&[("alertname", "Down"), ("team", team)]);
@@ -349,21 +343,10 @@ fn nested_and_repeated_routes_have_distinct_group_keys() {
     assert_eq!(
         keys,
         [
-            r#"team/data/{}/{labels.team == "db"}/{labels.severity == "critical"}:{alertname="Down"}"#,
-            r#"team/data/{}/{labels.team == "db"}#2:{alertname="Down"}"#
+            r#"team/data/critical:{alertname="Down"}"#,
+            r#"team/data/audit:{alertname="Down"}"#
         ]
     );
-}
-
-#[test]
-fn team_root_key_depends_only_on_its_own_name() {
-    let db = config::TeamId::parse("db").unwrap();
-    for sibling in ["audit", "storage"] {
-        let other = config::TeamId::parse(sibling).unwrap();
-        assert_ne!(Route::root_id(Some(&db)), Route::root_id(Some(&other)));
-        assert_eq!(Route::root_id(Some(&db)), "team/db/{}");
-    }
-    assert_eq!(Route::root_id(None), "shared/{}");
 }
 
 #[test]
@@ -440,10 +423,7 @@ fn every_team_gets_an_independent_tree_and_one_global_fallback() {
     .unwrap();
     let (log, _guard) = capture_logs();
     let routes = load().find(&labels(&[("port", "bad")]));
-    assert!(
-        log.text()
-            .contains("team/payments/{}/{int(labels.port) > 80}")
-    );
+    assert!(log.text().contains("team/payments/main"));
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].receivers["slack"], "shared/incident-log");
     assert_eq!(routes[0].mute_time_intervals.len(), 1);

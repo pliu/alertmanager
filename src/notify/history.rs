@@ -3,7 +3,7 @@ use super::{DecideInput, Decision, FlushAlerts, decide};
 use crate::{
     alerts::Fingerprint,
     dispatch::Flush,
-    store::{NotificationEntry, NotificationKey, next_updated_at},
+    store::{NotificationEntry, next_updated_at},
     time::{checked_add_rfc3339, rfc3339_millis},
 };
 use chrono::{DateTime, Utc};
@@ -168,7 +168,7 @@ impl Update {
 
     pub fn entry(
         mut self,
-        key: NotificationKey,
+        group_key: String,
         old: Option<&NotificationEntry>,
         now: DateTime<Utc>,
         flush_now: DateTime<Utc>,
@@ -190,7 +190,7 @@ impl Update {
             }
         }
         NotificationEntry {
-            key,
+            group_key,
             firing: self.firing,
             muted: self.muted,
             unseen_until_ms: self.unseen_until_ms,

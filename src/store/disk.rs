@@ -11,11 +11,11 @@ use redb::{
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use super::{NotificationEntry, NotificationKey, Silence, State, StoreError};
+use super::{NotificationEntry, Silence, State, StoreError};
 
 use crate::notification::Notification;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("outbox");
 pub(super) const META: TableDefinition<&str, u32> = TableDefinition::new("meta");
 pub(super) const SILENCES: TableDefinition<&str, &[u8]> = TableDefinition::new("silences");
@@ -211,7 +211,7 @@ fn load(database: &Database) -> Result<State, StoreError> {
         .map_err(read_error)?
         .ok_or_else(|| corrupt("missing state format version"))?
         .value();
-    if version != 1 && version != VERSION {
+    if version != VERSION {
         return Err(StoreError::UnsupportedVersion(version));
     }
 
@@ -230,32 +230,19 @@ fn load(database: &Database) -> Result<State, StoreError> {
     for entry in notifications.iter().map_err(read_error)? {
         let (key, value) = entry.map_err(read_error)?;
         let record: NotificationEntry = decode(value.value(), "notifications")?;
-        if key.value() != notification_key(&record.key)? {
+        if key.value() != record.group_key {
             return Err(corrupt("notification key does not match its table key"));
         }
         state
             .notifications
-            .insert(record.key.clone(), Arc::new(record));
+            .insert(record.group_key.clone(), Arc::new(record));
     }
-    if version == 1 {
-        // Upgrade only after validating the whole old store. A v1 binary
-        // must refuse to run against a database with pending events.
-        let write = begin_write(database)?;
-        write.open_table(OUTBOX).map_err(io_error)?;
-        write
-            .open_table(META)
-            .map_err(io_error)?
-            .insert("version", VERSION)
-            .map_err(io_error)?;
-        write.commit().map_err(io_error)?;
-    } else {
-        let events = tx.open_table(OUTBOX).map_err(read_error)?;
-        for row in events.iter().map_err(read_error)? {
-            let (sequence, value) = row.map_err(read_error)?;
-            state
-                .outbox
-                .push(sequence.value(), decode(value.value(), "outbox")?, false);
-        }
+    let events = tx.open_table(OUTBOX).map_err(read_error)?;
+    for row in events.iter().map_err(read_error)? {
+        let (sequence, value) = row.map_err(read_error)?;
+        state
+            .outbox
+            .push(sequence.value(), decode(value.value(), "outbox")?, false);
     }
     Ok(state)
 }
@@ -280,10 +267,6 @@ pub(super) fn read_events(
     .collect()
 }
 
-fn notification_key(key: &NotificationKey) -> Result<String, StoreError> {
-    serde_json::to_string(&[&key.group_key, &key.receiver, &key.integration]).map_err(corrupt)
-}
-
 pub(super) fn write_silence(database: &Database, silence: &Silence) -> Result<(), StoreError> {
     let json = super::encode(silence)?;
     let tx = begin_write(database)?;
@@ -302,10 +285,9 @@ pub(super) fn write<'a>(
 ) -> Result<(), StoreError> {
     let tx = begin_write(database)?;
     for (record, json) in writes {
-        let key = notification_key(&record.key)?;
         tx.open_table(NOTIFICATIONS)
             .map_err(io_error)?
-            .insert(key.as_str(), json.as_slice())
+            .insert(record.group_key.as_str(), json.as_slice())
             .map_err(io_error)?;
     }
     if !pending.is_empty() || acknowledged.len() > 0 {
@@ -330,7 +312,7 @@ pub(super) fn write<'a>(
 pub(super) fn delete(
     database: &Database,
     silences: &[Uuid],
-    notifications: &[NotificationKey],
+    notifications: &[String],
 ) -> Result<(), StoreError> {
     let tx = begin_write(database)?;
     if !silences.is_empty() {
@@ -342,9 +324,7 @@ pub(super) fn delete(
     if !notifications.is_empty() {
         let mut table = tx.open_table(NOTIFICATIONS).map_err(io_error)?;
         for key in notifications {
-            table
-                .remove(notification_key(key)?.as_str())
-                .map_err(io_error)?;
+            table.remove(key.as_str()).map_err(io_error)?;
         }
     }
     tx.commit().map_err(io_error)

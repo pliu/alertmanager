@@ -113,7 +113,7 @@ Introduce a small, transport-independent event interface. Emit structured JSON t
 
 A fingerprint identifies labels across refreshes. Revisions are local to a process. One revision can reach multiple teams and a flush can combine many requests. Use trace spans for ingestion, planning, publication, flush and delivery attempts. Link a flush to contributing requests using IDs or span links. Close the ingestion span when the request completes. Preserve explicit event links even when traces are sampled.
 
-Default to identifiers and bounded reasons. A raw group key can include selectors and label values. Use a consistent digest for correlation when those values are sensitive. Exclude credentials, destination URLs, annotations and full payloads by default. Configure retention, access and sampling per deployment. Show dropped events or sampling gaps in any history view.
+Default to identifiers and bounded reasons. A raw group key includes a node name and may include sensitive label values. Use a consistent digest for correlation when those values are sensitive. Exclude credentials, destination URLs, annotations and full payloads by default. Configure retention, access and sampling per deployment. Show dropped events or sampling gaps in any history view.
 
 ### 3. Verify delivery from outside the process
 

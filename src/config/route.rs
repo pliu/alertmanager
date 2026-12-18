@@ -61,20 +61,13 @@ pub struct RouteConfig {
 }
 
 impl RouteConfig {
-    pub fn root_id(team: Option<&TeamId>) -> String {
-        match team {
-            Some(team) => format!("team/{team}/{{}}"),
-            None => super::Scope::Shared.qualify("{}"),
-        }
-    }
-
     pub(crate) fn into_fallback(mut self) -> Arc<Self> {
-        self.assign_ids(Self::root_id(None), None);
+        self.assign_ids(None);
         Arc::new(self)
     }
 
     pub(crate) fn into_team(mut self, team: &TeamId) -> Arc<TeamRoot> {
-        self.assign_ids(Self::root_id(Some(team)), Some(team));
+        self.assign_ids(Some(team));
         Arc::new(TeamRoot {
             name: self.name,
             options: self.options,
@@ -82,21 +75,16 @@ impl RouteConfig {
         })
     }
 
-    fn assign_ids(&mut self, id: String, team: Option<&TeamId>) {
+    fn assign_ids(&mut self, team: Option<&TeamId>) {
         self.team = team.cloned();
-        self.id = id;
-        let mut siblings = BTreeMap::new();
+        // Reserve the opening brace for the group label delimiter.
+        let name = self.name.replace('%', "%25").replace('{', "%7B");
+        self.id = match team {
+            Some(team) => format!("team/{team}/{name}"),
+            None => super::Scope::Shared.qualify(&name),
+        };
         for child in &mut self.routes {
-            let source = child.selector.as_ref().map_or("", Selector::source);
-            // A literal closing brace must never terminate a path component.
-            let escaped = source.replace('%', "%25").replace('}', "%7D");
-            let mut child_id = format!("{}/{{{escaped}}}", self.id);
-            let count = siblings.entry(escaped).or_insert(0);
-            *count += 1;
-            if *count > 1 {
-                child_id.push_str(&format!("#{count}"));
-            }
-            Arc::make_mut(child).assign_ids(child_id, team);
+            Arc::make_mut(child).assign_ids(team);
         }
     }
 

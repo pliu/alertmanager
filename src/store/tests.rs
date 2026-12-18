@@ -28,11 +28,7 @@ fn notification(group_key: &str, notified_at: DateTime<Utc>) -> NotificationEntr
     NotificationEntry {
         muted: Default::default(),
         unseen_until_ms: Default::default(),
-        key: NotificationKey {
-            group_key: group_key.into(),
-            receiver: "receiver".into(),
-            integration: "queue/v1".into(),
-        },
+        group_key: group_key.into(),
         firing: BTreeSet::from([Fingerprint(u64::MAX), Fingerprint(1)]),
         notified_at,
         updated_at: NOW,
@@ -111,7 +107,7 @@ async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
         assert_eq!(store.purge(cutoff).await.unwrap(), 3);
         assert_eq!(store.silence_revision(), 5);
         assert_eq!(store.silence(active.id).as_deref(), Some(&active));
-        assert_eq!(store.notification(&entry.key), None);
+        assert_eq!(store.notification(&entry.group_key), None);
         assert!(
             !store
                 .commit_silence(None, first.clone(), cutoff)
@@ -125,7 +121,7 @@ async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
     drop(disk);
     let reopened = Store::open(dir.path()).unwrap();
     assert_eq!(reopened.silences(), expected);
-    assert!(reopened.notification(&entry.key).is_none());
+    assert!(reopened.notification(&entry.group_key).is_none());
 }
 
 #[tokio::test]
@@ -153,7 +149,10 @@ async fn reopens_records_with_the_same_timestamp_precision_and_keys() {
     drop(store);
     let reopened = Store::open(&path).unwrap();
     assert_eq!(reopened.silences(), expected);
-    assert_eq!(reopened.notification(&entry.key).as_deref(), Some(&entry));
+    assert_eq!(
+        reopened.notification(&entry.group_key).as_deref(),
+        Some(&entry)
+    );
     assert!(!reopened.commit_silence(None, record, NOW).await.unwrap());
 }
 
@@ -411,7 +410,10 @@ async fn failed_commit_leaves_cached_value_and_revision_unchanged() {
         drop(store);
         let reopened = Store::open(dir.path()).unwrap();
         assert_eq!(reopened.silences(), expected);
-        assert_eq!(reopened.notification(&entry.key).as_deref(), Some(&entry));
+        assert_eq!(
+            reopened.notification(&entry.group_key).as_deref(),
+            Some(&entry)
+        );
     }
 }
 
@@ -526,8 +528,7 @@ async fn expire_recovers_an_ambiguous_extension_before_checking_the_end_time() {
 }
 
 fn decision() -> (NotificationEntry, Notification) {
-    let mut history = notification("group", NOW);
-    history.key = NotificationKey::for_group("group".into());
+    let history = notification("group", NOW);
     let event = Notification {
         version: 1,
         id: Uuid::new_v4(),
@@ -562,14 +563,17 @@ async fn sync_failure_cannot_split_history_from_its_outbox_event() {
         let events = store.heads(&Default::default(), 10).await.unwrap().0;
         if fail_at == 1 {
             assert!(events.is_empty());
-            assert!(store.notification(&history.key).is_none());
+            assert!(store.notification(&history.group_key).is_none());
             store
                 .commit_notification(None, history.clone(), Some(event.clone()))
                 .await
                 .unwrap();
         } else {
             assert_eq!(*events[0], event);
-            assert_eq!(store.notification(&history.key).as_deref(), Some(&history));
+            assert_eq!(
+                store.notification(&history.group_key).as_deref(),
+                Some(&history)
+            );
         }
         let (mut stale, other) = decision();
         stale.updated_at += TimeDelta::seconds(1);
@@ -613,40 +617,6 @@ async fn an_old_ack_cannot_remove_a_newer_event_even_after_restart() {
 }
 
 #[tokio::test]
-async fn upgrade_v1_keeps_existing_history_and_allows_new_events() {
-    let dir = tempfile::tempdir().unwrap();
-    let original = notification("old", NOW);
-    let store = Store::open(dir.path()).unwrap();
-    store
-        .commit_notification(None, original.clone(), None)
-        .await
-        .unwrap();
-    drop(store);
-    let database = Database::open(dir.path().join("state.redb")).unwrap();
-    let tx = database.begin_write().unwrap();
-    tx.open_table(disk::META)
-        .unwrap()
-        .insert("version", 1)
-        .unwrap();
-    tx.delete_table(redb::TableDefinition::<u64, &[u8]>::new("outbox"))
-        .unwrap();
-    tx.commit().unwrap();
-    drop(database);
-    let store = Store::open(dir.path()).unwrap();
-    assert_eq!(
-        store.notification(&original.key).as_deref(),
-        Some(&original)
-    );
-    let (entry, event) = decision();
-    store
-        .commit_notification(None, entry, Some(event))
-        .await
-        .unwrap();
-    drop(store);
-    assert_eq!(Store::open(dir.path()).unwrap().stats().pending, 1);
-}
-
-#[tokio::test]
 async fn delete_sync_failure_retries_only_the_acknowledged_event() {
     for fail_at in [1, 2] {
         let dir = tempfile::tempdir().unwrap();
@@ -681,7 +651,7 @@ async fn delete_sync_failure_retries_only_the_acknowledged_event() {
 fn decision_for(key: &str) -> (NotificationEntry, Notification) {
     let (mut entry, mut event) = decision();
     event.group_key = key.into();
-    entry.key = NotificationKey::for_group(key.into());
+    entry.group_key = key.into();
     (entry, event)
 }
 
@@ -717,8 +687,11 @@ async fn concurrent_outbox_updates_share_syncs_and_reject_only_stale_decisions()
     );
     assert_eq!(countdown.load(Ordering::Relaxed), 98);
     assert_eq!(store.stats().pending, 3);
-    assert_eq!(store.notification(&next.key).as_deref(), Some(&next));
-    assert_eq!(store.notification(&other.key).as_deref(), Some(&other));
+    assert_eq!(store.notification(&next.group_key).as_deref(), Some(&next));
+    assert_eq!(
+        store.notification(&other.group_key).as_deref(),
+        Some(&other)
+    );
     let heads = store.heads(&Default::default(), 10).await.unwrap().0;
     assert_eq!(
         heads,
@@ -742,7 +715,7 @@ async fn concurrent_outbox_updates_share_syncs_and_reject_only_stale_decisions()
         store.heads(&Default::default(), 10).await.unwrap().0,
         [Arc::new(next_event)]
     );
-    assert_eq!(store.notification(&next.key).as_deref(), Some(&next));
+    assert_eq!(store.notification(&next.group_key).as_deref(), Some(&next));
 }
 
 #[tokio::test]
@@ -775,7 +748,7 @@ async fn ambiguous_mixed_batch_recovers_all_changes_or_none() {
         assert_eq!(heads, [Arc::new(if committed { new } else { old })]);
         for change in [entry, retired] {
             assert_eq!(
-                store.notification(&change.key).as_deref(),
+                store.notification(&change.group_key).as_deref(),
                 committed.then_some(&change)
             );
         }

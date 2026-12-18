@@ -8,7 +8,7 @@ use crate::{
     alerts::{Alert, Fingerprint, test_support::labels},
     config::{self, RouteConfig},
     dispatch::{Flush, Router},
-    store::{NotificationEntry, NotificationKey},
+    store::NotificationEntry,
 };
 
 const URL: &str = "http://alertmanager.internal:9093";
@@ -46,7 +46,7 @@ fn entry(firing: BTreeSet<Fingerprint>, now: DateTime<Utc>) -> NotificationEntry
     NotificationEntry {
         muted: Default::default(),
         unseen_until_ms: Default::default(),
-        key: NotificationKey::for_group(r#"{}:{alertname="Down"}"#.into()),
+        group_key: r#"shared/fallback:{alertname="Down"}"#.into(),
         firing,
         notified_at: now,
         updated_at: now,
@@ -448,7 +448,7 @@ fn a_sibling_publication_does_not_forget_muted_firings() {
     let old = entry(fingerprints(std::slice::from_ref(&a)), at(0));
     let group = flush(vec![a.clone(), b.clone(), hidden.clone()], at(5));
     let update = Update::sent(&group, Some(&old), fingerprints(std::slice::from_ref(&b)));
-    let saved = update.entry(old.key.clone(), Some(&old), at(5), at(5), REPEAT);
+    let saved = update.entry(old.group_key.clone(), Some(&old), at(5), at(5), REPEAT);
     assert!(matches!(
         run(Some(&saved), std::slice::from_ref(&a), &[], &[], 6),
         Decision::Send { .. }
@@ -471,7 +471,7 @@ fn shorter_intervals_preserve_unseen_member_deadline() {
     let update =
         super::history::Update::sent(&partial, Some(&original), fingerprints(&partial.alerts));
     let persisted = update.entry(
-        original.key.clone(),
+        original.group_key.clone(),
         Some(&original),
         at(10),
         at(10),

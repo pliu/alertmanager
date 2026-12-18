@@ -531,17 +531,17 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
             r#"{"shared/fallback":"target"}"#,
             "fallback",
             "{}",
-            "shared/{}:{}",
-            "shared/{}"
+            "shared/fallback:{}",
+            "shared/fallback"
         ]
     );
     assert!(stdout(&routes).contains("Group labels"));
     assert!(stdout(&routes).contains("Group key"));
-    assert!(lines[1].contains(r#"team/data/{}/{labels.team == "db"}#2:{}"#));
+    assert!(lines[1].contains(r#"team/data/audit:{}"#));
     assert_eq!(lines[0].split_whitespace().nth(2), Some("database"));
     assert_eq!(lines[1].split_whitespace().nth(2), Some("audit"));
-    assert!(lines[0].ends_with(r#"{}/{labels.team == "db"}"#));
-    assert!(lines[1].ends_with(r#"{}/{labels.team == "db"}#2"#));
+    assert!(lines[0].ends_with("team/data/database"));
+    assert!(lines[1].ends_with("team/data/audit"));
     check(
         amtool()
             .args(["config", "routes", "test", "--config-file"])
@@ -606,7 +606,7 @@ route:
     // Exercise local formatting before starting any Alertmanager process.
     let table = offline("simple", "443", "critical");
     assert!(stdout(&table).contains(r#"{"cluster":"east"}"#));
-    assert!(stdout(&table).contains(r#"team/db/{}/{int(labels.port) > 80}:{cluster="east"}"#));
+    assert!(stdout(&table).contains(r#"team/db/high:{cluster="east"}"#));
     let errors = offline("simple", "invalid", "warning");
     assert!(stderr(&errors).contains("db/high"));
     assert!(stderr(&errors).contains("ops/high"));

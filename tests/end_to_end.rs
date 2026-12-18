@@ -212,10 +212,16 @@ async fn reports_an_alert_resolved_while_the_server_was_stopped() {
 }
 
 #[tokio::test]
-async fn renaming_a_node_updates_groups_without_repeating_notifications() {
+async fn selector_edits_preserve_history_but_renaming_a_node_starts_a_new_group() {
     let mut server = start().await;
     server.ingest(&[alert("node-1")]).await;
     let sent = expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
+    server.write_team(
+        "test",
+        "route: {name: root, routes: [{name: main, selector: 'has(labels.instance)', receivers: {slack: shared/primary}}]}",
+    );
+    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.expect_quiet().await;
     server.write_team(
         "test",
         "route: {name: root, routes: [{name: renamed, selector: 'true', receivers: {slack: shared/primary}}]}",
@@ -231,8 +237,9 @@ async fn renaming_a_node_updates_groups_without_repeating_notifications() {
     .unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0]["node"], "renamed");
-    assert_eq!(groups[0]["groupKey"], sent.body["groupKey"]);
-    server.expect_quiet().await;
+    assert_ne!(groups[0]["groupKey"], sent.body["groupKey"]);
+    let renamed = expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
+    assert_eq!(groups[0]["groupKey"], renamed.body["groupKey"]);
 }
 
 #[tokio::test]
@@ -374,18 +381,17 @@ async fn accepts_a_prometheus_v2_alert_payload() {
 #[cfg(unix)]
 #[tokio::test]
 async fn nested_routes_and_receivers_deduplicate_after_restart() {
-    use alertmanager::store::{NotificationKey, NotificationLog, Store};
+    use alertmanager::store::{NotificationLog, Store};
     use std::collections::BTreeSet;
     let mut server = Harness::new().await;
     let yaml = include_str!("fixtures/alertmanager.yml");
     server.write_team("data", include_str!("fixtures/teams/data/alertmanager.yml"));
-    let primary =
-        r#"team/data/{}/{labels.team == "db"}/{labels.severity == "critical"}:{alertname="Down"}"#;
-    let audit = r#"team/data/{}/{labels.team == "db"}#2:{alertname="Down"}"#;
+    let primary = r#"team/data/critical:{alertname="Down"}"#;
+    let audit = r#"team/data/audit:{alertname="Down"}"#;
     let expected = [
         ("data/primary", primary),
         ("data/audit", audit),
-        ("shared/fallback", r#"shared/{}:{alertname="Down"}"#),
+        ("shared/fallback", r#"shared/fallback:{alertname="Down"}"#),
     ];
     server.write_config(yaml);
     let alerts = [
@@ -419,10 +425,7 @@ async fn nested_routes_and_receivers_deduplicate_after_restart() {
     {
         let disk = Store::open(&server.data_dir()).unwrap();
         for (_, key) in expected {
-            assert!(
-                disk.notification(&NotificationKey::for_group(key.into()))
-                    .is_some()
-            );
+            assert!(disk.notification(key).is_some());
         }
     }
     server.start().await;

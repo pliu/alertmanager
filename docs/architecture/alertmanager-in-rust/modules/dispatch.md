@@ -81,11 +81,11 @@ Only firing alerts populate the cache. Cleanup removes entries for alerts that l
 
 The key of a group identifies it in the notification log, so it must be the same after a restart.
 
-- Team roots use `team/<id>/{}`. General fallback uses `shared/{}`. A child's ID is its parent's ID, `/`, and its selector text in braces, for example `team/data/{}/{labels.team == "db"}`.
-- If siblings have the same selector text, the second and later ones get `#2`, `#3` and so on at the end.
-- A group key is the route ID, `:` and the group labels in name order, for example `team/data/{}/{labels.team == "db"}:{alertname="Down", cluster="a"}`. Label values use JSON string quoting. Label names outside `[A-Za-z0-9_]+` use the same quoting. Selector text escapes `%` as `%25` and `}` as `%7D` before adding the path delimiters.
+A delivery node’s ID is `team/<team>/<node>` or `shared/<fallback>`. Team roots only provide defaults. Node names escape `%` as `%25` and `{` as `%7B` to keep the start of the label set unambiguous.
 
-Changing a selector's text changes the key, so its current alerts are notified once more. The group labels are the labels named in `group_by` that the alert has, or all its labels for `...`.
+A group key joins that ID and its sorted labels, for example `team/data/database:{alertname="Down", cluster="a"}`. Only present labels from `group_by` contribute, or all labels for `...`. Values use JSON string quoting, as do label names outside `[A-Za-z0-9_]+`.
+
+Selector edits, sibling order and nesting leave keys unchanged for the same node and grouping labels. Renaming a node gives it a different key. A previously unused name starts with fresh history, so matching alerts can fire again.
 
 ### Groups
 

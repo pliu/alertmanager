@@ -4,7 +4,7 @@ Alertmanager publishes one event per due group. It copies the matching node’s 
 
 ## Decision
 
-At flush time the notifier evaluates time intervals, silences and inhibition. It compares the remaining alerts with the latest locally committed firing set for the `groupKey` in the `queue/v1` namespace. This namespace isolates queue history from old webhook records.
+At flush time the notifier evaluates time intervals, silences and inhibition. It compares the remaining alerts with the latest locally committed firing set for the `groupKey`.
 
 - Publish when an eligible firing fingerprint is new, a previously committed member resolves, or an unchanged firing set reaches `repeat_interval`. Every publication includes all currently eligible firing members and only the eligible resolutions for members whose firing was committed for this group.
 - Skip empty and unchanged sets between repeats. A muted resolution retires the firing fingerprint without publishing it or resetting the last notification time.

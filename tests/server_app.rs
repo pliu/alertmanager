@@ -6,8 +6,8 @@ use alertmanager::alerts::{Alert, LabelSet};
 use alertmanager::config;
 use alertmanager::queue::{Notification, NotificationQueue, PublishError};
 use alertmanager::store::{
-    NotificationEntry, NotificationKey, NotificationLog, Outbox, Silence, SilenceStore, StateStore,
-    Store, StoreError,
+    NotificationEntry, NotificationLog, Outbox, Silence, SilenceStore, StateStore, Store,
+    StoreError,
 };
 use alertmanager::time::{SystemClock, TokioClock};
 use alertmanager::{pipeline::App, server};
@@ -88,7 +88,7 @@ impl NotificationLog for GatedStore {
     async fn settle_notifications(&self) -> Result<(), StoreError> {
         self.store.settle_notifications().await
     }
-    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
+    fn notification(&self, key: &str) -> Option<Arc<NotificationEntry>> {
         self.store.notification(key)
     }
     async fn commit_notification(
@@ -225,8 +225,8 @@ fn firing_alert(name: &str) -> Alert {
     }
 }
 
-fn history_key(group: &Value) -> NotificationKey {
-    NotificationKey::for_group(group["groupKey"].as_str().unwrap().into())
+fn history_key(group: &Value) -> &str {
+    group["groupKey"].as_str().unwrap()
 }
 
 #[tokio::test]
@@ -282,7 +282,7 @@ async fn reload_keeps_pending_resolved_notification() {
     assert_eq!(body["receivers"]["slack"], "shared/db");
     assert_eq!(body["externalURL"], EXTERNAL_URL);
     assert_eq!(body["alerts"][0]["labels"]["alertname"], "DatabaseDown");
-    assert!(server.records.notification(&history_key(&body)).is_some());
+    assert!(server.records.notification(history_key(&body)).is_some());
 
     alert.ends_at = Utc::now() - TimeDelta::seconds(1);
     server.app.ingest(vec![alert]).await.unwrap();
@@ -445,7 +445,7 @@ async fn ingestion_during_drain_merges_into_replacement_groups() {
     .unwrap();
     write_team(
         &server.config_file,
-        &DATA.replace("name: main", "name: replacement"),
+        &DATA.replace("shared/db", "replacement"),
     );
     let app = server.app.clone();
     let reload = tokio::spawn(async move { app.reload().await });
@@ -481,7 +481,7 @@ async fn ingestion_during_drain_merges_into_replacement_groups() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(preview[0]["groups"][0]["node"], "replacement");
+    assert_eq!(preview[0]["groups"][0]["receivers"]["slack"], "replacement");
     let mut extra = input("B", "extra");
     extra["labels"]["instance"] = "another".into();
     // Two distinct fingerprints fit directly in the same replacement group.
@@ -543,7 +543,7 @@ async fn ingestion_during_drain_merges_into_replacement_groups() {
     server.app.shutdown().await;
     assert!(server.deliveries.try_recv().is_err());
     for group in &groups {
-        assert!(server.records.notification(&history_key(group)).is_some());
+        assert!(server.records.notification(history_key(group)).is_some());
     }
 }
 
@@ -623,7 +623,7 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
     let record = NotificationEntry {
         muted: Default::default(),
         unseen_until_ms: Default::default(),
-        key: NotificationKey::for_group("group".into()),
+        group_key: "group".into(),
         firing: Default::default(),
         notified_at: now,
         updated_at: now,
@@ -660,10 +660,10 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
 
     sleep(Duration::from_secs(61)).await;
     assert!(app.alerts().get(fingerprint).is_none());
-    assert!(store.notification(&record.key).is_some());
+    assert!(store.notification(&record.group_key).is_some());
 
     sleep(Duration::from_secs(14 * 60)).await;
-    assert!(store.notification(&record.key).is_none());
+    assert!(store.notification(&record.group_key).is_none());
     app.shutdown().await;
 }
 
@@ -771,7 +771,7 @@ async fn editing_a_fallback_receiver_does_not_republish_existing_groups() {
     .unwrap();
     server.app.reload().await.unwrap();
     server.app.shutdown().await;
-    assert!(server.records.notification(&history_key(&body)).is_some());
+    assert!(server.records.notification(history_key(&body)).is_some());
     assert!(server.deliveries.try_recv().is_err());
 }
 
@@ -887,7 +887,7 @@ route:
     );
     assert!(recorder.deliveries.try_recv().is_err());
     for group in predicted {
-        assert!(recorder.records.notification(&history_key(group)).is_none());
+        assert!(recorder.records.notification(history_key(group)).is_none());
     }
     let mut a = firing_alert("A");
     app.ingest(vec![a.clone()]).await.unwrap();
@@ -923,7 +923,7 @@ route:
     }
     app.shutdown().await;
     for group in predicted {
-        let entry = recorder.records.notification(&history_key(group)).unwrap();
+        let entry = recorder.records.notification(history_key(group)).unwrap();
         assert!(entry.firing.is_empty());
     }
     assert!(recorder.deliveries.try_recv().is_err());
@@ -1125,9 +1125,7 @@ async fn longer_intervals_renew_history_without_an_extra_publication() {
     sleep(Duration::from_secs(2)).await;
     assert_eq!(app.active_pipeline().await.group_count(), 1);
     assert!(events.try_recv().is_err());
-    let entry = store
-        .notification(&NotificationKey::for_group(event.group_key.clone()))
-        .unwrap();
+    let entry = store.notification(&event.group_key).unwrap();
     assert!(entry.notified_at <= now);
     assert!(entry.expires_at > now + TimeDelta::seconds(10));
     a.ends_at = app.now();

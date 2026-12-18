@@ -58,34 +58,16 @@ impl Silence {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct NotificationKey {
-    pub group_key: String,
-    // Keep the legacy disk key readable so old entries can expire normally.
-    receiver: String,
-    integration: String,
-}
-
-impl NotificationKey {
-    pub fn for_group(group_key: String) -> Self {
-        Self {
-            group_key,
-            receiver: String::new(),
-            integration: "queue/v1".into(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationEntry {
-    pub key: NotificationKey,
+    pub group_key: String,
     /// Firing alerts committed to the outbox.
     pub firing: BTreeSet<Fingerprint>,
     /// Known firing members omitted from the last event due to suppression.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub muted: BTreeSet<Fingerprint>,
     /// Per-member expiry overrides when a partial replay spans two retention
-    /// windows. The disk field retains its original name for compatibility.
+    /// windows.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
     /// Decision time of the last committed event.
@@ -160,7 +142,7 @@ pub trait NotificationLog: Send + Sync {
         entry: NotificationEntry,
         event: Option<Notification>,
     ) -> Result<(), StoreError>;
-    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>>;
+    fn notification(&self, key: &str) -> Option<Arc<NotificationEntry>>;
 }
 
 #[async_trait]
@@ -279,7 +261,7 @@ impl NotificationLog for Store {
     ) -> Result<(), StoreError> {
         if event
             .as_ref()
-            .is_some_and(|event| entry.key != NotificationKey::for_group(event.group_key.clone()))
+            .is_some_and(|event| entry.group_key != event.group_key)
         {
             return Err(StoreError::Corrupt(
                 "notification group does not match history".into(),
@@ -294,7 +276,7 @@ impl NotificationLog for Store {
             .await
     }
 
-    fn notification(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
+    fn notification(&self, key: &str) -> Option<Arc<NotificationEntry>> {
         self.inner
             .state
             .read()
@@ -322,7 +304,7 @@ impl StateStore for Store {
 struct State {
     outbox: outbox::Index,
     silences: BTreeMap<Uuid, Arc<Silence>>,
-    notifications: BTreeMap<NotificationKey, Arc<NotificationEntry>>,
+    notifications: BTreeMap<String, Arc<NotificationEntry>>,
     silence_revision: u64,
 }
 

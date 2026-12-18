@@ -300,6 +300,7 @@ async fn stop_cancels_an_overdue_flush_at_the_shared_grace_deadline() {
 async fn routes_an_alert_to_two_groups_and_deduplicates_the_latest_revision_at_stop() {
     let mut root = route(10, 20);
     let first = RouteConfig {
+        name: "by-name".into(),
         selector: Some(Selector::compile("true").unwrap()),
         continue_matching: true,
         options: crate::config::RouteOptions {
@@ -309,6 +310,7 @@ async fn routes_an_alert_to_two_groups_and_deduplicates_the_latest_revision_at_s
         ..route(10, 20)
     };
     let second = RouteConfig {
+        name: "all".into(),
         selector: Some(Selector::compile("true").unwrap()),
         ..route(10, 20)
     };
@@ -320,9 +322,9 @@ async fn routes_an_alert_to_two_groups_and_deduplicates_the_latest_revision_at_s
 
     let groups = dispatcher.groups();
     assert_eq!(groups.len(), 2);
-    assert_eq!(groups[0].key, "shared/{}/{true}#2:{}");
+    assert_eq!(groups[0].key, "shared/all:{}");
     assert!(groups[0].labels.is_empty());
-    assert_eq!(groups[1].key, r#"shared/{}/{true}:{alertname="both"}"#);
+    assert_eq!(groups[1].key, r#"shared/by-name:{alertname="both"}"#);
     assert_eq!(groups[1].labels["alertname"], "both");
     for group in groups {
         assert_eq!(group.alerts.len(), 1);

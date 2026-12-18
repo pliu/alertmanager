@@ -48,7 +48,7 @@ Every deployment requires a general file with `teams_dir` and at least one team.
 
 Team roots supply timing and grouping defaults only. Declare `receivers` on individual branches or on the general fallback. A team root with a `receivers` field fails validation.
 
-Give every route a `name`, including the general fallback and each team root. Names must be unique within a tree. Different teams can reuse a name. Avoid slashes, control characters and surrounding whitespace. Renaming a node preserves its group keys and notification history.
+Give every route a `name`, including the general fallback and each team root. Names must be unique within a tree. Different teams can reuse a name. Avoid slashes, control characters and surrounding whitespace. A group is identified by its team, node name and grouping labels. Editing a selector or moving a node within its team preserves history for matching groups. Renaming a delivery node changes its keys and can repeat firing notifications.
 
 Use the **Team** selector in the UI to filter alert groups and configuration. The selection stays in the URL when you switch between Alerts and Status. Choose **General fallback** for unmatched groups and general settings.
 
@@ -117,8 +117,8 @@ A preview uses the configuration currently receiving alerts. It creates no alert
 - HTTP 200 from `POST /api/v2/alerts` confirms acceptance in memory. A crash can lose alerts before the outbox commit, including those received during reload. Follow the [Alertmanager client guidance](https://github.com/prometheus/alertmanager/blob/main/docs/alerts_api.md#expectations-from-clients) by refreshing firing alerts regularly and resending resolutions for up to five minutes.
 - See the [metrics guide](docs/architecture/alertmanager-in-rust/observability.md#current-signals) for rejected batches, group sizes, flush outcomes, queue retries and reload timing. [Update existing dashboards](docs/architecture/alertmanager-in-rust/observability.md#updating-dashboards) for the removed queue integration label and the new failure counter.
 - Pending entries never expire. Monitor `alertmanager_outbox_pending`, `alertmanager_outbox_oldest_age_seconds`, `alertmanager_group_flushes_total{outcome="failed"}` and free disk space. A full disk can prevent new commits. Protect the data directory because it now holds complete notification payloads.
-- Back up `state.redb` before upgrading. The first open upgrades format 1 to 2. Older binaries cannot read format 2. Restoring an earlier backup can lose newer events or replay older events.
-- Publication history is per `groupKey` in the `queue/v1` namespace. Editing the map leaves the timer and history intact. The next scheduled publication uses the new map, even if it is a resolution. Previously accepted events keep their original map. Upgrading from direct webhooks can generate a new firing notification for an active group. Resolutions qualify only for firings previously committed to the outbox. Removing and reusing a route can resume deduplication until history expires.
+- The server requires `state.redb` format 3. It rejects other versions without migrating or replacing them. A new data directory starts with no silences, queued events or notification history. Active alerts may notify again and resolutions for earlier firings may be skipped.
+- Publication history is per `groupKey`. Editing the map leaves the timer and history intact. The next scheduled publication uses the new map, even if it is a resolution. Previously accepted events keep their original map. Resolutions qualify only for firings previously committed to the outbox. Removing and reusing a route can resume deduplication until history expires.
 
 ## Verification
 

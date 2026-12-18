@@ -9,7 +9,7 @@ use crate::{
     dispatch::{Flush, FlushError, Flusher},
     notification::Notification,
     silences::Silences,
-    store::{NotificationKey, NotificationLog},
+    store::NotificationLog,
     suppression::Evaluation,
     time::Clock,
 };
@@ -100,8 +100,7 @@ impl Notifier {
         } else {
             "skipped"
         };
-        let key = NotificationKey::for_group(flush.group_key.clone());
-        let mut entry = self.store.notification(&key);
+        let mut entry = self.store.notification(&flush.group_key);
         let mut action = history::transition(flush, &alerts, entry.as_deref());
         // Writes compare history during commit. A skip needs its own check:
         // a cancelled flush may still be committing a firing or resolution.
@@ -110,7 +109,7 @@ impl Notifier {
                 .settle_notifications()
                 .await
                 .map_err(|err| format!("notification recovery failed: {err}"))?;
-            let settled = self.store.notification(&key);
+            let settled = self.store.notification(&flush.group_key);
             if matches!((&entry, &settled), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) {
                 return Ok(skipped);
             }
@@ -135,7 +134,7 @@ impl Notifier {
             ),
         };
         let next = update.entry(
-            key,
+            flush.group_key.clone(),
             entry.as_deref(),
             self.clock.now(),
             flush.now,

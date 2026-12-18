@@ -6,7 +6,7 @@ use std::time::Duration;
 use alertmanager::alerts::LabelSet;
 use alertmanager::pipeline::App;
 use alertmanager::silences::SilenceInput;
-use alertmanager::store::{NotificationKey, NotificationLog, Store};
+use alertmanager::store::{NotificationLog, Store};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
@@ -96,8 +96,8 @@ route:
     assert!(app.alerts().fingerprints().is_empty());
     assert_eq!(app.active_pipeline().await.group_count(), 0);
     for group in predicted {
-        let key = NotificationKey::for_group(group["groupKey"].as_str().unwrap().into());
-        assert!(records.notification(&key).is_none());
+        let key = group["groupKey"].as_str().unwrap();
+        assert!(records.notification(key).is_none());
     }
 
     empty_ok(post(&router, input.to_string()).await).await;
@@ -156,7 +156,7 @@ async fn dry_run_reports_selector_errors_and_fallback_without_changing_metrics()
     assert_eq!(
         preview["groups"],
         json!([{
-            "node":"fallback","groupKey":r#"shared/{}:{alertname="Down"}"#,
+            "node":"fallback","groupKey":r#"shared/fallback:{alertname="Down"}"#,
             "labels":{"alertname":"Down"},"receivers":{"shared/db":"target"}
         }])
     );
@@ -276,13 +276,8 @@ fn alert(labels: Value, receivers: Value) -> Value {
     })
 }
 
-fn group(labels: Value, receiver: &str, alerts: Vec<Value>) -> Value {
+fn group(node: &str, labels: Value, receiver: &str, alerts: Vec<Value>) -> Value {
     let (name, value) = labels.as_object().unwrap().iter().next().unwrap();
-    let (route, node) = match name.as_str() {
-        "alertname" => ("{}/{true}#2", "db"),
-        "bucket" if value == "timed" => (r#"{}/{labels.alertname == "Timed"}"#, "timed"),
-        _ => ("{}", "fallback"),
-    };
     let mut group = json!({
         "node": node,
         "labels": labels,
@@ -290,13 +285,13 @@ fn group(labels: Value, receiver: &str, alerts: Vec<Value>) -> Value {
         "routeLabels": {},
         "alerts": sorted(alerts),
     });
-    let prefix = if route == "{}" {
+    let prefix = if node == "fallback" {
         "shared"
     } else {
         group["team"] = json!("data");
         "team/data"
     };
-    group["groupKey"] = json!(format!("{prefix}/{route}:{{{name}={value}}}"));
+    group["groupKey"] = json!(format!("{prefix}/{node}:{{{name}={value}}}"));
     group
 }
 
@@ -378,16 +373,11 @@ route:
     }
     let expected_groups = |labels, alerts: Vec<Value>| {
         [
-            ("shared/db", "#2", "db"),
-            ("shared/web", "#3", "web-copy"),
-            ("shared/web", "", "web"),
+            ("shared/db", "db"),
+            ("shared/web", "web-copy"),
+            ("shared/web", "web"),
         ]
-        .map(|(receiver, suffix, node)| {
-            let mut result = group(json!({"alertname": labels}), receiver, alerts.clone());
-            result["node"] = json!(node);
-            result["groupKey"] = json!(result["groupKey"].as_str().unwrap().replace("#2", suffix));
-            result
-        })
+        .map(|(receiver, node)| group(node, json!({"alertname": labels}), receiver, alerts.clone()))
     };
     assert_eq!(
         get(&router, GROUPS, &[], StatusCode::OK).await,
@@ -410,7 +400,12 @@ route:
     );
     assert_eq!(
         get(&router, GROUPS, &params, StatusCode::OK).await,
-        json!([group(json!({"alertname":"Down"}), "shared/db", vec![first])])
+        json!([group(
+            "db",
+            json!({"alertname":"Down"}),
+            "shared/db",
+            vec![first]
+        )])
     );
     let runtime_failure = [("filter", "int(labels.node) > 0")];
     for path in [ALERTS, GROUPS] {
@@ -790,16 +785,18 @@ route:
     muted["status"]["state"] = json!("suppressed");
     muted["status"]["mutedBy"] = json!(["maintenance"]);
     let isolated = group(
+        "fallback",
         json!({"bucket":"isolated"}),
         "shared/db",
         vec![silenced.clone()],
     );
     let mixed = group(
+        "fallback",
         json!({"bucket":"mixed"}),
         "shared/db",
         vec![source.clone(), inhibited.clone(), plain.clone()],
     );
-    let timed_group = group(json!({"bucket":"timed"}), "shared/db", vec![muted]);
+    let timed_group = group("timed", json!({"bucket":"timed"}), "shared/db", vec![muted]);
     assert_eq!(
         get(&router, GROUPS, &[], StatusCode::OK).await,
         json!([isolated, mixed, timed_group])
@@ -811,6 +808,7 @@ route:
             vec![
                 isolated.clone(),
                 group(
+                    "fallback",
                     json!({"bucket":"mixed"}),
                     "shared/db",
                     vec![inhibited.clone()],
@@ -833,7 +831,12 @@ route:
             vec![source.clone(), silenced.clone(), timed, plain.clone()],
             vec![
                 isolated,
-                group(json!({"bucket":"mixed"}), "shared/db", vec![source, plain]),
+                group(
+                    "fallback",
+                    json!({"bucket":"mixed"}),
+                    "shared/db",
+                    vec![source, plain],
+                ),
                 timed_group,
             ],
         ),
