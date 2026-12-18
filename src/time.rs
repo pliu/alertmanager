@@ -174,12 +174,19 @@ pub mod rfc3339_millis {
     where
         D: Deserializer<'de>,
     {
+        deserialize_exact(deserializer).map(truncate_to_millis)
+    }
+
+    pub(crate) fn deserialize_exact<'de, D>(deserializer: D) -> Result<DateTime<Utc>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
         let value = String::deserialize(deserializer)?;
         let time = DateTime::parse_from_rfc3339(&value)
             .map_err(de::Error::custom)?
             .to_utc();
         validate_year(&time).map_err(de::Error::custom)?;
-        Ok(truncate_to_millis(time))
+        Ok(time)
     }
 }
 

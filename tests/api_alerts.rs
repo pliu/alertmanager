@@ -177,7 +177,7 @@ async fn dry_run_validates_the_same_alert_array_as_ingestion() {
         json!({"labels":{"alertname":"Down"}}),
         json!([null, {}, {"labels":{"all":""}}, {"labels":{"alertname":1}}]),
         json!([{"labels":{"a":"b"},"startsAt":"invalid"}]),
-        json!([{"labels":{"a":"b"},"startsAt":NOW,"endsAt":"2025-01-01T00:00:00Z"}]),
+        json!([{"labels":{"a":"b"},"startsAt":NOW,"endsAt":"0001-06-01T00:00:00Z"}]),
     ] {
         let error = dry_run(&router, input.clone(), StatusCode::BAD_REQUEST).await;
         let ingest_error = decode(
@@ -490,6 +490,20 @@ async fn applies_every_time_default_with_missing_null_and_go_zero_times() {
         (None, None, now(), default, true),
         (Some(Value::Null), Some(Value::Null), now(), default, true),
         (Some(zero.clone()), Some(zero.clone()), now(), default, true),
+        (
+            Some(json!("0001-01-01T01:00:00+01:00")),
+            None,
+            now(),
+            default,
+            true,
+        ),
+        (
+            Some(json!("0001-01-01T00:00:00.000000001Z")),
+            Some(json!("0001-06-01T00:00:00Z")),
+            "0001-01-01T00:00:00Z".parse().unwrap(),
+            "0001-06-01T00:00:00Z".parse().unwrap(),
+            false,
+        ),
         (
             Some(json!((start).to_rfc3339())),
             Some(zero.clone()),

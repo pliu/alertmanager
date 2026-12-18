@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::StatusCode;
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::value::RawValue;
 
 use crate::alerts::{Alert, LabelSet};
@@ -15,11 +15,28 @@ use crate::time::{checked_add_rfc3339, rfc3339_millis, truncate_to_millis};
 
 use super::error::ApiError;
 use super::query::AlertQuery;
-use super::{Timestamp, read_json_body};
+use super::read_json_body;
 
 use super::model::{AlertRequest, AlertStatus, AlertView, DryRun, GroupMatch, GroupView, Receiver};
 
-impl AlertRequest<Timestamp> {
+// Compare with Go's zero time before rounding an explicit instant to milliseconds.
+#[derive(serde::Deserialize)]
+struct AlertTimestamp(
+    #[serde(deserialize_with = "rfc3339_millis::deserialize_exact")] DateTime<Utc>,
+);
+
+impl AlertTimestamp {
+    fn given(self) -> Option<DateTime<Utc>> {
+        const GO_ZERO: DateTime<Utc> = NaiveDate::from_ymd_opt(1, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        (self.0 != GO_ZERO).then(|| truncate_to_millis(self.0))
+    }
+}
+
+impl AlertRequest<AlertTimestamp> {
     fn parse(raw: &RawValue) -> Result<Self, String> {
         if !raw.get().starts_with('{') {
             return Err("expected an alert object".into());
@@ -30,9 +47,8 @@ impl AlertRequest<Timestamp> {
 
     fn into_alert(mut self, config: &Config, now: DateTime<Utc>) -> Result<Alert, String> {
         let labels = LabelSet::new(self.labels).map_err(|error| error.to_string())?;
-        let given = |t: Timestamp| (t.0.year() != 1).then_some(t.0);
-        let start = self.starts_at.and_then(given);
-        let end = self.ends_at.and_then(given);
+        let start = self.starts_at.and_then(AlertTimestamp::given);
+        let end = self.ends_at.and_then(AlertTimestamp::given);
         let starts_at = start.unwrap_or_else(|| end.map_or(now, |end| now.min(end)));
         let ends_at = match end {
             Some(end) => end,
@@ -58,7 +74,7 @@ impl AlertRequest<Timestamp> {
 
 // Parse before ingestion registration, then validate timestamps using the
 // configuration and reference time pinned for the entire batch.
-struct AlertBatch(Vec<Result<AlertRequest<Timestamp>, String>>);
+struct AlertBatch(Vec<Result<AlertRequest<AlertTimestamp>, String>>);
 
 impl AlertBatch {
     async fn read(request: Request) -> Result<Self, ApiError> {

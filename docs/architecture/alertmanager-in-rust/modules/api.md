@@ -47,7 +47,7 @@ The paths and most of the JSON are those of the original API. The differences ar
 ]
 ```
 
-Only `labels` is required. Unknown fields are ignored. A time that is absent, `null` or in year 1 counts as not given, because Go clients send a zero time.
+Only `labels` is required. Unknown fields are ignored. An absent time, `null` or the exact Go zero instant (`0001-01-01T00:00:00Z`) triggers the defaults below. The server compares UTC instants before truncating to milliseconds. All other times in year 1 are explicit.
 
 | Given | Result |
 |---|---|
