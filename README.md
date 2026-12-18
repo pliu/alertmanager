@@ -46,6 +46,8 @@ Delivery to the queue is **at least once** after the local commit, assuming the 
 
 Every deployment requires a general file with `teams_dir` and at least one team. Operators own the fallback route, timing defaults, limits, inhibition and time intervals. Silences apply across teams. Add `teams/<team>/alertmanager.yml` for each team. See [payments](examples/teams/payments/alertmanager.yml) and [platform](examples/teams/platform/alertmanager.yml).
 
+Team roots supply timing and grouping defaults only. Declare `receivers` on individual branches or on the general fallback. A team root with a `receivers` field fails validation.
+
 Give every route a `name`, including the general fallback and each team root. Names must be unique within a tree. Different teams can reuse a name. Avoid slashes, control characters and surrounding whitespace. Renaming a node preserves its group keys and notification history.
 
 Use the **Team** selector in the UI to filter alert groups and configuration. The selection stays in the URL when you switch between Alerts and Status. Choose **General fallback** for unmatched groups and general settings.

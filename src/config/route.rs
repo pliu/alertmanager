@@ -246,7 +246,8 @@ impl Serialize for RouteConfig {
         #[derive(Serialize)]
         struct View<'a> {
             name: &'a str,
-            receivers: &'a BTreeMap<String, String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            receivers: Option<&'a BTreeMap<String, String>>,
             #[serde(flatten)]
             options: &'a RouteOptions,
             #[serde(flatten)]
@@ -263,7 +264,8 @@ impl Serialize for RouteConfig {
         }
         View {
             name: &self.name,
-            receivers: &self.receivers,
+            receivers: (self.selector.is_some() || self.routes.is_empty())
+                .then_some(&self.receivers),
             options: &self.options,
             routes: &self.routes,
             child: self.selector.as_ref().map(|s| Child {

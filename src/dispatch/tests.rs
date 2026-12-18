@@ -589,3 +589,20 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
     }
     assert_eq!(dispatcher.planner.cached_count(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn changing_the_interval_never_restarts_the_initial_wait() {
+    for (new_interval, expected) in [(5, 5), (60, 20)] {
+        let start = Instant::now();
+        let (old, _, mut sent) = scripted(route(1, 20), []);
+        old.insert(alert("old", 1, -100, 100));
+        sent.recv().await.unwrap();
+        let (held, deadlines) = old.drain(seconds(2)).await;
+        let (new, _, mut sent) = scripted(route(1, new_interval), []);
+        new.stage(new.planner.route(held));
+        new.activate(&deadlines);
+        sent.recv().await.unwrap();
+        assert_eq!(start.elapsed(), seconds(expected));
+        new.stop(Duration::ZERO).await;
+    }
+}

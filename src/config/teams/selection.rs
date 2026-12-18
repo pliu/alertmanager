@@ -20,7 +20,18 @@ fn select(path: &Path, previous: Option<&Config>) -> Result<Config, ConfigError>
     let base = source.base().to_owned();
     let general = source.yaml?;
     let value = yaml::GENERAL.read(&general).map_err(|e| at(path, e))?;
-    let mut config = compile_general(&value).map_err(|e| at(path, e))?;
+    let mut config = compile_general(&value).map_err(|error| {
+        let mut error = at(path, error);
+        // Without valid defaults we can still diagnose independent syntax
+        // and schema errors. Never use a partial base to install a reload.
+        if previous.is_none()
+            && let Some(dir) = value.get("teams_dir").and_then(|d| d.as_str())
+            && !dir.trim().is_empty()
+        {
+            error.problems.extend(check_schemas(path, &base, dir));
+        }
+        error
+    })?;
     let scan = discover(&base, &config.teams_dir).map_err(|e| at(path, e))?;
     let problems = select_teams(&mut config, scan, previous)?;
     config.version = candidate_version(&config, &general);
@@ -33,6 +44,31 @@ fn select(path: &Path, previous: Option<&Config>) -> Result<Config, ConfigError>
     }
     config.report.errors = problems.iter().map(ToString::to_string).collect();
     Ok(config)
+}
+
+fn check_schemas(path: &Path, base: &Path, dir: &str) -> Vec<Problem> {
+    let scan = match discover(base, dir) {
+        Ok(scan) => scan,
+        Err(error) => return at(path, error).problems,
+    };
+    let mut problems = scan.invalid_names;
+    for source in scan.teams.into_values() {
+        let yaml = match source.yaml {
+            Err(error) => {
+                problems.extend(error.problems);
+                continue;
+            }
+            Ok(yaml) => yaml,
+        };
+        let errors = match super::parse_team(&yaml) {
+            Ok((_, check)) => ConfigError {
+                problems: check.problems,
+            },
+            Err(error) => error,
+        };
+        problems.extend(at(&source.path, errors).problems);
+    }
+    problems
 }
 
 // Restoring the exact last-good YAML still changes the active team report.

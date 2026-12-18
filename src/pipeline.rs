@@ -410,9 +410,11 @@ impl PipelineRuntime {
         let _lifecycle = self.lifecycle.lock().await;
         let result = self.try_reload().await;
         if let Err(ReloadError::Invalid(error)) = &result {
+            let mut pipelines = self.pipelines.write().await;
+            let _running = self.ensure_running()?;
             self.resources.metrics.config_load_failed();
             log_config_error("configuration reload failed", error);
-            self.pipelines.write().await.rejected_reload =
+            pipelines.rejected_reload =
                 Some(error.problems.iter().map(ToString::to_string).collect());
         }
         result

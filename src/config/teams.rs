@@ -22,23 +22,36 @@ fn at(path: &Path, mut error: ConfigError) -> ConfigError {
     error
 }
 
-pub(super) fn compile_team(
-    path: &Path,
-    yaml: &str,
-    base: &Config,
-) -> Result<(Team, Vec<String>), ConfigError> {
+fn parse_team(yaml: &str) -> Result<(Value, Validation), ConfigError> {
     let value = yaml::TEAM.read(yaml)?;
     let mut check = Validation {
         problems: yaml::TEAM.check(&value)?,
         warnings: Vec::new(),
     };
     let node = yaml::Node::root(&value);
-    let Some(route) = check.required(&node, "route") else {
+    if let Some(route) = check.required(&node, "route")
+        && route.get("receivers").is_some()
+    {
+        check.problem(
+            route.field("receivers"),
+            "team roots never deliver notifications, put receivers on a branch",
+        );
+    }
+    Ok((value, check))
+}
+
+pub(super) fn compile_team(
+    path: &Path,
+    yaml: &str,
+    base: &Config,
+) -> Result<(Team, Vec<String>), ConfigError> {
+    let (value, mut check) = parse_team(yaml)?;
+    let Some(declaration) = value.get("route") else {
         return Err(ConfigError {
             problems: check.problems,
         });
     };
-    let declaration = value["route"].clone();
+    let route = yaml::Node::route(declaration);
     let root = route::compile_team(
         &route,
         &base.route.options,
@@ -55,7 +68,7 @@ pub(super) fn compile_team(
             root,
             path: path.to_owned(),
             version: Sha256::digest(yaml).into(),
-            declaration,
+            declaration: declaration.clone(),
         },
         check.warnings,
     ))
@@ -130,6 +143,32 @@ route:
         }
         (tmp, path)
     }
+    #[test]
+    fn team_root_receivers_are_invalid_and_independent_errors_are_collected() {
+        let (tmp, path) = example();
+        let root = tmp.path().join("teams");
+        fs::write(
+            root.join("payments/alertmanager.yml"),
+            LOCAL.replace("name: root", "name: root\n  receivers: {slack: ignored}"),
+        )
+        .unwrap();
+        let error = load(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("payments/alertmanager.yml:route.receivers"),
+            "{error}"
+        );
+        fs::write(&path, GENERAL.replace("5s", "invalid")).unwrap();
+        fs::write(root.join("platform/alertmanager.yml"), "route: [").unwrap();
+        let error = load(&path).unwrap_err().to_string();
+        for field in [
+            "route.group_wait",
+            "payments/alertmanager.yml:route.receivers",
+            "platform/alertmanager.yml",
+        ] {
+            assert!(error.contains(field), "{error}");
+        }
+    }
+
     #[test]
     fn repairing_an_unchanged_team_updates_partial_status() {
         let (tmp, path) = example();

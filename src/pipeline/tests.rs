@@ -669,3 +669,29 @@ async fn queued_refresh_preserves_explicit_deadline() {
         1.0
     );
 }
+
+#[tokio::test]
+async fn shutdown_during_invalid_reload_preserves_validation_state() {
+    let (app, router) = common::app_and_router(
+        "route: {name: fallback}",
+        "route: {name: root, routes: [{name: main, selector: 'true'}]}",
+        Arc::new(Store::in_memory()),
+    );
+    fs::write(&app.runtime.config_file, "invalid").unwrap();
+    // Pin the read side so rejection cannot be published until shutdown.
+    let guard = app.runtime.pipelines.read().await;
+    let mut reload = Box::pin(app.runtime.reload());
+    assert!(futures_util::poll!(&mut reload).is_pending());
+    app.begin_shutdown();
+    drop(guard);
+    assert!(matches!(
+        reload.await,
+        Err(super::ReloadError::ShuttingDown)
+    ));
+    assert!(app.config_status().await.1.is_none());
+    assert_eq!(
+        Scrape::get(&router).await.samples["config_last_reload_successful"],
+        1.0
+    );
+    app.shutdown().await;
+}

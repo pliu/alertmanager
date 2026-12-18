@@ -67,7 +67,7 @@ route:
 
 Give each node a `name`, including the general fallback and every team root. Names are unique across all levels of a tree. Different teams may reuse a name. The UI and group API distinguish these with `team/name` or `shared/name` for the fallback. Renaming a node leaves the route ID, group keys and delivery history unchanged.
 
-The team root supplies optional grouping and timing overrides and a nonempty `routes` list. It never produces a group. A team can subscribe to everything with `selector: 'true'` on a branch.
+The team root supplies optional grouping and timing overrides and a nonempty `routes` list. It never produces a group and cannot declare `receivers`. A team can subscribe to everything with `selector: 'true'` on a branch.
 
 Each node owns an independent `receivers` map. Use nonblank string keys and string values. Quote channel names starting with `#`. A child carries only its own entries, even if a parent uses different keys. Omission and `receivers: {}` both yield an empty map. This still counts as a match and still produces a queue event. No top-level receiver declarations are needed.
 

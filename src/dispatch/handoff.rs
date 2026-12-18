@@ -43,12 +43,20 @@ impl Group {
             return false;
         }
         if let Some(d) = saved {
-            if !d.first && d.interval == self.route.group_interval {
-                self.first = false;
-                self.next_flush = d.next;
+            self.first = d.first;
+            self.next_flush = if d.first {
+                self.next_flush.into_iter().chain(d.next).min()
+            } else if d.interval == self.route.group_interval {
+                d.next
             } else {
-                self.next_flush = self.next_flush.into_iter().chain(d.next).min();
-            }
+                // An edit can bring a scheduled check forward, but cannot
+                // restart group_wait or postpone an interrupted flush.
+                Instant::now()
+                    .checked_add(self.route.group_interval)
+                    .into_iter()
+                    .chain(d.next)
+                    .min()
+            };
         }
         if self.first && self.alerts.values().any(|a| self.overdue(a, now)) {
             self.wake.notify_one();
