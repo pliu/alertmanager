@@ -97,7 +97,7 @@ impl DispatchState {
     ) -> FlushResult {
         let key = flush.group_key.clone();
         let notifier = Arc::clone(&self.notifier);
-        let mut task = tokio::spawn(async move { notifier.flush(flush).await });
+        let mut task = tokio::spawn(async move { notifier.flush_until(flush, deadline).await });
         let grace_over = async {
             if let Some(DispatchMode::Stopping { deadline }) = stopping(shutdown).await {
                 wait_until(deadline).await;
@@ -105,16 +105,11 @@ impl DispatchState {
         };
         let result = tokio::select! {
             biased;
-            result = &mut task => Ok(result),
-            _ = grace_over => Err(FlushResult::Interrupted),
-            _ = wait_until(deadline) => Err(FlushResult::Failed),
-        };
-        let result = match result {
-            Ok(result) => result,
-            Err(cancelled) => {
+            result = &mut task => result,
+            _ = grace_over => {
                 task.abort();
                 match task.await {
-                    Err(e) if e.is_cancelled() => return cancelled,
+                    Err(e) if e.is_cancelled() => return FlushResult::Interrupted,
                     result => result,
                 }
             }
@@ -150,7 +145,7 @@ async fn wait_for_initial_wake(wake: Option<Arc<Notify>>) {
     }
 }
 
-async fn wait_until(deadline: Option<Instant>) {
+pub(super) async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         // An elapsed deadline (including group_wait: 0s) is ready now.
         // Registering a timer can round it up to the next millisecond.

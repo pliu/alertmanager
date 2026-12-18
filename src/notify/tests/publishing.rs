@@ -444,3 +444,22 @@ async fn changed_members_retry_against_a_cancelled_commit() {
     second.await.unwrap();
     assert_eq!(store.stats().pending, 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_flush_deadline_is_distinct_from_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let n = notifier(store.clone());
+    let tx = crate::store::tests::pause_disk_writes(&store).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut attempt = n.flush_until(flush(vec![alert("n", -1, 100)], at(0)), Some(deadline));
+    assert!(futures_util::poll!(&mut attempt).is_pending());
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let result = attempt.await;
+    tx.abort().unwrap();
+    store.settle_notifications().await.unwrap();
+    assert!(result.is_err());
+    assert_eq!(n.flushes.count("timeout"), 1);
+    assert_eq!(n.flushes.count("interrupted"), 0);
+    assert_eq!(n.flushes.count("failed"), 0);
+}

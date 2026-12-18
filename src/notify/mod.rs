@@ -164,11 +164,12 @@ impl Notifier {
 
 #[async_trait]
 impl Flusher for Notifier {
-    async fn flush(&self, flush: Flush) -> Result<(), FlushError> {
-        let mut observation = self.flushes.start(flush.alerts.len());
-        let result = self.commit(&flush).await;
-        observation.outcome = result.as_ref().copied().unwrap_or("failed");
-        result.map(|_| ()).map_err(FlushError)
+    fn observe(&self, members: usize) -> Option<crate::metrics::FlushObservation<'_>> {
+        Some(self.flushes.start(members))
+    }
+
+    async fn try_flush(&self, flush: Flush) -> Result<&'static str, FlushError> {
+        self.commit(&flush).await.map_err(FlushError)
     }
 }
 

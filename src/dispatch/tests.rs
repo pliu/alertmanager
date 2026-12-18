@@ -81,7 +81,7 @@ impl Drop for PanicOnDrop {
 
 #[async_trait]
 impl Flusher for ScriptedFlusher {
-    async fn flush(&self, flush: Flush) -> Result<(), FlushError> {
+    async fn try_flush(&self, flush: Flush) -> Result<&'static str, FlushError> {
         assert_eq!(self.active.fetch_add(1, Ordering::SeqCst), 0);
         let _active = ActiveFlush(&self.active);
         self.started.send(flush).unwrap();
@@ -99,7 +99,7 @@ impl Flusher for ScriptedFlusher {
             }
             None => {}
         }
-        Ok(())
+        Ok("skipped")
     }
 }
 
@@ -359,7 +359,7 @@ struct RacingFlusher {
 
 #[async_trait]
 impl Flusher for Mutex<RacingFlusher> {
-    async fn flush(&self, flush: Flush) -> Result<(), FlushError> {
+    async fn try_flush(&self, flush: Flush) -> Result<&'static str, FlushError> {
         let mut state = self.lock().unwrap();
         if state.first {
             state.first = false;
@@ -368,7 +368,7 @@ impl Flusher for Mutex<RacingFlusher> {
         for alert in flush.alerts {
             state.seen.send(alert.labels.fingerprint()).unwrap();
         }
-        Ok(())
+        Ok("skipped")
     }
 }
 

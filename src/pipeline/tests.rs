@@ -210,6 +210,7 @@ fn assert_initial_metrics(scrape: &Scrape) {
                 r#"{outcome="skipped"}"#,
                 r#"{outcome="history_only"}"#,
                 r#"{outcome="failed"}"#,
+                r#"{outcome="timeout"}"#,
                 r#"{outcome="interrupted"}"#,
             ],
         ),

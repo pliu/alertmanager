@@ -46,13 +46,13 @@ Scrape `GET /metrics`. See the [metric definitions](modules/server.md#metrics) a
 - `firing` and `resolved` count confirmed local outbox commits. An event containing both statuses counts once as firing. A queue retry does not trigger another flush.
 - `history_only` covers a confirmed history update without an event, including muted retirements and deadline renewals.
 - `suppressed` means all members were muted and no write was needed. `skipped` covers remaining no-op decisions, including deduplication and resolutions without a known firing.
-- `failed` counts errors settling history or committing decisions. `interrupted` counts dropped notifier futures, including timeouts and shutdown cancellation. A transaction already submitted can still complete after cancellation. Use the outbox and event IDs to investigate ambiguous outcomes.
+- `failed` counts errors settling history or committing decisions. `timeout` counts flushes that exceeded the longer of ten seconds and the group interval. `interrupted` counts other dropped notifier futures, including cancellation after the reload or shutdown grace period. A transaction already submitted can still complete after cancellation. Use the outbox and event IDs to investigate ambiguous outcomes.
 
 ### Updating dashboards
 
 Remove `alertmanager_dispatcher_aggregation_group_limit` and the `group_limit` and `history` reasons for rejected batches. Monitor live group count alongside process memory.
 
-Remove the constant `integration="queue"` label from queue counters and the latency histogram. Replace `alertmanager_outbox_commit_failures_total` with `alertmanager_group_flushes_total{outcome="failed"}`. Counters for unchanged nodes survive reload. Removed or renamed nodes leave the scrape at activation. Queue starts and outcomes are attributed independently at observation time. Attempts or completions for absent nodes count under `team="_retired",node="_retired"`, including pending events recovered after restart. A single attempt can span a rename.
+Remove the constant `integration="queue"` label from queue counters and the latency histogram. Replace `alertmanager_outbox_commit_failures_total` with `alertmanager_group_flushes_total{outcome=~"failed|timeout"}`. Counters for unchanged nodes survive reload. Removed or renamed nodes leave the scrape at activation. Queue starts and outcomes are attributed independently at observation time. Attempts or completions for absent nodes count under `team="_retired",node="_retired"`, including pending events recovered after restart. A single attempt can span a rename.
 
 ### Checks for operators
 
@@ -65,7 +65,7 @@ sum by (reason) (increase(alertmanager_alert_batches_rejected_total[10m])) > 0
 Check for a local decision failure even if the queue is healthy.
 
 ```promql
-increase(alertmanager_group_flushes_total{outcome="failed"}[10m]) > 0
+increase(alertmanager_group_flushes_total{outcome=~"failed|timeout"}[10m]) > 0
 ```
 
 Monitor free space on the data volume. A growing backlog and increasing oldest age indicate a stalled publisher or slow queue. Pending events have no expiry. Investigate transaction errors even when the backlog is empty because new decisions may be failing before they reach the outbox. Avoid deleting the state file during recovery.

@@ -119,7 +119,7 @@ sequenceDiagram
 
 ### Shutdown
 
-On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts with 503. It then stops accepting connections, stops the dispatcher with 5 seconds of grace, gives the outbox publisher up to five more seconds to finish pending work, then allows the stdout writer up to five seconds to drain. Unacknowledged entries remain on disk. An output error initiates graceful shutdown and returns a failure exit code. Closing the stream during shutdown still allows in-flight HTTP requests to finish within their grace period. Output drain timeouts are fatal. A second signal exits immediately with code 1. Pending groups are not flushed early, because Prometheus sends the alerts again after the restart.
+On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts with 503. It then stops accepting connections, stops the dispatcher with 5 seconds of grace, gives the outbox publisher up to five more seconds to finish pending work, then allows the stdout writer up to five seconds to drain. Unacknowledged entries remain on disk. An output error initiates graceful shutdown and returns a failure exit code. Closing the stream during shutdown still allows in-flight HTTP requests to finish within their grace period. Output drain timeouts are fatal. Even during graceful shutdown, an output error or drain timeout can lose events already acknowledged by the in-memory queue. A second signal exits immediately with code 1. Pending groups are not flushed early, because Prometheus sends the alerts again after the restart.
 
 ### Logs
 
@@ -141,7 +141,7 @@ Each `App` owns its registry and selector diagnostics. Reloads reuse both. See [
 | `alertmanager_silences` | Gauge | `state`: `pending`, `active`, `expired` |
 | `alertmanager_dispatcher_aggregation_groups` | Gauge | |
 | `alertmanager_group_size` | Histogram | Members at flush start |
-| `alertmanager_group_flushes_total` | Counter | `outcome` = `firing`, `resolved`, `history_only`, `suppressed`, `skipped`, `failed`, `interrupted` |
+| `alertmanager_group_flushes_total` | Counter | `outcome` = `firing`, `resolved`, `history_only`, `suppressed`, `skipped`, `failed`, `timeout`, `interrupted` |
 | `alertmanager_notifications_total` | Counter | `team`, `node` |
 | `alertmanager_notifications_acknowledged_total` | Counter | `team`, `node` |
 | `alertmanager_notifications_failed_total` | Counter | `team`, `node` |

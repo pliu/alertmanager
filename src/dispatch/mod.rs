@@ -38,7 +38,34 @@ pub struct GroupView {
 
 #[async_trait]
 pub(crate) trait Flusher: Send + Sync {
-    async fn flush(&self, flush: Flush) -> Result<(), FlushError>;
+    async fn try_flush(&self, flush: Flush) -> Result<&'static str, FlushError>;
+
+    fn observe(&self, _members: usize) -> Option<crate::metrics::FlushObservation<'_>> {
+        None
+    }
+
+    async fn flush_until(&self, flush: Flush, deadline: Option<Instant>) -> Result<(), FlushError> {
+        let mut observation = self.observe(flush.alerts.len());
+        let result = tokio::select! {
+            biased;
+            result = self.try_flush(flush) => result,
+            _ = scheduler::wait_until(deadline) => {
+                if let Some(observation) = &mut observation {
+                    observation.outcome = "timeout";
+                }
+                return Err(FlushError("notification deadline exceeded".into()));
+            }
+        };
+        if let Some(observation) = &mut observation {
+            observation.outcome = result.as_ref().copied().unwrap_or("failed");
+        }
+        result.map(|_| ())
+    }
+
+    #[cfg(test)]
+    async fn flush(&self, flush: Flush) -> Result<(), FlushError> {
+        self.flush_until(flush, None).await
+    }
 }
 
 pub(crate) struct Flush {

@@ -102,6 +102,7 @@ impl Metrics {
             "suppressed",
             "skipped",
             "failed",
+            "timeout",
             "interrupted",
         ] {
             flushes.with_label_values(&[outcome]);
