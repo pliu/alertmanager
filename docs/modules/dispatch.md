@@ -6,9 +6,9 @@ Finds the routes of an alert, collects alerts into groups and decides when a gro
 
 `prediction.rs` provides the read-only `Router::predict` operation used by offline `amtool config routes test` and live API dry runs. Both evaluate the same selectors in tree order and build the same group targets as ingestion. They collect selector failures for the caller without accessing live caches or notification history.
 
-`planning.rs` owns the routing cache and builds ordered batches. The pipeline publishes batches in registration order. It merges each update into the alert store in input order, then passes the final revision of each fingerprint and its routes to the dispatcher. A replayed resolution can recreate a group until its first flush. The notifier checks that group’s history before emitting a resolution. `mod.rs` maintains group membership and `scheduler.rs` runs timers and flushes.
+`planning.rs` caches route targets and inhibition source keys together and builds ordered batches. The pipeline publishes batches in registration order. It merges each update into the alert store in input order, then passes the final revision of each fingerprint and its routes to the dispatcher. A replayed resolution can recreate a group until its first flush. The notifier checks that group’s history before emitting a resolution. `mod.rs` maintains group membership and `scheduler.rs` runs timers and flushes.
 
-`handoff.rs` captures the latest revision per fingerprint and the ended members of each pending branch for reload preflight. The dispatcher uses the same bounded parallel planner as ingestion for live alerts. It restores ended members directly into matching groups only when both the branch and group key still exist. These pending resolutions bypass the routing cache and inhibition index. Preflight holds exclusive access to the generation until the replacement is staged. A routing worker failure leaves the previous generation running and returns HTTP 503. During drain the replacement accepts updates with its timers stopped. Once the old timers exit, the final handoff copies deadlines and sorted fingerprints without retaining alert payloads. Reconciliation drops inherited resolutions that the old dispatcher has finished processing and preserves newer submissions before timers start.
+`handoff.rs` captures the latest revision per fingerprint and the ended members of each pending branch for reload preflight. The dispatcher uses the same bounded parallel planner as ingestion for live alerts. It restores ended members directly into matching groups only when both the branch and group key still exist. These pending resolutions bypass the routing cache and inhibition index. Preflight holds exclusive access to the generation until the replacement is staged. A routing worker failure leaves the previous generation running and returns HTTP 503. During drain the replacement accepts updates with its timers stopped. Once the old timers exit, the final handoff copies deadlines and sorted fingerprints without retaining alert payloads. Reconciliation drops inherited resolutions that the old dispatcher has finished processing and preserves members added during drain, including replays that reuse a revision.
 
 ## Interface
 
@@ -39,7 +39,9 @@ pub struct GroupView {
 /// Implemented by notify. A trait, so that groups can be tested alone.
 #[async_trait]
 pub(crate) trait Flusher: Send + Sync {
-    async fn flush(&self, flush: Flush) -> Result<(), FlushError>;
+    async fn try_flush(&self, flush: Flush) -> Result<&'static str, FlushError>;
+    fn observe(&self, members: usize) -> Option<FlushObservation<'_>>;
+    async fn flush_until(&self, flush: Flush, deadline: Option<Instant>) -> Result<(), FlushError>;
 }
 pub(crate) struct Flush {
     pub sources: Snapshot,
@@ -54,7 +56,7 @@ pub(crate) struct Flush {
 ## Interactions
 
 - `pipeline/snapshot.rs` pins cached routing matches and inhibition sources alongside the alert or group data under the publication lock. The API and metrics reuse matched nodes to identify distinct owners without evaluating routing selectors again.
-- Groups call `notify` through `Flusher`.
+- Groups call `notify` through `Flusher`. Its default `flush_until` records the outcome and enforces a deadline around `try_flush`. The scheduler handles cancellation when the shutdown or reload grace period ends.
 - `cli` uses `Router` to test routes without a server.
 
 ## Behavior

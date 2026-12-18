@@ -28,7 +28,6 @@ use crate::time::Clock;
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 pub struct App {
-    pub(crate) filters: Arc<crate::selector::SelectorCache>,
     pub started_at: DateTime<Utc>,
     runtime: Arc<PipelineRuntime>,
     maintenance: Mutex<Option<JoinHandle<()>>>,
@@ -121,7 +120,6 @@ impl App {
             Instant::now(),
         ));
         Self {
-            filters: Default::default(),
             started_at,
             runtime,
             maintenance: Mutex::new(Some(maintenance)),

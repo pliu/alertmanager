@@ -381,13 +381,23 @@ time_intervals:
         .status(),
         StatusCode::BAD_REQUEST,
     );
-    for path in ["/api/v2/alerts", "/api/v2/alerts/groups"] {
+    let groups = request(&router, Method::GET, "/api/v2/alerts/groups", "").await;
+    assert_eq!(groups.status(), StatusCode::OK);
+    let response = request(&router, Method::GET, "/api/v2/alerts", "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let ingested = Scrape::get(&router).await;
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let alerts: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+    for state in ["active", "suppressed"] {
+        let count = alerts
+            .iter()
+            .filter(|alert| alert["status"]["state"] == state)
+            .count();
         assert_eq!(
-            request(&router, Method::GET, path, "").await.status(),
-            StatusCode::OK
+            ingested.samples[&format!(r#"alerts{{state="{state}"}}"#)],
+            count as f64
         );
     }
-    let ingested = Scrape::get(&router).await;
     for (series, delta) in [
         (r#"alerts{state="active"}"#, 5.0),
         (r#"alerts{state="suppressed"}"#, 2.0),

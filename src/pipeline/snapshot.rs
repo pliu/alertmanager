@@ -63,21 +63,9 @@ impl App {
                 )
             })
             .await;
-        let mut alerts = [0; 2];
-        for (i, alert) in firing.items.into_iter().enumerate() {
-            if i > 0 && i % 64 == 0 {
-                tokio::task::yield_now().await;
-            }
-            let Some(matches) = firing.matches_by_alert.get(&alert.labels.fingerprint()) else {
-                continue;
-            };
-            let suppressed = evaluation.inhibited_by(&alert.labels).is_some()
-                || !evaluation
-                    .silenced_by(&alert.labels, matches.teams().map(|team| team.scope))
-                    .is_empty();
-            alerts[usize::from(suppressed)] += 1;
-        }
-
+        let alerts =
+            crate::metrics::count_alerts(&firing.items, &firing.matches_by_alert, &evaluation)
+                .await;
         crate::metrics::MetricsSnapshot {
             alerts,
             groups,

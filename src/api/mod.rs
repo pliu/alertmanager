@@ -35,6 +35,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/status", get(status))
         .fallback(error::not_found)
         .method_not_allowed_fallback(error::method_not_allowed)
+        .layer(axum::Extension(Arc::new(
+            crate::selector::SelectorCache::default(),
+        )))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(app);
     Router::new().nest_service("/api/v2", v2)

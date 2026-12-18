@@ -30,7 +30,7 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 ```rust
 pub struct App {
     pub started_at: DateTime<Utc>,
-    /* runtime, filter cache and maintenance task */
+    /* runtime, maintenance and publication tasks */
 }
 pub struct Pipeline {
     pub config: Arc<Config>,

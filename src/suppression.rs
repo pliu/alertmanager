@@ -31,6 +31,13 @@ pub(crate) struct Evaluation<'a> {
     inhibitor: Snapshot,
 }
 
+/// Reuse the global inhibition result across all the groups for one alert.
+pub(crate) struct AlertEvaluation<'a> {
+    labels: std::sync::Arc<LabelSet>,
+    silences: &'a SilenceSnapshot<'a>,
+    inhibited_by: Option<Fingerprint>,
+}
+
 pub(crate) struct Causes {
     pub silenced_by: Vec<Uuid>,
     pub inhibited_by: Option<Fingerprint>,
@@ -63,7 +70,7 @@ impl<'a> Evaluation<'a> {
         self.now
     }
 
-    pub(crate) fn inhibited_by(&self, labels: &LabelSet) -> Option<Fingerprint> {
+    fn inhibited_by(&self, labels: &LabelSet) -> Option<Fingerprint> {
         self.inhibitor.inhibited_by(labels, self.now)
     }
 
@@ -71,16 +78,29 @@ impl<'a> Evaluation<'a> {
         !self.silences.matches(team, labels).is_empty() || self.inhibited_by(labels).is_some()
     }
 
+    pub(crate) fn alert(&self, labels: &std::sync::Arc<LabelSet>) -> AlertEvaluation<'_> {
+        AlertEvaluation {
+            labels: labels.clone(),
+            silences: &self.silences,
+            inhibited_by: self.inhibited_by(labels),
+        }
+    }
+}
+
+impl AlertEvaluation<'_> {
+    pub(crate) fn causes(&self, teams: impl Iterator<Item = Scope>) -> Causes {
+        Causes {
+            inhibited_by: self.inhibited_by,
+            silenced_by: self.silenced_by(teams),
+        }
+    }
+
     /// An alert is silenced only when every selected destination is silenced.
     /// Do not expose partial silence IDs as causes of aggregate suppression.
-    pub(crate) fn silenced_by(
-        &self,
-        labels: &LabelSet,
-        teams: impl Iterator<Item = Scope>,
-    ) -> Vec<Uuid> {
+    fn silenced_by(&self, teams: impl Iterator<Item = Scope>) -> Vec<Uuid> {
         let mut ids = Vec::new();
         for team in teams {
-            let matched = self.silences.matches(&team, labels);
+            let matched = self.silences.matches(&team, &self.labels);
             if matched.is_empty() {
                 return matched;
             }

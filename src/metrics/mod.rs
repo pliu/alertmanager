@@ -20,6 +20,27 @@ const ALERT_STATES: [&str; 2] = [AlertState::Active.as_str(), AlertState::Suppre
 const ALERT_STATUSES: [&str; 2] = ["firing", "resolved"];
 const REJECTIONS: [&str; 3] = ["body", "shutdown", "routing"];
 
+pub(crate) async fn count_alerts(
+    alerts: &[std::sync::Arc<crate::alerts::Alert>],
+    routes: &crate::dispatch::MatchMap,
+    evaluation: &crate::suppression::Evaluation<'_>,
+) -> [i64; 2] {
+    let mut counts = [0; 2];
+    for (i, alert) in alerts.iter().enumerate() {
+        if i > 0 && i % 64 == 0 {
+            tokio::task::yield_now().await;
+        }
+        let Some(matches) = routes.get(&alert.labels.fingerprint()) else {
+            continue;
+        };
+        let causes = evaluation
+            .alert(&alert.labels)
+            .causes(matches.teams().map(|team| team.scope));
+        counts[usize::from(causes.state(&[]) == AlertState::Suppressed)] += 1;
+    }
+    counts
+}
+
 pub(crate) struct Metrics {
     registry: prometheus::Registry,
     // Serialize updates of scrape-time gauges and the reload status/timestamp pair

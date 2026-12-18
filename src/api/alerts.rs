@@ -1,17 +1,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use axum::Json;
+use crate::selector::SelectorCache;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::value::RawValue;
 
-use crate::alerts::{Alert, Fingerprint, LabelSet};
+use crate::alerts::{Alert, LabelSet};
 use crate::config::Config;
 use crate::dispatch::Matches;
 use crate::pipeline::App;
-use crate::suppression::{AlertState, Causes, Evaluation};
+use crate::suppression::{AlertEvaluation, AlertState, Causes, Evaluation};
 use crate::team::Scope;
 use crate::time::{checked_add_rfc3339, rfc3339_millis, truncate_to_millis};
 
@@ -175,9 +176,10 @@ pub(super) async fn dry_run(
 
 pub(super) async fn list(
     State(app): State<Arc<App>>,
+    Extension(filters): Extension<Arc<SelectorCache>>,
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<AlertView>>, ApiError> {
-    let query = AlertQuery::parse(query, false, app.filters.clone()).await?;
+    let query = AlertQuery::parse(query, false, filters).await?;
     let (snapshot, evaluation) = app.alert_snapshot().await;
     let mut result = Vec::new();
     for (i, alert) in snapshot.items.iter().enumerate() {
@@ -197,7 +199,7 @@ pub(super) async fn list(
             .peekable();
         if teams.peek().is_some()
             && let Some(common) = Common::evaluate(alert, matches, &evaluation, &query)
-            && let Some(view) = common.view(alert, &query, &evaluation, teams, &[])
+            && let Some(view) = common.view(alert, &query, teams, &[])
         {
             result.push(view);
         }
@@ -207,9 +209,10 @@ pub(super) async fn list(
 
 pub(super) async fn groups(
     State(app): State<Arc<App>>,
+    Extension(filters): Extension<Arc<SelectorCache>>,
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<GroupView>>, ApiError> {
-    let query = AlertQuery::parse(query, true, app.filters.clone()).await?;
+    let query = AlertQuery::parse(query, true, filters).await?;
     let (snapshot, evaluation) = app.group_snapshot(|route| query.matches_route(route)).await;
     let mut groups = snapshot.items;
     let now = evaluation.now();
@@ -245,7 +248,6 @@ pub(super) async fn groups(
                 data.view(
                     alert,
                     &query,
-                    &evaluation,
                     std::iter::once(group.route.scope()),
                     &muted_by,
                 )
@@ -288,20 +290,20 @@ impl AlertStatus {
     }
 }
 
-struct Common {
-    inhibited_by: Option<Fingerprint>,
+struct Common<'a> {
+    suppression: AlertEvaluation<'a>,
     receivers: Arc<[Receiver]>,
 }
 
-impl Common {
+impl<'a> Common<'a> {
     fn evaluate(
         alert: &Alert,
         matches: &Matches,
-        evaluation: &Evaluation<'_>,
+        evaluation: &'a Evaluation<'_>,
         query: &AlertQuery,
     ) -> Option<Self> {
         query.matches_labels(&alert.labels).then(|| Self {
-            inhibited_by: evaluation.inhibited_by(&alert.labels),
+            suppression: evaluation.alert(&alert.labels),
             receivers: {
                 let mut seen = HashSet::new();
                 matches
@@ -319,14 +321,10 @@ impl Common {
         &self,
         alert: &Alert,
         query: &AlertQuery,
-        evaluation: &Evaluation<'_>,
         teams: impl Iterator<Item = Scope>,
         muted_by: &[String],
     ) -> Option<AlertView> {
-        let causes = Causes {
-            inhibited_by: self.inhibited_by,
-            silenced_by: evaluation.silenced_by(&alert.labels, teams),
-        };
+        let causes = self.suppression.causes(teams);
         let status = AlertStatus::new(causes, muted_by);
         status.included(query).then(|| AlertView {
             labels: alert.labels.as_map().clone(),
