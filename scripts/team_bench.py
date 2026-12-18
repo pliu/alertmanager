@@ -17,7 +17,7 @@ from alertmanager_check import (
 
 def sample_reload(conn, path, pid):
     config = json.loads(path.read_text(encoding="utf-8"))
-    config["global"]["max_groups"] += 1
+    config.setdefault("global", {})["resolve_timeout"] = "7m"
     path.write_text(json.dumps(config), encoding="utf-8")
     before = resident_mib(pid)
     start = monotonic()
@@ -25,7 +25,7 @@ def sample_reload(conn, path, pid):
         raise RuntimeError("expected clean reload")
     elapsed = monotonic() - start
     status = json.loads(request(conn, "GET", "/api/v2/status"))
-    if f"max_groups: {config['global']['max_groups']}" not in status["config"]["original"]:
+    if "resolve_timeout: 7m" not in status["config"]["original"]:
         raise RuntimeError("replacement was not activated")
     return before, resident_mib(pid), round(elapsed * 1000, 2)
 

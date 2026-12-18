@@ -13,7 +13,6 @@ pub(super) enum Shape {
     Text,
     Duration,
     Bool,
-    Unsigned,
     Range,
 }
 
@@ -23,10 +22,7 @@ const ROUTING: (&str, Shape) = ("route", Route);
 pub(super) const TEAM: Shape = Map(&[ROUTING]);
 pub(super) const GENERAL: Shape = Map(&[
     ("teams_dir", Text),
-    (
-        "global",
-        Map(&[("resolve_timeout", Duration), ("max_groups", Unsigned)]),
-    ),
+    ("global", Map(&[("resolve_timeout", Duration)])),
     ROUTING,
     ("inhibit_rules", List(&InhibitRule)),
     ("time_intervals", List(&INTERVAL)),
@@ -221,9 +217,6 @@ fn check_value(node: &Node<'_>, shape: Shape, problems: &mut Vec<Problem>) -> bo
             return invalid(problems, "a duration string or 0");
         }
         Bool if !node.value.is_bool() => return invalid(problems, "a boolean"),
-        Unsigned if node.value.as_u64().is_none() => {
-            return invalid(problems, "a non-negative integer");
-        }
         Range if !node.value.is_string() && node.value.as_i64().is_none() => {
             return invalid(problems, "an integer or range string");
         }
@@ -300,10 +293,6 @@ impl<'a> Node<'a> {
 
     pub fn string(&self) -> Option<&'a str> {
         self.value.as_str()
-    }
-
-    pub fn unsigned(&self) -> Option<u64> {
-        self.value.as_u64()
     }
 
     pub fn text(&self, key: &str) -> Option<&'a str> {

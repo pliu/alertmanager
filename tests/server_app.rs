@@ -438,7 +438,7 @@ async fn server_and_cli_reject_removed_receiver_settings() {
 }
 
 #[tokio::test]
-async fn ingestion_during_drain_merges_into_replacement_groups_at_capacity() {
+async fn ingestion_during_drain_merges_into_replacement_groups() {
     let gate = Arc::new(Notify::new());
     let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
     let http = HttpServer::start(server::routes(server.app.clone())).await;
@@ -451,7 +451,7 @@ async fn ingestion_during_drain_merges_into_replacement_groups_at_capacity() {
 
     std::fs::write(
         &server.config_file,
-        format!("global:\n  max_groups: 2\n  resolve_timeout: 2m\n{}", YAML),
+        format!("global:\n  resolve_timeout: 2m\n{}", YAML),
     )
     .unwrap();
     write_team(
@@ -502,15 +502,6 @@ async fn ingestion_during_drain_merges_into_replacement_groups_at_capacity() {
     ] {
         assert_eq!(submit(&items).await.unwrap().status(), StatusCode::OK);
     }
-    // Reject a mixed batch atomically if it would need another group.
-    let rejected = submit(&[input("B", "rejected"), input("C", "extra")])
-        .await
-        .unwrap();
-    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        rejected.json::<String>().await.unwrap(),
-        "global.max_groups exceeded"
-    );
     let alerts = client
         .get(&url)
         .send()
@@ -722,35 +713,6 @@ async fn concurrent_ingestion_publishes_the_last_store_revision() {
     server.app.shutdown().await;
 }
 
-#[tokio::test]
-async fn lowering_group_capacity_preserves_the_live_pipeline_on_rejection() {
-    let mut server = TestApp::start().await;
-    let live = server.app.active_pipeline().await;
-    server
-        .app
-        .ingest(vec![firing_alert("A"), firing_alert("B")])
-        .await
-        .unwrap();
-    std::fs::write(
-        &server.config_file,
-        format!("global: {{max_groups: 1}}\n{}", YAML),
-    )
-    .unwrap();
-    let alertmanager::pipeline::ReloadError::Invalid(error) =
-        server.app.reload().await.unwrap_err()
-    else {
-        panic!("unexpected shutdown")
-    };
-    assert_eq!(error.problems[0].path, "global.max_groups");
-    assert!(Arc::ptr_eq(&live, &server.app.active_pipeline().await));
-    assert_eq!(live.groups().len(), 2);
-    let mut delivered = [server.deliver().await, server.deliver().await];
-    delivered.sort_by_key(|message| message["groupKey"].as_str().unwrap().to_string());
-    assert_eq!(delivered[0]["groupLabels"]["alertname"], "A");
-    assert_eq!(delivered[1]["groupLabels"]["alertname"], "B");
-    server.app.shutdown().await;
-}
-
 #[tokio::test(start_paused = true)]
 async fn no_dead_source_after_reload() {
     let tmp = tempfile::tempdir().unwrap();
@@ -834,14 +796,13 @@ async fn editing_a_fallback_receiver_does_not_republish_existing_groups() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn reload_preserves_only_the_pending_branch_at_capacity() {
+async fn reload_preserves_only_the_pending_branch() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("am.yml");
     std::fs::write(
         &file,
         r#"
 teams_dir: teams
-global: {max_groups: 2}
 route:
   name: fallback
   receivers: {slack: main}
@@ -884,6 +845,7 @@ route:
     assert_eq!(app.active_pipeline().await.group_count(), 1);
     app.ingest(vec![firing_alert("B")]).await.unwrap();
     app.ingest(vec![a, firing_alert("B")]).await.unwrap();
+    sleep(Duration::from_secs(2)).await;
     app.reload().await.unwrap();
     let groups = app.active_pipeline().await.groups();
     assert_eq!(groups.len(), 2);
@@ -895,54 +857,12 @@ route:
     app.shutdown().await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn replayed_resolution_does_not_displace_a_live_refresh() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("am.yml");
-    write_team(
-        &file,
-        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: shared/main}}]}",
-    );
-    std::fs::write(&file,"teams_dir: teams\nglobal: {max_groups: 1}\nroute: {name: fallback, receivers: {slack: main}, group_by: [alertname], group_wait: 0s, group_interval: 1s}").unwrap();
-    let now = Utc::now();
-    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
-        32.try_into().unwrap(),
-    ));
-    let _events = queue.subscribe();
-    let app = App::new(
-        file.clone(),
-        config::load(&file).unwrap(),
-        Arc::new(Store::in_memory()),
-        Arc::new(TokioClock::new(now)),
-        Url::parse(EXTERNAL_URL).unwrap(),
-        Duration::from_secs(3600),
-        queue,
-    )
-    .unwrap();
-    let mut old = firing_alert("old");
-    old.ends_at = now;
-    app.ingest(vec![old.clone()]).await.unwrap();
-    sleep(Duration::from_secs(2)).await;
-    assert_eq!(app.active_pipeline().await.group_count(), 0);
-    let live = firing_alert("live");
-    app.ingest(vec![live.clone()]).await.unwrap();
-    app.ingest(vec![live.clone(), old.clone()]).await.unwrap();
-    sleep(Duration::from_secs(62)).await;
-    assert!(app.alerts().get(old.labels.fingerprint()).is_none());
-    app.ingest(vec![live.clone(), old]).await.unwrap();
-    let mut unknown = firing_alert("unknown");
-    unknown.ends_at = now;
-    assert!(app.ingest(vec![live, unknown]).await.is_err());
-    app.shutdown().await;
-}
-
 // A single stored revision fans out to two groups even when they share a client.
 #[tokio::test]
 async fn two_teams_share_one_receiver_but_keep_independent_delivery_history() {
     use alertmanager::store::Record;
     let mut recorder = TestApp::configured(None, None, |main| {
         std::fs::write(main, r#"teams_dir: teams
-global: {max_groups: 2}
 route: {name: fallback, receivers: {slack: fallback}, group_by: [alertname], group_wait: 0s, group_interval: 200ms}
 "#).unwrap();
         for (team, interval) in [("db", "150ms"), ("ops", "1s")] {
@@ -993,13 +913,6 @@ route:
     assert!(recorder.deliveries.try_recv().is_err());
     assert!(recorder.records.snapshot().is_empty());
     let mut a = firing_alert("A");
-    assert!(
-        app.ingest(vec![a.clone(), firing_alert("B")])
-            .await
-            .is_err()
-    );
-    assert!(app.alerts().fingerprints().is_empty());
-    assert_eq!(app.active_pipeline().await.group_count(), 0);
     app.ingest(vec![a.clone()]).await.unwrap();
     assert_eq!(app.alerts().fingerprints().len(), 1);
     let groups = app.active_pipeline().await.groups();
@@ -1043,11 +956,11 @@ route:
 }
 
 #[tokio::test(start_paused = true)]
-async fn pending_resolution_belongs_to_its_branch_across_refire_and_capacity_checks() {
+async fn pending_resolution_belongs_to_its_branch_across_refire_and_reload() {
     for refire in [true, false] {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("am.yml");
-        std::fs::write(&file, "teams_dir: teams\nglobal: {max_groups: 2}\nroute: {name: fallback, group_by: [alertname], group_wait: 0s, group_interval: 1s}").unwrap();
+        std::fs::write(&file, "teams_dir: teams\nroute: {name: fallback, group_by: [alertname], group_wait: 0s, group_interval: 1s}").unwrap();
         let team = r#"route:
   name: root
   routes:
@@ -1095,11 +1008,6 @@ async fn pending_resolution_belongs_to_its_branch_across_refire_and_capacity_che
             assert_eq!(events.recv().await.unwrap().node, "fast");
             write_team(&file, team);
             app.reload().await.unwrap();
-            assert!(
-                app.ingest(vec![ended.clone(), firing_alert("C")])
-                    .await
-                    .is_err()
-            );
             app.ingest(vec![ended]).await.unwrap();
         }
         let event = tokio::time::timeout(Duration::from_secs(32), events.recv())
@@ -1123,7 +1031,6 @@ fn timed_app(
     write_team(&file, DATA);
     let yaml = format!(
         "teams_dir: teams
-global: {{max_groups: 1}}
 route:
   name: fallback
   group_by: [alertname]
@@ -1193,8 +1100,8 @@ async fn history_survives_until_the_first_scheduled_resolution() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn settled_replay_leaves_the_last_slot_for_a_later_firing() {
-    let (app, mut events) = timed_app(3600, 30, 5, 100);
+async fn settled_replays_do_not_duplicate_notifications_or_block_new_firings() {
+    let (app, mut events) = timed_app(3600, 30, 5, 3600);
     let mut old = firing_alert("old");
     app.ingest(vec![old.clone()]).await.unwrap();
     sleep(Duration::from_secs(1)).await;
@@ -1204,14 +1111,18 @@ async fn settled_replay_leaves_the_last_slot_for_a_later_firing() {
     sleep(Duration::from_secs(6)).await;
     assert!(events.try_recv().is_ok());
     assert_eq!(app.active_pipeline().await.group_count(), 0);
-    app.ingest(vec![old.clone()]).await.unwrap();
-    assert_eq!(app.active_pipeline().await.group_count(), 0);
-    sleep(Duration::from_secs(20)).await;
-    app.ingest(vec![firing_alert("new")]).await.unwrap();
-    assert_eq!(
-        events.recv().await.unwrap().status,
-        alertmanager::queue::Status::Firing
-    );
+    // Retry both before and after alert garbage collection. A replay may
+    // create a transient group, but its resolution is already recorded.
+    for name in ["early", "late"] {
+        app.ingest(vec![old.clone(), firing_alert(name)])
+            .await
+            .unwrap();
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.status, alertmanager::queue::Status::Firing);
+        assert_eq!(event.group_labels["alertname"], name);
+        sleep(Duration::from_secs(61)).await;
+        assert!(events.try_recv().is_err());
+    }
     app.shutdown().await;
 }
 
@@ -1271,14 +1182,9 @@ async fn longer_intervals_renew_history_without_an_extra_publication() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn replay_during_resolution_commit_releases_the_group_slot() {
+async fn replay_during_resolution_commit_does_not_publish_twice() {
     let gate = Arc::new(Notify::new());
-    let mut server = TestApp::configured(Some(gate.clone()), None, |file| {
-        write_team(file, DATA);
-        std::fs::write(file, format!("global: {{max_groups: 1}}\n{YAML}")).unwrap();
-        config::load(file).unwrap()
-    })
-    .await;
+    let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
     let mut a = firing_alert("A");
     server.app.ingest(vec![a.clone()]).await.unwrap();
     assert_eq!(server.deliver().await["status"], "firing");

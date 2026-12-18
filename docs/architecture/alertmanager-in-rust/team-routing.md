@@ -24,7 +24,6 @@ teams/
 teams_dir: teams
 global:
   resolve_timeout: 5m
-  max_groups: 10000
 route:
   name: fallback
   receivers: {slack: "#triage"}
@@ -91,7 +90,7 @@ For a critical checkout alert the `checkout` group publishes one event containin
 1. Compile team roots in ascending team ID order for reproducible output. For a new fingerprint, evaluate the ordered children of **every** team. There is no implicit match on an alert's `team` label. A cached match set is valid only within its configuration generation.
 2. Within one tree, reuse the existing sibling order, `continue`, nested branch fallback and CEL error handling. A selector error is reported and counts as a nonmatch. An unmatched team root contributes zero targets.
 3. After all teams finish, add the general fallback exactly once if the combined list is empty. This decision precedes time muting, silences, inhibition, queue publishing and deduplication. A muted route or a failed publication still counts as a route match.
-4. Admit the combined targets as one batch. Store the alert once, observe it once for inhibition and share the alert across groups. Each group owns its timer, retries and firing/resolved history. During a reload, admit each batch into the replacement groups using the same capacity rules. All distinct groups count toward `max_groups`. A capacity failure rejects the whole batch with HTTP 503.
+4. Publish the combined targets as one batch. Store the alert once, observe it once for inhibition and share it across groups. Each group owns its timer, retries and firing/resolved history. During a reload, publish incoming batches into the replacement groups.
 
 ## Identity and ownership
 
@@ -118,14 +117,14 @@ The directory layout supports per-team code review and ownership rules. It assum
 | Team directory removed from a successful listing | Remove that team. Keep old notification records until retention expires. Removed routes receive no synthetic resolutions. |
 | Invalid team directory name | Startup and offline checks fail. Reload reports the invalid name and can apply other edits if every active team directory is still present. Otherwise reject the reload because the invalid name could represent a renamed active team. |
 | Missing, unreadable or incomplete directory listing, or zero usable teams | Reject the reload. Avoid accidentally routing all traffic to fallback during a failed deployment. |
-| Invalid general file, incompatible retained team or combined group limit exceeded | Reject the reload before drain. Keep the whole active generation, including the previous per-team versions. |
+| Invalid general file or incompatible retained team | Reject the reload before drain. Keep the whole active generation, including the previous per-team versions. |
 
 Cache the last activated **declarations** in memory alongside compiled teams. Preserve which fields were omitted so a retained team can inherit new general defaults. Rebind its interval references against the candidate general configuration. If an old interval is now undefined, reject the combined candidate.
 
 Use this sequence for `SIGHUP` and `POST /-/reload`.
 
 1. Discover files, compile the general settings, validate team candidates outside the ingestion lock. Collect errors with source paths such as `teams/payments/alertmanager.yml:route.routes[0].receivers.slack`. Redact values using existing rules.
-2. Assemble the selected versions. Compare selected source paths and YAML contents. Restoring a retained team to its previous YAML counts as recovery, even while another team remains invalid. Reject an unchanged partial configuration without draining when no team recovered or left the skipped list. Otherwise run one capacity preflight against firing alerts and pending resolutions. Only a successful preflight can start the staged handoff.
+2. Assemble the selected versions. Compare selected source paths and YAML contents. Restoring a retained team to its previous YAML counts as recovery, even while another team remains invalid. Reject an unchanged partial configuration without draining when no team recovered or left the skipped list. Otherwise stage firing alerts and pending resolutions under the selected configuration. Only a successful preflight can start the staged handoff.
 3. Let the existing dispatcher drain. Ingestion and HTTP views use the staged configuration. Reconcile inherited revisions and preserve pending membership and deadlines by stable group key. An ended member still belongs to a surviving branch even when a change to an earlier sibling’s `continue` would stop a fresh match. Activate once and update the last working team versions only on success. Preserve the shutdown guard.
 4. Re-evaluate firing alerts on team additions and removals. A newly matching team can receive an immediate firing if the alert is already older than its wait. Unchanged teams retain cadence and deduplication. If no teams still match, fallback becomes eligible. Existing recipients can continue to believe an incident is firing after a route is removed. Plan route removals accordingly.
 
@@ -149,5 +148,5 @@ Use the same configuration-aware router constructor in `PipelineResources::build
 
 - Validate the full configuration tree in CI on every team change. Deploy a complete version of the directory before triggering reload. Keep the last working files available for rollback. Retained declarations are process-local and cannot repair a bad deployment after restart.
 - Moving from a single tree to team mode changes route identities. Active incidents may notify once again. Compare route-test output for representative alerts before switching. Rolling back to a single-file deployment requires restoring the previous binary and files. Avoid reusing a team ID for an unrelated team while old records are retained.
-- Group count and selector work can grow with team count. For example, 10,000 distinct alert label sets matching ten teams can create 100,000 groups when every team groups by all labels. Measure cold routing, refreshes and reload memory before setting shared limits. A single team's growth can exhaust process-wide capacity.
+- Group count and selector work can grow with team count. For example, 10,000 distinct alert label sets matching ten teams can create 100,000 groups when every team groups by all labels. Monitor live groups and process memory during normal traffic and reloads. A single team can exhaust the memory available to all teams.
 - This work does not add per-team quotas, access control, durable alert ingestion, clustering or independent reload endpoints.

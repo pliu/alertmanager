@@ -70,9 +70,9 @@ Import `App`, `Pipeline`, `IngestError` and `ReloadError` from `alertmanager::pi
 
 ### Ingestion
 
-`pipeline/lifecycle.rs` owns the active and staged pipelines. Its lifecycle lock serializes reload and shutdown. `pipeline/maintenance.rs` runs periodic cleanup through dispatch’s index cleanup operation. `pipeline/ingestion.rs` registers requests in FIFO order. Each request pins the incoming pipeline with a shared generation lock and records the batch time before releasing registration. Timestamp defaults, firing and resolved counters, and merges all use this time. Registration ends as soon as the request has queued for admission. Up to eight batches can prepare routing plans concurrently, including batches waiting to publish. A later batch can finish evaluating its selectors first, but it must wait its turn to publish. Cancelling a request releases its place.
+`pipeline/lifecycle.rs` owns the active and staged pipelines. Its lifecycle lock serializes reload and shutdown. `pipeline/maintenance.rs` runs periodic cleanup through dispatch’s index cleanup operation. `pipeline/ingestion.rs` registers requests in FIFO order. Each request pins the incoming pipeline with a shared generation lock and records the batch time before releasing registration. Timestamp defaults, firing and resolved counters, and merges all use this time. Registration ends as soon as the request has queued for publication. Up to eight batches can prepare routing plans concurrently, including batches waiting to publish. A later batch can finish evaluating its selectors first, but it must wait its turn to publish. Cancelling a request releases its place.
 
-Only the request at the head of the admission queue checks group capacity and publishes to the live indexes. When a limit is configured, the dispatcher checks known resolution replays against settled history per target group before allocating slots, even when the current request fits. It can drop a settled replay on one branch while preserving a pending resolution on another. Unknown resolutions still require capacity. The publication lock keeps snapshots consistent while the pipeline stores the latest revision per fingerprint, observes inhibition sources, updates the route cache and dispatches the batch.
+Ingestion does not read notification history or wait for store transactions. The publication lock keeps snapshots consistent while the pipeline stores the latest revision per fingerprint, observes inhibition sources, updates the route cache and dispatches the batch.
 
 Reload takes the generation lock exclusively for staging and activation. This keeps each batch on the same configuration from timestamp defaults through publication. New submissions during the old dispatcher's drain use the staged pipeline. Garbage collection and shutdown also take the exclusive lock. Persistent purge uses the store writer independently.
 
@@ -89,7 +89,7 @@ sequenceDiagram
   participant N as New pipeline
   R->>R: load and check file
   R->>N: build
-  R->>N: check capacity and seed groups without timers
+  R->>N: seed groups without timers
   R->>O: stop starting group flushes
   R->>N: switch ingestion and API reads to staged groups
   par During drain
@@ -100,12 +100,12 @@ sequenceDiagram
   R->>N: reconcile inherited revisions and start timers
 ```
 
-- Validate the configuration and check capacity before the old pipeline stops. A rejected reload leaves the active pipeline in place. All generations share one notifier and one outbox publisher. Each generation owns its routes, groups and inhibitor. A slow queue does not delay reload.
+- Validate the configuration and stage the replacement groups before the old pipeline stops. A rejected reload leaves the active pipeline in place. All generations share one notifier and one outbox publisher. Each generation owns its routes, groups and inhibitor. A slow queue does not delay reload.
 - The replacement reroutes the latest firing revision of each alert. It also restores ended members on their original group keys if those keys still exist. A newer firing on another branch cannot erase a pending resolution.
-- For the same group, even after a receiver map edit, the dispatcher preserves the running interval deadline when the interval is unchanged. An interval edit takes the earlier of the saved deadline and one new interval from activation. During the initial wait it takes the earlier of the saved and fresh deadlines. Repeated reloads cannot indefinitely delay the first delivery. The server rejects a reload if the new group limit cannot accommodate existing alerts.
+- For the same group, even after a receiver map edit, the dispatcher preserves the running interval deadline when the interval is unchanged. An interval edit takes the earlier of the saved deadline and one new interval from activation. During the initial wait it takes the earlier of the saved and fresh deadlines. Repeated reloads cannot indefinitely delay the first delivery.
 - Preflight uses one timestamp to classify alerts across all groups and route the replacements. Preflight and handoff count an ended alert only in groups that still hold it. A grace interruption makes the group due immediately. Accepted events keep their original routing and membership. The inhibitor only receives live sources.
-- During drain, incoming requests use the replacement's defaults, routes, inhibition rules and group limit. The HTTP API shows these changes immediately. The Rust `App::active_pipeline()` accessor still returns the active delivery pipeline until activation.
-- Ingestion writes directly into the replacement groups. A batch that would exceed `global.max_groups` returns HTTP 503 before any member of the batch is stored. There is no separate reload queue or fingerprint budget.
+- During drain, incoming requests use the replacement's defaults, routes and inhibition rules. The HTTP API shows these changes immediately. The Rust `App::active_pipeline()` accessor still returns the active delivery pipeline until activation.
+- Ingestion writes directly into the replacement groups. There is no separate reload queue or fingerprint budget.
 - Each replacement group keeps its latest revision per fingerprint. After drain, it drops inherited resolutions that the old pipeline finished. Newer revisions survive this check because the old pipeline never saw them. New group timers start once the old dispatcher has stopped. The publisher can continue sending earlier committed events throughout the handoff.
 - Shutdown during drain prevents activation. Alerts accepted during handoff are volatile, like other in-memory alerts.
 - Flags cannot be reloaded.
@@ -134,10 +134,9 @@ Each `App` owns its registry and selector diagnostics. Reloads reuse both. See [
 | `alertmanager_alerts` | Gauge | `state`: `active`, `suppressed` |
 | `alertmanager_alerts_received_total` | Counter | `status`: `firing`, `resolved` |
 | `alertmanager_alerts_invalid_total` | Counter | |
-| `alertmanager_alert_batches_rejected_total` | Counter | `reason` = `body`, `group_limit`, `history`, `routing`, `shutdown` |
+| `alertmanager_alert_batches_rejected_total` | Counter | `reason` = `body`, `routing`, `shutdown` |
 | `alertmanager_silences` | Gauge | `state`: `pending`, `active`, `expired` |
 | `alertmanager_dispatcher_aggregation_groups` | Gauge | |
-| `alertmanager_dispatcher_aggregation_group_limit` | Gauge | Zero means unlimited |
 | `alertmanager_group_size` | Histogram | Members at flush start |
 | `alertmanager_group_flushes_total` | Counter | `outcome` = `firing`, `resolved`, `history_only`, `suppressed`, `skipped`, `failed`, `interrupted` |
 | `alertmanager_notifications_total` | Counter | `team`, `node` |

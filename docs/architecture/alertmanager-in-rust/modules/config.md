@@ -12,7 +12,6 @@ pub fn reload(path: &Path, previous: &Config) -> Result<Config, ConfigError>;
 
 pub struct Global {
     pub resolve_timeout: Duration,
-    pub max_groups: usize,
 }
 pub struct Config {
     pub global: Global,
@@ -74,7 +73,6 @@ pub struct Problem { pub path: String, pub message: String }
 teams_dir: teams
 global:
   resolve_timeout: 5m          # for alerts sent without an end time
-  max_groups: 0               # 0 allows unlimited live groups
 
 route:                         # required
   name: fallback
@@ -130,7 +128,6 @@ General and team files use separate schemas for field validation and YAML error 
 - an undefined time interval, a duplicate route, rule or interval name, or an empty name
 - a `receivers` value other than a map with nonblank string keys and string values
 - `group_by` with `...` together with other names, or with a duplicate
-- a negative `max_groups`
 - `group_interval`, `repeat_interval` or `resolve_timeout` of zero (`group_wait` may be zero)
 
 These keys of the original get their own message, with a short example of the CEL form:

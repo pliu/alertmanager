@@ -30,7 +30,6 @@ use yaml::Node;
 pub struct Global {
     #[serde(serialize_with = "serialize_duration")]
     pub resolve_timeout: Duration,
-    pub max_groups: usize,
 }
 
 #[derive(Debug)]
@@ -136,20 +135,6 @@ fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> 
         validation.duration(&global, "resolve_timeout", DEFAULT_RESOLVE, false)
     });
 
-    let max_groups = root
-        .get("global")
-        .and_then(|g| g.get("max_groups"))
-        .map_or(0, |node| {
-            node.unsigned()
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or_else(|| {
-                    validation.problem(
-                        node.path,
-                        format!("expected a value from 0 through {}", usize::MAX),
-                    );
-                    0
-                })
-        });
     let mut time_intervals = BTreeMap::new();
     let mut interval_names = BTreeSet::new();
     for node in root.list("time_intervals") {
@@ -195,10 +180,7 @@ fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> 
         });
     }
     Ok(Config {
-        global: Global {
-            resolve_timeout,
-            max_groups,
-        },
+        global: Global { resolve_timeout },
         route: route
             .expect("validated configuration has a root route")
             .into_fallback(),

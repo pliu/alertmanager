@@ -1,4 +1,4 @@
-//! Plan each fingerprint once per batch and cache admitted firing routes.
+//! Plan each fingerprint once per batch and cache firing routes.
 use super::{Router, Target};
 use crate::alerts::{Alert, Fingerprint, LabelSet};
 use chrono::{DateTime, Utc};
@@ -14,7 +14,6 @@ static MAX_JOBS: LazyLock<usize> = LazyLock::new(|| {
         .min(8)
 });
 
-#[derive(Clone)]
 pub(super) struct Matches {
     pub(super) targets: Vec<Target>,
     pub(super) receivers: Arc<[String]>,
@@ -38,7 +37,7 @@ impl Matches {
     }
 }
 
-/// Keep the matched routes attached to the exact alerts admitted for publication.
+/// Keep the matched routes attached to the alerts in input order.
 pub(crate) struct Batch<T>(pub(super) Vec<(T, Arc<Matches>)>);
 
 // Preserve input order, including multiple updates for one fingerprint.
@@ -65,10 +64,6 @@ impl<T: Borrow<Alert>> Lookups<T> {
 }
 
 impl Batch<Alert> {
-    pub(super) fn has_resolutions(&self, now: DateTime<Utc>) -> bool {
-        self.0.iter().any(|(alert, _)| !alert.is_firing(now))
-    }
-
     pub(super) fn store(self, mut put: impl FnMut(Alert) -> Arc<Alert>) -> Batch<Arc<Alert>> {
         let mut latest = BTreeMap::new();
         for (alert, matches) in self.0 {
@@ -186,7 +181,6 @@ impl Planner {
         Ok(lookups.finish(&self.router, results.into_iter().flatten().collect()))
     }
 
-    // Cache only after all capacity checks have succeeded.
     pub(super) fn cache_routes(&self, batch: &Batch<Arc<Alert>>, now: DateTime<Utc>) {
         let mut routes = self.routes.write().unwrap();
         for (alert, matches) in &batch.0 {

@@ -109,9 +109,7 @@ pub(super) async fn receive(
         use crate::pipeline::IngestError;
         reject(match error {
             IngestError::ShuttingDown => "shutdown",
-            IngestError::GroupLimit => "group_limit",
             IngestError::Routing => "routing",
-            IngestError::History => "history",
         });
         ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
     })?;

@@ -87,14 +87,8 @@ fn single_line(text: &str) -> String {
 }
 
 async fn scrape(State(app): State<Arc<App>>) -> Response {
-    let ((firing, groups, limit), evaluation) = app
-        .snapshot(|pipeline, now| {
-            (
-                app.alerts().firing(now),
-                pipeline.group_count(),
-                pipeline.config.global.max_groups,
-            )
-        })
+    let ((firing, groups), evaluation) = app
+        .snapshot(|pipeline, now| (app.alerts().firing(now), pipeline.group_count()))
         .await;
     let now = evaluation.now();
     let mut alerts = [0; 2];
@@ -110,14 +104,10 @@ async fn scrape(State(app): State<Arc<App>>) -> Response {
         silences[state(&silence, now) as usize] += 1;
     }
 
-    match app.metrics().encode(
-        alerts,
-        silences,
-        groups,
-        limit,
-        app.store().outbox().stats(),
-        now,
-    ) {
+    match app
+        .metrics()
+        .encode(alerts, silences, groups, app.store().outbox().stats(), now)
+    {
         Ok(body) => ([(CONTENT_TYPE, prometheus::TEXT_FORMAT)], body).into_response(),
         Err(error) => {
             tracing::error!(%error, "failed to encode metrics");

@@ -16,7 +16,7 @@ use crate::suppression::AlertState;
 
 const ALERT_STATES: [&str; 2] = [AlertState::Active.as_str(), AlertState::Suppressed.as_str()];
 const ALERT_STATUSES: [&str; 2] = ["firing", "resolved"];
-const REJECTIONS: [&str; 5] = ["body", "shutdown", "group_limit", "routing", "history"];
+const REJECTIONS: [&str; 3] = ["body", "shutdown", "routing"];
 
 pub(crate) struct Metrics {
     registry: prometheus::Registry,
@@ -28,7 +28,6 @@ pub(crate) struct Metrics {
     pub(crate) alerts_invalid: IntCounter,
     silences: IntGaugeVec,
     groups: IntGauge,
-    group_limit: IntGauge,
     pub(crate) rejected: IntCounterVec,
     pub(crate) flushes: FlushMetrics,
     pub(crate) preflight: Histogram,
@@ -52,7 +51,7 @@ impl Metrics {
         .unwrap();
         let alerts_received = register_int_counter_vec_with_registry!(
             "alertmanager_alerts_received_total",
-            "Valid HTTP alert entries in admitted batches, including refreshes and replays.",
+            "Valid HTTP alert entries in accepted batches, including refreshes and replays.",
             &["status"],
             registry
         )
@@ -78,7 +77,7 @@ impl Metrics {
         .unwrap();
         let rejected = register_int_counter_vec_with_registry!(
             "alertmanager_alert_batches_rejected_total",
-            "HTTP alert batches rejected before admission by reason.",
+            "HTTP alert batches rejected before publication by reason.",
             &["reason"],
             registry
         )
@@ -163,11 +162,6 @@ impl Metrics {
                     registry
                 ).unwrap(),
             },
-            group_limit: register_int_gauge_with_registry!(
-                "alertmanager_dispatcher_aggregation_group_limit",
-                "Configured maximum group count, or zero for unlimited.",
-                registry
-            ).unwrap(),
             preflight: register_histogram_with_registry!(
                 HistogramOpts::new("alertmanager_config_reload_preflight_duration_seconds",
                     "Time holding exclusive ingestion access while staging a reload, excluding drain."),
@@ -226,7 +220,6 @@ impl Metrics {
         alerts: [i64; 2],
         silences: [i64; 3],
         groups: usize,
-        group_limit: usize,
         outbox: crate::store::OutboxStats,
         now: DateTime<Utc>,
     ) -> prometheus::Result<Vec<u8>> {
@@ -241,8 +234,6 @@ impl Metrics {
                     .set(count);
             }
             self.groups.set(groups as i64);
-            self.group_limit
-                .set(group_limit.try_into().unwrap_or(i64::MAX));
             self.pending.set(outbox.pending as i64);
             self.oldest.set(outbox.oldest.map_or(0.0, |old| {
                 (now - old).num_milliseconds().max(0) as f64 / 1000.0

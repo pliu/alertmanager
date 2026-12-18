@@ -48,11 +48,7 @@ pub struct AlertStore {
 struct StoreState {
     alerts: BTreeMap<Fingerprint, Arc<Alert>>,
     revision: u64,
-    // Keep fingerprints alone for the resolution replay window after cleanup.
-    recently_ended: BTreeMap<DateTime<Utc>, HashSet<Fingerprint>>,
 }
-
-const REPLAY_WINDOW: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 
 impl AlertStore {
     pub fn new() -> Self {
@@ -108,19 +104,6 @@ impl AlertStore {
             .collect()
     }
 
-    pub(crate) fn known_resolution(&self, fp: Fingerprint, now: DateTime<Utc>) -> bool {
-        let state = self.state.lock().unwrap();
-        match state.alerts.get(&fp) {
-            Some(a) => !a.is_firing(now),
-            None => state
-                .recently_ended
-                .iter()
-                .rev()
-                .take_while(|(at, _)| now.signed_duration_since(**at) < REPLAY_WINDOW)
-                .any(|(_, bucket)| bucket.contains(&fp)),
-        }
-    }
-
     pub(crate) fn collect_garbage(&self, now: DateTime<Utc>) -> Vec<Arc<Alert>> {
         let mut state = self.state.lock().expect("alert store lock poisoned");
         let mut resolved = Vec::new();
@@ -131,16 +114,6 @@ impl AlertStore {
             }
             firing
         });
-        state
-            .recently_ended
-            .retain(|at, _| now.signed_duration_since(*at) < REPLAY_WINDOW);
-        if !resolved.is_empty() {
-            state
-                .recently_ended
-                .entry(now)
-                .or_default()
-                .extend(resolved.iter().map(|a| a.labels.fingerprint()));
-        }
         resolved
     }
 
@@ -369,10 +342,6 @@ mod tests {
         );
         assert_eq!(store.fingerprints(), HashSet::from(expected));
         assert!(store.collect_garbage(now()).is_empty());
-        assert!(store.known_resolution(boundary.labels.fingerprint(), now()));
-        assert!(
-            !store.known_resolution(boundary.labels.fingerprint(), now() + TimeDelta::minutes(5))
-        );
         let reinserted = store.put((*boundary).clone(), now());
         assert!(reinserted.revision > boundary.revision);
     }

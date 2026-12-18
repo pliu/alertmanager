@@ -4,7 +4,7 @@ use super::{
     ingestion::{Ingestion, Turn},
     log_config_error, log_config_warnings,
 };
-use crate::config::{self, Config, ConfigError, Problem};
+use crate::config::{self, Config};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -242,26 +242,14 @@ impl PipelineRuntime {
         let _preflight = self.resources.metrics.preflight.start_timer();
         let current = self.pipelines.read().await.active();
         let now = self.resources.clock.now();
-        if !replacement
+        replacement
             .dispatcher
-            .stage_from(
-                &current.dispatcher,
-                self.resources.alerts.firing(now),
-                now,
-                replacement.config.global.max_groups,
-            )
+            .stage_from(&current.dispatcher, self.resources.alerts.firing(now), now)
             .await
             .map_err(|error| {
-                tracing::error!(%error,"reload routing worker failed");
+                tracing::error!(%error, "reload routing worker failed");
                 ReloadError::Routing
-            })?
-        {
-            return Err(ConfigError::from(Problem {
-                path: "global.max_groups".into(),
-                message: "limit is too small for existing alerts".into(),
-            })
-            .into());
-        }
+            })?;
         let mut pipelines = self.pipelines.write().await;
         let _running = self.ensure_running()?;
         current.dispatcher.begin_drain(SHUTDOWN_GRACE);

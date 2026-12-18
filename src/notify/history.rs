@@ -3,28 +3,12 @@ use super::{DecideInput, Decision, FlushAlerts, decide};
 use crate::{
     alerts::Fingerprint,
     dispatch::Flush,
-    dispatch::ResolutionHistory,
-    store::{NotificationEntry, NotificationKey, StoreError, next_updated_at},
+    store::{NotificationEntry, NotificationKey, next_updated_at},
     time::{checked_add_rfc3339, rfc3339_millis},
 };
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
-
-#[async_trait::async_trait]
-impl ResolutionHistory for super::Notifier {
-    type Error = StoreError;
-
-    async fn settle(&self) -> Result<(), StoreError> {
-        self.store.settle_notifications().await
-    }
-
-    fn owes(&self, key: &str, member: Fingerprint, now: DateTime<Utc>) -> bool {
-        self.store
-            .notification(&NotificationKey::for_group(key.to_owned()))
-            .is_some_and(|entry| entry.knows(member, now))
-    }
-}
 
 impl NotificationEntry {
     fn deadline_ms(&self, fp: Fingerprint) -> i64 {

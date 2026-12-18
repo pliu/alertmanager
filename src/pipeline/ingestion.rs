@@ -1,4 +1,4 @@
-//! Plan concurrently within one generation, then admit batches in registration order.
+//! Plan concurrently within one generation, then publish batches in registration order.
 use chrono::{DateTime, Utc};
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -7,12 +7,12 @@ use crate::time::Clock;
 pub(super) struct Ingestion {
     registration: Mutex<()>,
     generation: RwLock<()>,
-    admission: Mutex<()>,
+    publication: Mutex<()>,
 }
 
 pub(super) struct Turn<'a> {
     pub now: DateTime<Utc>,
-    _admission: MutexGuard<'a, ()>,
+    _publication: MutexGuard<'a, ()>,
     _generation: RwLockReadGuard<'a, ()>,
 }
 
@@ -22,7 +22,7 @@ impl Ingestion {
             registration: Mutex::new(()),
             // Bound memory retained by batches waiting for publication.
             generation: RwLock::with_max_readers((), 8),
-            admission: Mutex::new(()),
+            publication: Mutex::new(()),
         }
     }
 
@@ -43,9 +43,9 @@ impl Ingestion {
 
         // Enqueue before releasing registration, even at the end of a
         // Tokio task budget. Cancellation drops the FIFO waiter or guard.
-        let (admission, output) = tokio::join!(
+        let (publication, output) = tokio::join!(
             biased;
-            tokio::task::unconstrained(self.admission.lock()),
+            tokio::task::unconstrained(self.publication.lock()),
             async {
                 drop(registration);
                 plan(now).await
@@ -54,7 +54,7 @@ impl Ingestion {
         (
             Turn {
                 now,
-                _admission: admission,
+                _publication: publication,
                 _generation: generation,
             },
             output,
@@ -63,7 +63,7 @@ impl Ingestion {
 
     #[cfg(test)]
     pub async fn pause_publication(&self) -> MutexGuard<'_, ()> {
-        self.admission.lock().await
+        self.publication.lock().await
     }
 }
 
@@ -101,23 +101,10 @@ impl App {
             .await;
         let (pipeline, batch) = plan?;
         let now = turn.now;
-        let admitted = pipeline
-            .dispatcher
-            .admit(
-                batch,
-                pipeline.config.global.max_groups,
-                now,
-                |fp| self.alerts().known_resolution(fp, now),
-                self.runtime.resources.notifier.as_ref(),
-            )
-            .await
-            .map_err(|err| {
-                tracing::error!(%err, "cannot check pending resolutions");
-                IngestError::History
-            })?
-            .ok_or(IngestError::GroupLimit)?;
         self.publish_batch(turn, || {
-            admitted.publish(|alert| self.alerts().put(alert, now))
+            pipeline
+                .dispatcher
+                .store_and_publish(batch, now, |alert| self.alerts().put(alert, now))
         })
         .await
     }

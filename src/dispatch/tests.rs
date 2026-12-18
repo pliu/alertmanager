@@ -527,7 +527,7 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
     );
     sent.recv().await.unwrap();
     let (next, _, mut flushes) = scripted(route(0, 30), []);
-    assert!(next.stage_from(&old, Vec::new(), EPOCH, 0).await.unwrap());
+    next.stage_from(&old, Vec::new(), EPOCH).await.unwrap();
     // An exact replay is already covered by the old flush. A metadata
     // correction is a new revision that the old dispatcher never saw.
     next.insert(alert("done", 3, -5, 0));
@@ -610,7 +610,7 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
     }
     assert_eq!(dispatcher.planner.cached_count(), 1);
 
-    // The same workload through reload must fit atomically and select the
+    // The same workload through reload must select the
     // same branches, including fallback and repeated fingerprints.
     let (mut replacement, _, _) = scripted(route(30, 60), []);
     replacement.planner.router = dispatcher.planner.router.clone();
@@ -628,19 +628,10 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
                 .map(|t| (t.key.clone(), a.labels.fingerprint()))
         })
         .collect();
-    assert!(
-        !replacement
-            .stage_from(&dispatcher, live.clone(), EPOCH, 1)
-            .await
-            .unwrap()
-    );
-    assert_eq!(replacement.group_count(), 0);
-    assert!(
-        replacement
-            .stage_from(&dispatcher, live, EPOCH, 0)
-            .await
-            .unwrap()
-    );
+    replacement
+        .stage_from(&dispatcher, live, EPOCH)
+        .await
+        .unwrap();
     let actual: std::collections::BTreeSet<_> = replacement
         .groups()
         .into_iter()
@@ -672,19 +663,14 @@ async fn changing_the_interval_never_restarts_the_initial_wait() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn preflight_time_is_used_for_cache_admission() {
+async fn preflight_time_determines_which_routes_are_cached() {
     let mut root = route(30, 60);
     root.receivers.insert("slack".into(), "ops".into());
     let (old, _, _) = scripted(root.clone(), []);
     let (replacement, _, _) = scripted(root, []);
     old.insert(alert("A", 1, 0, 1));
     // Preflight t=1 classified the alert as ended. The clock now reads t=0.
-    assert!(
-        replacement
-            .stage_from(&old, vec![], at(1), 0)
-            .await
-            .unwrap()
-    );
+    replacement.stage_from(&old, vec![], at(1)).await.unwrap();
     assert_eq!(replacement.planner.cached_count(), 0);
 }
 

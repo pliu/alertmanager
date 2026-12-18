@@ -81,8 +81,7 @@ impl Dispatcher {
         current: &Self,
         firing: Vec<Arc<Alert>>,
         now: DateTime<Utc>,
-        limit: usize,
-    ) -> Result<bool, tokio::task::JoinError> {
+    ) -> Result<(), tokio::task::JoinError> {
         let (mut latest, pending) = current.preflight(now);
         for alert in firing {
             keep_latest(&mut latest, alert);
@@ -92,11 +91,8 @@ impl Dispatcher {
         let live = latest.into_values().filter(|a| a.is_firing(now)).collect();
         let mut batch = self.planner.plan(live).await?;
         self.restore_pending(&mut batch, pending);
-        if !self.fits_group_limit(&batch, limit) {
-            return Ok(false);
-        }
         self.stage(batch, now);
-        Ok(true)
+        Ok(())
     }
 
     // Keep the latest revision per fingerprint. Only pending resolutions

@@ -45,12 +45,8 @@ pub struct Pipeline {
 pub enum IngestError {
     #[error("server is shutting down")]
     ShuttingDown,
-    #[error("global.max_groups exceeded")]
-    GroupLimit,
     #[error("route evaluation failed")]
     Routing,
-    #[error("notification history unavailable")]
-    History,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -171,7 +167,7 @@ impl Pipeline {
         self.dispatcher.groups()
     }
     /// Evaluate the pinned routing tree without consulting or populating the
-    /// live route cache, reserving capacity, or publishing the alert.
+    /// live route cache or publishing the alert.
     pub(crate) fn preview_routes(&self, labels: &LabelSet) -> Prediction {
         self.dispatcher.preview(labels)
     }

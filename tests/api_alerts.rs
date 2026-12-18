@@ -993,26 +993,6 @@ async fn rejects_starts_after_the_default_end() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn group_limit_rejects_new_groups_before_publishing_any_alerts() {
-    let (app, router) = setup(&BASIC.replace("resolve_timeout: 7m", "max_groups: 1"));
-    let one = r#"[{"labels":{"alertname":"A"}}]"#;
-    let two = r#"[{"labels":{"alertname":"A"}},{"labels":{"alertname":"B"}}]"#;
-    assert_eq!(
-        post(&router, two).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert!(app.alerts().firing(now()).is_empty());
-    empty_ok(post(&router, one).await).await;
-    empty_ok(post(&router, one).await).await;
-    assert_eq!(
-        post(&router, two).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(app.active_pipeline().await.groups().len(), 1);
-    assert_eq!(app.alerts().firing(now()).len(), 1);
-}
-
-#[tokio::test(start_paused = true)]
 async fn nullable_alert_fields_and_generated_times_round_trip() {
     let (_, router) = setup(BASIC);
     tokio::time::advance(Duration::from_micros(617)).await;

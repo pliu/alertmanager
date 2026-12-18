@@ -101,7 +101,7 @@ fn assert_initial_metrics(scrape: &Scrape) {
         r#"{node="port",team="data"}"#,
         r#"{node="scheduled",team="data"}"#,
     ];
-    let specs: [(&str, &str, &[&str]); 22] = [
+    let specs: [(&str, &str, &[&str]); 21] = [
         (
             "alerts",
             "gauge",
@@ -126,7 +126,6 @@ fn assert_initial_metrics(scrape: &Scrape) {
         ("outbox_pending", "gauge", &[""]),
         ("outbox_oldest_age_seconds", "gauge", &[""]),
         ("outbox_retries_total", "counter", &[""]),
-        ("dispatcher_aggregation_group_limit", "gauge", &[""]),
         ("config_reload_preflight_duration_seconds", "histogram", &[]),
         (
             "alert_batches_rejected_total",
@@ -134,9 +133,7 @@ fn assert_initial_metrics(scrape: &Scrape) {
             &[
                 r#"{reason="body"}"#,
                 r#"{reason="shutdown"}"#,
-                r#"{reason="group_limit"}"#,
                 r#"{reason="routing"}"#,
-                r#"{reason="history"}"#,
             ],
         ),
         (
@@ -187,7 +184,6 @@ fn assert_initial_metrics(scrape: &Scrape) {
         assert!(actual.eq(&expected), "{name} has unexpected series");
         for series in expected {
             let value = match name {
-                "dispatcher_aggregation_group_limit" => 10.0,
                 "config_last_reload_successful" | "build_info" => 1.0,
                 "config_last_reload_success_timestamp_seconds" => now().timestamp() as f64,
                 _ => 0.0,
@@ -238,7 +234,6 @@ async fn metrics_report_current_state_and_lifecycle_events() {
     });
     let yaml = r#"
 teams_dir: teams
-global: {max_groups: 10}
 route:
   name: fallback
   receivers: {}
@@ -527,10 +522,10 @@ async fn application_registries_do_not_share_alert_counters() {
 }
 
 #[tokio::test]
-async fn staged_multi_team_matches_use_normal_group_admission() {
+async fn staged_alerts_are_indexed_once_across_teams() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("alertmanager.yml");
-    fs::write(&path, "teams_dir: teams\nglobal: {max_groups: 2}\nroute: {name: fallback, receivers: {}}\ninhibit_rules:\n- selector: 'int(source.labels.port) > 0 && target.labels.alertname == \"unused\"'").unwrap();
+    fs::write(&path, "teams_dir: teams\nroute: {name: fallback, receivers: {}}\ninhibit_rules:\n- selector: 'int(source.labels.port) > 0 && target.labels.alertname == \"unused\"'").unwrap();
     for id in ["one", "two"] {
         let folder = dir.path().join("teams").join(id);
         fs::create_dir_all(&folder).unwrap();
@@ -583,9 +578,9 @@ async fn staged_multi_team_matches_use_normal_group_admission() {
 }
 
 #[tokio::test]
-async fn concurrent_plans_publish_in_order_and_compete_for_the_last_group_slot() {
+async fn concurrent_plans_publish_in_order_after_cancellation() {
     let (app, router) = common::app_and_router(
-        "global: {max_groups: 1}\nroute: {name: fallback, receivers: {}, group_by: [alertname], group_wait: 1h}",
+        "route: {name: fallback, receivers: {}, group_by: [alertname], group_wait: 1h}",
         "route: {name: root, routes: [{name: main, selector: 'int(labels.alertname) > 0', receivers: {}}]}",
         Arc::new(Store::in_memory()),
     );
@@ -616,7 +611,7 @@ async fn concurrent_plans_publish_in_order_and_compete_for_the_last_group_slot()
         assert!(futures_util::poll!(request).is_pending());
     }
     // Every nonnumeric name causes a CEL evaluation error and takes the
-    // fallback. All four have routed despite admission still being blocked.
+    // fallback. All four have routed while publication is blocked.
     let metrics = Scrape::get(&router).await;
     assert_eq!(
         metrics.samples[r#"selector_errors_total{kind="route"}"#],
@@ -632,19 +627,20 @@ async fn concurrent_plans_publish_in_order_and_compete_for_the_last_group_slot()
     assert!(futures_util::poll!(&mut second).is_pending());
     empty_ok(first.await).await;
     empty_ok(second.await).await;
-    assert_eq!(other.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    empty_ok(other.await).await;
     let samples = Scrape::get(&router).await.samples;
-    assert_eq!(samples["dispatcher_aggregation_group_limit"], 1.0);
-    assert_eq!(
-        samples[r#"alert_batches_rejected_total{reason="group_limit"}"#],
-        1.0
-    );
-    assert_eq!(samples[r#"alerts_received_total{status="firing"}"#], 2.0);
+    assert_eq!(samples[r#"alerts_received_total{status="firing"}"#], 3.0);
     let groups = app.active_pipeline().await.groups();
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].alerts[0].annotations["version"], "2");
-    assert_eq!(groups[0].alerts[0].revision, 2);
-    assert_eq!(app.alerts().fingerprints().len(), 1);
+    assert_eq!(groups.len(), 2);
+    for (name, revision) in [("one", 2), ("other", 3)] {
+        let group = groups
+            .iter()
+            .find(|g| g.labels["alertname"] == name)
+            .unwrap();
+        assert_eq!(group.alerts[0].revision, revision);
+        assert_eq!(group.alerts[0].annotations["version"], revision.to_string());
+    }
+    assert_eq!(app.alerts().fingerprints().len(), 2);
     app.shutdown().await;
 }
 
@@ -782,5 +778,4 @@ async fn body_rejections_exclude_dry_runs_and_count_invalid_entries_separately()
         1.0
     );
     assert_eq!(samples["alerts_invalid_total"], 2.0);
-    assert_eq!(samples["dispatcher_aggregation_group_limit"], 0.0);
 }

@@ -4,9 +4,9 @@
 
 Finds the routes of an alert, collects alerts into groups and decides when a group is flushed. It does not decide what is sent.
 
-`prediction.rs` provides the read-only `Router::predict` operation used by offline `amtool config routes test` and live API dry runs. Both evaluate the same selectors in tree order and build the same group targets as ingestion. They collect selector failures for the caller without accessing live caches, admission state or notification history.
+`prediction.rs` provides the read-only `Router::predict` operation used by offline `amtool config routes test` and live API dry runs. Both evaluate the same selectors in tree order and build the same group targets as ingestion. They collect selector failures for the caller without accessing live caches or notification history.
 
-`planning.rs` owns the routing cache and builds ordered batches. `admission.rs` checks capacity and filters settled resolution replays. Ingestion publishes only through an admitted batch bound to the dispatcher that checked it. `mod.rs` maintains group membership and `scheduler.rs` runs timers and flushes.
+`planning.rs` owns the routing cache and builds ordered batches. Ingestion merges each planned batch into the alert store and publishes the resulting group updates in registration order. A replayed resolution can recreate a group until its first flush. The notifier checks that group’s history before emitting a resolution. `mod.rs` maintains group membership and `scheduler.rs` runs timers and flushes.
 
 `handoff.rs` captures the latest revision per fingerprint and the ended members of each pending branch for reload preflight. The dispatcher uses the same bounded parallel planner as ingestion for live alerts. It restores pending resolutions from each saved group independently. Preflight holds exclusive access to the generation until the replacement is staged. A routing worker failure leaves the previous generation running and returns HTTP 503. During drain the replacement accepts updates with its timers stopped. Once the old timers exit, the final handoff copies deadlines and sorted fingerprints without retaining alert payloads. Reconciliation drops inherited resolutions that the old dispatcher has finished processing and preserves newer submissions before timers start.
 
@@ -53,7 +53,7 @@ pub(crate) struct Flush {
 
 ## Interactions
 
-- `pipeline` shares a batch routing plan across admission, dispatch and receiver queries. `api` reads group snapshots.
+- `pipeline` shares a batch routing plan across dispatch and receiver queries. `api` reads group snapshots.
 - Groups call `notify` through `Flusher`.
 - `cli` uses `Router` to test routes without a server.
 
@@ -75,7 +75,7 @@ Each dispatcher keeps an in-memory map from the fingerprint of the complete labe
 
 The dispatcher snapshots cached matches under a read lock and releases it before evaluating selectors. Each distinct missing fingerprint is evaluated once per batch. Large batches split those fingerprints across bounded workers. A worker traverses the trees in configuration order for each alert, so sibling stopping rules and the general fallback are unchanged. The dispatcher reassembles the results in input order, including repeated updates to one alert.
 
-Only admitted firing alerts populate the cache. Cleanup removes entries for alerts that leave the store. A reload builds a separate cache by routing the live alerts through the replacement configuration. A failed reload leaves the current cache intact. The cache is never written to disk.
+Only firing alerts populate the cache. Cleanup removes entries for alerts that leave the store. A reload builds a separate cache by routing the live alerts through the replacement configuration. A failed reload leaves the current cache intact. The cache is never written to disk.
 
 ### Route and group keys
 

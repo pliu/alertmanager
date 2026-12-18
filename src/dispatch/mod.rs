@@ -1,11 +1,9 @@
-mod admission;
 mod handoff;
 mod planning;
 mod prediction;
 mod router;
 mod scheduler;
 
-pub(crate) use admission::ResolutionHistory;
 #[cfg(test)]
 use handoff::Deadlines;
 use planning::Batch;
@@ -121,6 +119,22 @@ impl Dispatcher {
     #[cfg(test)]
     fn insert(&self, alert: Arc<Alert>) {
         self.publish(self.planner.route([alert]));
+    }
+
+    pub(crate) async fn plan(
+        &self,
+        alerts: Vec<Alert>,
+    ) -> Result<Batch<Alert>, tokio::task::JoinError> {
+        self.planner.plan(alerts).await
+    }
+
+    pub(crate) fn store_and_publish(
+        &self,
+        batch: Batch<Alert>,
+        now: DateTime<Utc>,
+        put: impl FnMut(Alert) -> Arc<Alert>,
+    ) {
+        self.publish_at(batch.store(put), now);
     }
 
     pub(crate) fn sources(&self) -> Snapshot {

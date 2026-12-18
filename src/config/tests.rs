@@ -237,13 +237,12 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
 #[test]
 fn structural_errors_collect_siblings_and_respect_the_document_schema() {
     let error = errors(
-        "global: {resolve_timeout: 5, max_groups: -1}\nroute: {name: 1, receivers: {slack: [], email: false}}",
+        "global: {resolve_timeout: 5}\nroute: {name: 1, receivers: {slack: [], email: false}}",
     );
     check_paths(
         &error,
         &[
             "global.resolve_timeout",
-            "global.max_groups",
             "route.name",
             "route.receivers.slack",
             "route.receivers.email",
@@ -282,7 +281,6 @@ fn structural_errors_report_one_problem_with_its_path() {
             "route: {name: fallback}\nreceivers: {name: default}",
             "receivers",
         ),
-        ("global: {max_groups: -1}", "global.max_groups"),
     ] {
         check_paths(&errors(yaml), &[path]);
     }
@@ -599,22 +597,11 @@ fn malformed_flow_mapping_keys_do_not_leak_values() {
 }
 
 #[test]
-fn group_limit_validates_and_serializes() {
-    let defaults = config(BASIC);
-    assert_eq!(defaults.global.max_groups, 0);
-    let limits = config(&format!("global: {{max_groups: 24}}\n{BASIC}"));
-    let output = yaml::GENERAL.read(&limits.to_redacted_yaml()).unwrap();
-    assert_eq!(output["global"]["max_groups"], 24);
-    check_paths(
-        &errors(&format!("global: {{max_groups: -1}}\n{BASIC}")),
-        &["global.max_groups"],
-    );
-    check_paths(
-        &errors(&format!(
-            "global: {{max_reload_buffer_alerts: 10}}\n{BASIC}"
-        )),
-        &["global.max_reload_buffer_alerts"],
-    );
+fn rejects_removed_global_limits() {
+    for key in ["max_groups", "max_reload_buffer_alerts"] {
+        let error = errors(&format!("global: {{{key}: 10}}\n{BASIC}"));
+        check_paths(&error, &[&format!("global.{key}")]);
+    }
 }
 
 #[test]

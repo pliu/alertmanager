@@ -127,7 +127,6 @@ def write_config(path, webhook, upstream, *, teams=None, dense=False, **settings
             branch["name"] = branch["receiver"]
             branch["receivers"] = {"audit": branch.pop("receiver")}
         if teams:
-            general.setdefault("global", {})["max_groups"] = teams
             general["route"]["group_interval"] = "1h"
         for i in range(teams or 1):
             folder = path.parent / "teams" / f"t{i}"

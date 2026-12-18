@@ -58,13 +58,13 @@ Only `labels` is required. Unknown fields are ignored. A time that is absent, `n
 
 After applying defaults, the server rejects an end before the start. An end time from `resolve_timeout` sets `ends_at_defaulted`. Annotations with empty values are dropped.
 
-Both ingestion and dry run accept null `annotations` and `generatorURL` as empty values. Generated alert timestamps have millisecond precision. An alert is also invalid if it has no non-empty label or an empty label name. If the valid alerts would exceed `global.max_groups`, the entire batch is rejected with HTTP 503. Otherwise valid alerts are stored. If some are invalid, the response is 400 and lists the index and reason of each.
+Both ingestion and dry run accept null `annotations` and `generatorURL` as empty values. Generated alert timestamps have millisecond precision. An alert is also invalid if it has no non-empty label or an empty label name. Ingestion stores the valid alerts. If some are invalid, the response is 400 and lists the index and reason of each.
 
 ### Previewing alerts
 
 `POST /api/v2/alerts/dry-run` accepts the same JSON array as [alert ingestion](#receiving-alerts). Even a single alert goes in an array. The usual media type, body size, label and timestamp checks apply. Only labels affect route selection.
 
-A successful response contains one preview per input in the same order, including repeated fingerprints. An empty array returns `[]`. A bare object or an invalid batch returns HTTP 400. The server lists all invalid entries by zero-based index using the same JSON error string as ingestion. A mixed batch produces no partial preview. Real ingestion still accepts the valid entries subject to admission checks.
+A successful response contains one preview per input in the same order, including repeated fingerprints. An empty array returns `[]`. A bare object or an invalid batch returns HTTP 400. The server lists all invalid entries by zero-based index using the same JSON error string as ingestion. A mixed batch produces no partial preview. Real ingestion still accepts the valid entries.
 
 For example, with the bundled configuration this alert reaches the general fallback.
 
@@ -95,7 +95,7 @@ For example, with the bundled configuration this alert reaches the general fallb
 - `groups` lists direct matches in team and tree traversal order. A team match includes `team`. Only the single fallback omits it. Each match carries its own `receivers` map, which defaults to `{}`. Multiple nodes can produce distinct groups with identical maps. A predicted group can be new or already exist.
 - A runtime selector error counts as a failed match. The response still returns HTTP 200 and includes an entry with `team`, `node` and `message` in `selectorErrors` for each failing selector visited. Skipped siblings do not run. Dry runs leave production selector counters and diagnostic rate limits untouched.
 - The [offline CLI](cli.md#configuration) returns this same array format for one label set with `--output json`. All entries in an HTTP request share one reference time and one snapshot of the incoming pipeline. During reload drain that is the validated replacement, including retained teams. A later submission can see a different configuration.
-- This operation evaluates routing only. It bypasses the live cache, admission limits, publication, suppression, timers, deduplication and downstream delivery. Even an already ended alert gets a routing prediction. A match makes no promise of delivery.
+- This operation evaluates routing only. It bypasses the live cache, publication, suppression, timers, deduplication and downstream delivery. Even an already ended alert gets a routing prediction. A match makes no promise of delivery.
 
 ### Returned alerts and groups
 
@@ -188,7 +188,7 @@ An error response has a JSON string as its body, as in the original, for example
 | 413 | Body larger than 10 MiB |
 | 415 | `POST` without `Content-Type: application/json` |
 | 500 | The store failed; details are only logged |
-| 503 | Shutdown or group capacity exceeded |
+| 503 | Shutdown or routing worker failure |
 
 If a silence request contains `matchers`, the response is 400 and explains that `selector` is required, with an example. Other unknown fields in a silence request are also an error, so that typing mistakes are noticed.
 
