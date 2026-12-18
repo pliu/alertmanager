@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -129,22 +129,7 @@ impl Silences {
                 .selectors
                 .compile(&source)
                 .map_err(|error| SilenceError::Invalid(format!("selector: {error}")))?;
-            // Every real alert has a nonempty label set. The empty-map
-            // check alone misses selectors such as size(labels) > 0.
-            // Use disjoint samples so a predicate for one key or value can
-            // still pass. This is a guard against accidental global mutes.
-            static SAMPLES: LazyLock<[LabelSet; 2]> = LazyLock::new(|| {
-                [
-                    ("alertmanager_silence_probe", "example"),
-                    ("__other_label__", "1"),
-                ]
-                .map(|(k, v)| LabelSet::new([(k.into(), v.into())].into()).unwrap())
-            });
-            if selector.matches(&LabelSet::empty()).unwrap_or(false)
-                || SAMPLES
-                    .iter()
-                    .all(|sample| selector.matches(sample).unwrap_or(false))
-            {
+            if selector.matches(&LabelSet::empty()).unwrap_or(false) {
                 return Err(SilenceError::Invalid(
                     "selector: at least one condition must require a label".into(),
                 ));

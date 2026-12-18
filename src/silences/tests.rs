@@ -41,12 +41,14 @@ fn labels(env: &str) -> LabelSet {
 }
 
 #[tokio::test(start_paused = true)]
-async fn selective_silences_can_use_dynamic_label_names() {
+async fn silences_can_match_any_nonempty_label_set() {
     let (_, _, silences) = setup();
     for selector in [
         r#"labels.exists(k, k.startsWith("env"))"#,
-        r#"labels.alertmanager_silence_probe == "example""#,
         r#"labels.alertname != """#,
+        "size(labels) > 0",
+        "labels.exists(k, true)",
+        r#"size(labels) >= 1 || labels.a == "b""#,
     ] {
         silences
             .set(SilenceInput {
@@ -61,14 +63,7 @@ async fn selective_silences_can_use_dynamic_label_names() {
 #[tokio::test(start_paused = true)]
 async fn validates_every_input_rule() {
     let (store, clock, silences) = setup();
-    for selector in [
-        "labels.",
-        "true",
-        r#"labels.env != "prod""#,
-        "size(labels) > 0",
-        "labels.exists(k,true)",
-        r#"size(labels) >= 1 || labels.a == "b""#,
-    ] {
+    for selector in ["labels.", "true", r#"labels.env != "prod""#] {
         let result = silences
             .set(SilenceInput {
                 selector: selector.into(),

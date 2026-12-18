@@ -62,9 +62,11 @@ A silence is pending before `starts_at`, expired from `ends_at` on, and active i
 `set` fails with `Invalid` if:
 
 - the selector does not compile
-- the selector matches the empty label set or both of two fixed, unrelated single-label samples. This catches accidental global silences such as `true`, `labels.env != "prod"`, `size(labels) > 0` and `labels.exists(k, true)`. The check is a heuristic. A selective expression can happen to match both samples, and passing the check does not guarantee the selector will exclude any of your actual alerts. Existing stored silences are unaffected.
+- the selector matches the empty label set, as `true` and `labels.env != "prod"` do
 - `ends_at` is not after `starts_at`, or is not in the future
 - `created_by` or `comment` is empty after trimming
+
+Every valid alert has at least one label. Selectors such as `size(labels) > 0` and `labels.exists(k, true)` pass the empty-label check and silence every alert across all teams while active.
 
 Changes are serialized by an async lock, so that two concurrent changes cannot mix.
 
