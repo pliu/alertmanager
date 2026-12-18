@@ -2,8 +2,7 @@
 mod ingestion;
 mod lifecycle;
 mod maintenance;
-use ingestion::Ingestion;
-use lifecycle::Pipelines;
+use lifecycle::PipelineRuntime;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use url::Url;
@@ -74,17 +73,6 @@ struct PipelineResources {
     retention: Duration,
 }
 
-// Take lifecycle (reload/shutdown), then ingestion, then pipelines.
-// Only lifecycle spans the old dispatcher's reload drain.
-struct PipelineRuntime {
-    config_file: PathBuf,
-    resources: Arc<PipelineResources>,
-    pipelines: RwLock<Pipelines>,
-    lifecycle: Mutex<()>,
-    ingestion: Ingestion,
-    stopping: watch::Sender<bool>,
-}
-
 impl App {
     /// Builds the initial pipeline from the already validated configuration
     /// and starts maintenance on the current Tokio runtime.
@@ -126,17 +114,10 @@ impl App {
         resources
             .metrics
             .config_loaded(&pipeline.config, started_at);
-        let runtime = Arc::new(PipelineRuntime {
-            config_file,
-            resources,
-            pipelines: RwLock::new(Pipelines::new(pipeline)),
-            lifecycle: Mutex::new(()),
-            ingestion: Ingestion::new(),
-            stopping: watch::Sender::new(false),
-        });
+        let runtime = Arc::new(PipelineRuntime::new(config_file, resources, pipeline));
         let maintenance = tokio::spawn(maintenance::maintain(
             Arc::downgrade(&runtime),
-            runtime.stopping.subscribe(),
+            runtime.shutdown_signal(),
             Instant::now(),
         ));
         Ok(Self {
@@ -165,16 +146,6 @@ impl App {
         &self.runtime.resources.metrics
     }
 
-    /// The active publishing pipeline until its in-flight work has drained.
-    pub async fn pipeline(&self) -> Arc<Pipeline> {
-        self.runtime.pipelines.read().await.active()
-    }
-
-    pub(crate) async fn read_pipeline<T>(&self, read: impl FnOnce(&Arc<Pipeline>) -> T) -> T {
-        let pipelines = self.runtime.pipelines.read().await;
-        read(pipelines.incoming())
-    }
-
     /// Capture data, evaluation time and inhibition under one publication
     /// boundary. Refresh silences only after releasing the pipeline lock.
     pub(crate) async fn snapshot<T>(
@@ -182,7 +153,7 @@ impl App {
         read: impl FnOnce(&Pipeline, DateTime<Utc>) -> T,
     ) -> (T, Evaluation<'_>) {
         let (data, now, sources) = self
-            .read_pipeline(|pipeline| {
+            .with_incoming_pipeline(|pipeline| {
                 let now = self.now();
                 (read(pipeline, now), now, pipeline.dispatcher.sources())
             })

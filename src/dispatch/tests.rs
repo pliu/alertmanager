@@ -522,12 +522,8 @@ async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
             .route([alert("done", 1, -5, 0), alert("updated", 2, -5, 0)]),
     );
     sent.recv().await.unwrap();
-    let (held, _) = old.snapshot();
     let (next, _, mut flushes) = scripted(route(0, 30), []);
-    next.stage(
-        next.planner.route(held.into_values()),
-        next.state.clock.now(),
-    );
+    assert!(next.stage_from(&old, Vec::new(), EPOCH, 0));
     next.insert(alert("updated", 3, -5, 0));
     next.insert(alert("new", 4, -5, 0));
     let (_, after) = old.drain(seconds(5)).await;

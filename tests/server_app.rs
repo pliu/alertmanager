@@ -329,7 +329,7 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
     assert_eq!(server.deliver().await["status"], "firing");
     wait_for_notification_record(server.app.store()).await;
 
-    let original = server.app.pipeline().await;
+    let original = server.app.active_pipeline().await;
     for header in [
         ("sec-fetch-site", "cross-site"),
         ("origin", "https://elsewhere.example"),
@@ -345,12 +345,12 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
             StatusCode::FORBIDDEN
         );
     }
-    assert!(Arc::ptr_eq(&original, &server.app.pipeline().await));
+    assert!(Arc::ptr_eq(&original, &server.app.active_pipeline().await));
     assert_eq!(
         client.post(&reload).send().await.unwrap().status(),
         StatusCode::OK
     );
-    let reloaded = server.app.pipeline().await;
+    let reloaded = server.app.active_pipeline().await;
     assert!(!Arc::ptr_eq(&original, &reloaded));
     assert_eq!(reloaded.groups().len(), 1);
     assert!(
@@ -379,7 +379,7 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
     assert!(body.contains("route.routes: put routing branches"));
     assert!(body.contains("route.group_interval"));
     assert!(body.contains("invalid regular expression"));
-    assert!(Arc::ptr_eq(&reloaded, &server.app.pipeline().await));
+    assert!(Arc::ptr_eq(&reloaded, &server.app.active_pipeline().await));
 
     server
         .app
@@ -420,7 +420,7 @@ async fn server_and_cli_reject_removed_receiver_settings() {
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostic.contains("receivers"));
     assert!(!diagnostic.contains("private-token"));
-    let original = server.app.pipeline().await;
+    let original = server.app.active_pipeline().await;
 
     let http = HttpServer::start(server::routes(server.app.clone())).await;
     let response = Client::builder()
@@ -436,7 +436,7 @@ async fn server_and_cli_reject_removed_receiver_settings() {
     assert_eq!(body.lines().count(), 1);
     assert!(body.contains("alertmanager.yml:receivers: "), "{body}");
     assert!(!body.contains("private-token"));
-    assert!(Arc::ptr_eq(&original, &server.app.pipeline().await));
+    assert!(Arc::ptr_eq(&original, &server.app.active_pipeline().await));
     server.app.shutdown().await;
 }
 
@@ -445,7 +445,7 @@ async fn ingestion_during_drain_merges_into_replacement_groups_at_capacity() {
     let gate = Arc::new(Notify::new());
     let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
     let http = HttpServer::start(server::routes(server.app.clone())).await;
-    let original = server.app.pipeline().await;
+    let original = server.app.active_pipeline().await;
     server.app.ingest(vec![firing_alert("A")]).await.unwrap();
     assert_eq!(
         server.deliver().await["alerts"][0]["labels"]["alertname"],
@@ -573,7 +573,7 @@ async fn disconnected_reload_finishes_after_old_flush() {
     let gate = Arc::new(Notify::new());
     let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
     let http = HttpServer::start(server::routes(server.app.clone())).await;
-    let original = server.app.pipeline().await;
+    let original = server.app.active_pipeline().await;
     server
         .app
         .ingest(vec![firing_alert("DatabaseDown")])
@@ -623,7 +623,7 @@ async fn disconnected_reload_finishes_after_old_flush() {
     gate.notify_one();
     let replacement = timeout(TEST_TIMEOUT, async {
         loop {
-            let pipeline = server.app.pipeline().await;
+            let pipeline = server.app.active_pipeline().await;
             if !Arc::ptr_eq(&pipeline, &original) {
                 break pipeline;
             }
@@ -716,7 +716,7 @@ async fn concurrent_ingestion_publishes_the_last_store_revision() {
         .alerts()
         .get(firing_alert("Race").labels.fingerprint())
         .unwrap();
-    let groups = server.app.pipeline().await.groups();
+    let groups = server.app.active_pipeline().await.groups();
     if let Some(group) = groups.first() {
         assert_eq!(group.alerts[0].revision, current.revision);
     } else {
@@ -728,7 +728,7 @@ async fn concurrent_ingestion_publishes_the_last_store_revision() {
 #[tokio::test]
 async fn lowering_group_capacity_preserves_the_live_pipeline_on_rejection() {
     let mut server = TestApp::start().await;
-    let live = server.app.pipeline().await;
+    let live = server.app.active_pipeline().await;
     server
         .app
         .ingest(vec![firing_alert("A"), firing_alert("B")])
@@ -745,7 +745,7 @@ async fn lowering_group_capacity_preserves_the_live_pipeline_on_rejection() {
         panic!("unexpected shutdown")
     };
     assert_eq!(error.problems[0].path, "global.max_groups");
-    assert!(Arc::ptr_eq(&live, &server.app.pipeline().await));
+    assert!(Arc::ptr_eq(&live, &server.app.active_pipeline().await));
     assert_eq!(live.groups().len(), 2);
     let mut delivered = [server.deliver().await, server.deliver().await];
     delivered.sort_by_key(|message| message["groupKey"].as_str().unwrap().to_string());
@@ -783,10 +783,10 @@ async fn no_dead_source_after_reload() {
     let weak = Arc::downgrade(&app.alerts().get(fp).unwrap());
     sleep(Duration::from_secs(61)).await;
     assert!(app.alerts().get(fp).is_none());
-    assert_eq!(app.pipeline().await.group_count(), 1);
+    assert_eq!(app.active_pipeline().await.group_count(), 1);
     app.reload().await.unwrap();
     sleep(Duration::from_secs(300)).await;
-    assert_eq!(app.pipeline().await.group_count(), 0);
+    assert_eq!(app.active_pipeline().await.group_count(), 0);
     assert!(
         weak.upgrade().is_none(),
         "resolved source retained after dispatcher and store released it"
@@ -797,7 +797,7 @@ async fn no_dead_source_after_reload() {
 async fn shutdown_during_drain_never_installs_replacement() {
     let gate = Arc::new(Notify::new());
     let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
-    let original = server.app.pipeline().await;
+    let original = server.app.active_pipeline().await;
     server.app.ingest(vec![firing_alert("A")]).await.unwrap();
     server.deliver().await;
     let app = server.app.clone();
@@ -815,7 +815,7 @@ async fn shutdown_during_drain_never_installs_replacement() {
         reload.await.unwrap(),
         Err(alertmanager::pipeline::ReloadError::ShuttingDown)
     ));
-    assert!(Arc::ptr_eq(&original, &server.app.pipeline().await));
+    assert!(Arc::ptr_eq(&original, &server.app.active_pipeline().await));
     server.app.shutdown().await;
 }
 
@@ -884,11 +884,11 @@ route:
     a.ends_at = now;
     app.ingest(vec![a.clone()]).await.unwrap();
     sleep(Duration::from_secs(2)).await;
-    assert_eq!(app.pipeline().await.group_count(), 1);
+    assert_eq!(app.active_pipeline().await.group_count(), 1);
     app.ingest(vec![firing_alert("B")]).await.unwrap();
     app.ingest(vec![a, firing_alert("B")]).await.unwrap();
     app.reload().await.unwrap();
-    let groups = app.pipeline().await.groups();
+    let groups = app.active_pipeline().await.groups();
     assert_eq!(groups.len(), 2);
     assert!(
         groups
@@ -926,7 +926,7 @@ async fn replayed_resolution_does_not_displace_a_live_refresh() {
     old.ends_at = now;
     app.ingest(vec![old.clone()]).await.unwrap();
     sleep(Duration::from_secs(2)).await;
-    assert_eq!(app.pipeline().await.group_count(), 0);
+    assert_eq!(app.active_pipeline().await.group_count(), 0);
     let live = firing_alert("live");
     app.ingest(vec![live.clone()]).await.unwrap();
     app.ingest(vec![live.clone(), old.clone()]).await.unwrap();
@@ -1002,10 +1002,10 @@ route:
             .is_err()
     );
     assert!(app.alerts().fingerprints().is_empty());
-    assert_eq!(app.pipeline().await.group_count(), 0);
+    assert_eq!(app.active_pipeline().await.group_count(), 0);
     app.ingest(vec![a.clone()]).await.unwrap();
     assert_eq!(app.alerts().fingerprints().len(), 1);
-    let groups = app.pipeline().await.groups();
+    let groups = app.active_pipeline().await.groups();
     assert_eq!(groups.len(), 2);
     for group in &groups {
         assert!(predicted.iter().any(|g| g["groupKey"] == group.key));
@@ -1187,7 +1187,7 @@ async fn history_survives_until_the_first_scheduled_resolution() {
     old.ends_at = app.now();
     app.ingest(vec![old.clone()]).await.unwrap();
     sleep(Duration::from_secs(11)).await;
-    assert_eq!(app.pipeline().await.group_count(), 0);
+    assert_eq!(app.active_pipeline().await.group_count(), 0);
     assert_eq!(
         events.try_recv().unwrap().status,
         alertmanager::queue::Status::Resolved
@@ -1206,9 +1206,9 @@ async fn settled_replay_leaves_the_last_slot_for_a_later_firing() {
     app.ingest(vec![old.clone()]).await.unwrap();
     sleep(Duration::from_secs(6)).await;
     assert!(events.try_recv().is_ok());
-    assert_eq!(app.pipeline().await.group_count(), 0);
+    assert_eq!(app.active_pipeline().await.group_count(), 0);
     app.ingest(vec![old.clone()]).await.unwrap();
-    assert_eq!(app.pipeline().await.group_count(), 0);
+    assert_eq!(app.active_pipeline().await.group_count(), 0);
     sleep(Duration::from_secs(20)).await;
     app.ingest(vec![firing_alert("new")]).await.unwrap();
     assert_eq!(

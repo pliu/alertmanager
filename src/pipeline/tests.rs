@@ -325,7 +325,7 @@ time_intervals:
         );
     }
 
-    let pipeline = app.pipeline().await;
+    let pipeline = app.active_pipeline().await;
     let notifier = &pipeline.notifier;
     let flush = |name: &str| {
         let group = pipeline
@@ -577,7 +577,7 @@ async fn concurrent_plans_publish_in_order_and_compete_for_the_last_group_slot()
     empty_ok(first.await).await;
     empty_ok(second.await).await;
     assert_eq!(other.await.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let groups = app.pipeline().await.groups();
+    let groups = app.active_pipeline().await.groups();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].alerts[0].annotations["version"], "2");
     assert_eq!(groups[0].alerts[0].revision, 2);
@@ -629,7 +629,7 @@ async fn queued_refresh_preserves_explicit_deadline() {
             r#"[
         {"labels":{"alertname":"A"},"endsAt":"2026-01-01T11:00:00.000Z"},
         {"labels":{"alertname":"B"},"endsAt":"2026-01-01T11:00:00.000Z"},
-        {"labels":{"alertname":"C"},"endsAt":"2026-01-01T11:00:00.000Z"}
+        {"labels":{"alertname":"C"},"startsAt":"2026-01-01T09:59:58.000Z","endsAt":"2026-01-01T11:00:00.000Z"}
     ]"#,
         )
         .await,
@@ -647,7 +647,7 @@ async fn queued_refresh_preserves_explicit_deadline() {
     tokio::time::advance(Duration::from_secs(2)).await;
     drop(gate);
     empty_ok(refresh.await).await;
-    let groups = app.pipeline().await.groups();
+    let groups = app.active_pipeline().await.groups();
     let ends: BTreeMap<_, _> = groups
         .iter()
         .flat_map(|group| &group.alerts)
@@ -655,6 +655,7 @@ async fn queued_refresh_preserves_explicit_deadline() {
         .collect();
     assert_eq!(ends["A"], now() + TimeDelta::hours(1));
     assert_eq!(ends["B"], now() + TimeDelta::hours(1));
+    // This resolution ends after C started, before the queued request.
     assert_eq!(ends["C"], now() - TimeDelta::seconds(1));
     let metrics = Scrape::get(&router).await;
     assert_eq!(
@@ -676,7 +677,7 @@ async fn shutdown_during_invalid_reload_preserves_validation_state() {
     );
     fs::write(&app.runtime.config_file, "invalid").unwrap();
     // Pin the read side so rejection cannot be published until shutdown.
-    let guard = app.runtime.pipelines.read().await;
+    let guard = app.runtime.pause_changes().await;
     let mut reload = Box::pin(app.runtime.reload());
     assert!(futures_util::poll!(&mut reload).is_pending());
     app.begin_shutdown();

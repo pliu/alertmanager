@@ -8,7 +8,7 @@ Finds the routes of an alert, collects alerts into groups and decides when a gro
 
 `planning.rs` owns the routing cache and builds ordered batches. `admission.rs` checks capacity and filters settled resolution replays. Ingestion publishes only through an admitted batch bound to the dispatcher that checked it. `mod.rs` maintains group membership and `scheduler.rs` runs timers and flushes.
 
-`handoff.rs` takes a consistent snapshot of schedules and the latest revision per fingerprint for reload preflight. The dispatcher merges live alerts into that map and restores pending resolutions from each saved group independently. During drain the replacement accepts updates with its timers stopped. Once the old timers exit, only membership and scheduling information need to be collected again. Reconciliation drops inherited resolutions that the old dispatcher has finished processing and preserves newer submissions before timers start.
+`handoff.rs` captures the latest revision per fingerprint and the ended members of each pending branch for reload preflight. The dispatcher merges live alerts into that map and restores pending resolutions from each saved group independently. During drain the replacement accepts updates with its timers stopped. Once the old timers exit, the final handoff copies deadlines and sorted fingerprints without retaining alert payloads. Reconciliation drops inherited resolutions that the old dispatcher has finished processing and preserves newer submissions before timers start.
 
 ## Interface
 

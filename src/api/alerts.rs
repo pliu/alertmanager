@@ -115,7 +115,9 @@ pub(super) async fn dry_run(
     request: Request,
 ) -> Result<Json<Vec<Arc<DryRun>>>, ApiError> {
     let batch = AlertBatch::read(request).await?;
-    let (pipeline, now) = app.read_pipeline(|p| (Arc::clone(p), app.now())).await;
+    let (pipeline, now) = app
+        .with_incoming_pipeline(|p| (Arc::clone(p), app.now()))
+        .await;
     crate::blocking::offload(move || {
         let mut errors = Vec::new();
         let alerts = batch.validate(&pipeline.config, now, &mut errors);

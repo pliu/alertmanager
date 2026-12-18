@@ -69,7 +69,7 @@ async fn read_json_body(request: Request) -> Result<Bytes, ApiError> {
 }
 
 async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
-    let pipeline = app.read_pipeline(Arc::clone).await;
+    let pipeline = app.with_incoming_pipeline(Arc::clone).await;
     Json(
         pipeline
             .config
@@ -82,7 +82,7 @@ async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
 
 async fn teams(State(app): State<Arc<App>>) -> Json<Vec<crate::config::TeamId>> {
     Json(
-        app.read_pipeline(|pipeline| pipeline.config.teams.keys().cloned().collect())
+        app.with_incoming_pipeline(|pipeline| pipeline.config.teams.keys().cloned().collect())
             .await,
     )
 }
@@ -93,7 +93,9 @@ async fn routes(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<String>>, ApiError> {
     let filter = query::team_filter(query.as_deref())?;
-    let config = app.read_pipeline(|pipeline| pipeline.config.clone()).await;
+    let config = app
+        .with_incoming_pipeline(|pipeline| pipeline.config.clone())
+        .await;
     let mut nodes = Vec::new();
     config.visit_routes(&filter, |scope, route| {
         nodes.push(scope.qualify(&route.name))

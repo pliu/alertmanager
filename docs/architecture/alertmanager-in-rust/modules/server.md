@@ -47,7 +47,7 @@ impl App {
     pub fn silences(&self) -> &Silences;
     pub fn now(&self) -> DateTime<Utc>;
     /// The publication lock is released before returning the snapshot.
-    pub async fn pipeline(&self) -> Arc<Pipeline>;
+    pub async fn active_pipeline(&self) -> Arc<Pipeline>;
     /// Alerts as received. The API has validated them and applied the default times.
     pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), IngestError>;
     pub async fn reload(&self) -> Result<ReloadReport, ReloadError>;
@@ -104,7 +104,7 @@ sequenceDiagram
 - The replacement reroutes the latest firing revision of each alert. It also restores ended members on their original group keys if those keys still exist. A newer firing on another branch cannot erase a pending resolution.
 - For the same group, even after a receiver map edit, the dispatcher preserves the running interval deadline when the interval is unchanged. An interval edit takes the earlier of the saved deadline and one new interval from activation. During the initial wait it takes the earlier of the saved and fresh deadlines. Repeated reloads cannot indefinitely delay the first delivery. The server rejects a reload if the new group limit cannot accommodate existing alerts.
 - Preflight and handoff count an ended alert only in groups that still hold it. A grace interruption makes the group due immediately. Accepted events keep their original routing and membership. The inhibitor only receives live sources.
-- During drain, incoming requests use the replacement's defaults, routes, inhibition rules and group limit. The HTTP API shows these changes immediately. The Rust `App::pipeline()` accessor still returns the active delivery pipeline until activation.
+- During drain, incoming requests use the replacement's defaults, routes, inhibition rules and group limit. The HTTP API shows these changes immediately. The Rust `App::active_pipeline()` accessor still returns the active delivery pipeline until activation.
 - Ingestion writes directly into the replacement groups. A batch that would exceed `global.max_groups` returns HTTP 503 before any member of the batch is stored. There is no separate reload queue or fingerprint budget.
 - Each replacement group keeps its latest revision per fingerprint. After drain, it drops inherited resolutions that the old pipeline finished. Newer revisions survive this check because the old pipeline never saw them. New group timers start once the old dispatcher has stopped. The publisher can continue sending earlier committed events throughout the handoff.
 - Shutdown during drain prevents activation. Alerts accepted during handoff are volatile, like other in-memory alerts.

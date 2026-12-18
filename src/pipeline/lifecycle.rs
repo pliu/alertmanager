@@ -1,37 +1,77 @@
 //! Single owner of configuration transitions and orderly shutdown.
 use super::{
-    App, Pipeline, PipelineRuntime, ReloadError, SHUTDOWN_GRACE, log_config_error,
-    log_config_warnings,
+    App, IngestError, Pipeline, PipelineResources, ReloadError, SHUTDOWN_GRACE,
+    ingestion::{Ingestion, Turn},
+    log_config_error, log_config_warnings,
 };
 use crate::config::{self, Config, ConfigError, Problem};
+use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, RwLock, watch};
+
+// Take lifecycle (reload/shutdown), then ingestion, then pipelines.
+// Only lifecycle spans the old dispatcher's reload drain.
+pub(super) struct PipelineRuntime {
+    pub(super) config_file: PathBuf,
+    pub(super) resources: Arc<PipelineResources>,
+    pipelines: RwLock<Pipelines>,
+    lifecycle: Mutex<()>,
+    pub(super) ingestion: Ingestion,
+    stopping: watch::Sender<bool>,
+}
 
 // During reload, submissions and their API snapshots use the validated
 // replacement. Only the active dispatcher may start group flushes.
-pub(super) struct Pipelines {
+struct Pipelines {
     active: Arc<Pipeline>,
     staged: Option<Arc<Pipeline>>,
     rejected_reload: Option<Arc<[String]>>,
 }
 
 impl Pipelines {
-    pub(super) fn new(active: Arc<Pipeline>) -> Self {
+    fn new(active: Arc<Pipeline>) -> Self {
         Self {
             active,
             staged: None,
             rejected_reload: None,
         }
     }
-    pub(super) fn active(&self) -> Arc<Pipeline> {
+    fn active(&self) -> Arc<Pipeline> {
         self.active.clone()
     }
-    pub(super) fn incoming(&self) -> &Arc<Pipeline> {
+    fn incoming(&self) -> &Arc<Pipeline> {
         self.staged.as_ref().unwrap_or(&self.active)
     }
 }
 
 impl App {
+    /// The active publishing pipeline until its in-flight work has drained.
+    pub async fn active_pipeline(&self) -> Arc<Pipeline> {
+        self.runtime.pipelines.read().await.active()
+    }
+
+    pub(crate) async fn with_incoming_pipeline<T>(
+        &self,
+        read: impl FnOnce(&Arc<Pipeline>) -> T,
+    ) -> T {
+        let pipelines = self.runtime.pipelines.read().await;
+        read(pipelines.incoming())
+    }
+
+    // Holding Turn pins the generation until the entire batch is visible.
+    pub(super) async fn publish_batch(
+        &self,
+        _turn: Turn<'_>,
+        publish: impl FnOnce(),
+    ) -> Result<(), IngestError> {
+        let _publication = self.runtime.pipelines.write().await;
+        if !self.is_ready() {
+            return Err(IngestError::ShuttingDown);
+        }
+        publish();
+        Ok(())
+    }
+
     pub(crate) async fn config_status(&self) -> (Arc<Config>, Option<Arc<[String]>>) {
         let pipelines = self.runtime.pipelines.read().await;
         match &pipelines.staged {
@@ -60,7 +100,7 @@ impl App {
     }
 
     pub async fn wait_for_shutdown(&self) {
-        wait_for_shutdown(&mut self.runtime.stopping.subscribe()).await;
+        wait_for_shutdown(&mut self.runtime.shutdown_signal()).await;
     }
 
     pub async fn shutdown(&self) {
@@ -71,7 +111,11 @@ impl App {
             // Serialize with in-flight ingestion and any reload that already started.
             {
                 let _generation = self.runtime.ingestion.exclusive().await;
-                self.pipeline().await.dispatcher.stop(SHUTDOWN_GRACE).await;
+                self.active_pipeline()
+                    .await
+                    .dispatcher
+                    .stop(SHUTDOWN_GRACE)
+                    .await;
             }
             if let Err(error) = task.await {
                 tracing::error!(%error, "maintenance task failed");
@@ -88,6 +132,46 @@ impl App {
 }
 
 impl PipelineRuntime {
+    pub(super) fn new(
+        config_file: PathBuf,
+        resources: Arc<PipelineResources>,
+        pipeline: Arc<Pipeline>,
+    ) -> Self {
+        Self {
+            config_file,
+            resources,
+            pipelines: RwLock::new(Pipelines::new(pipeline)),
+            lifecycle: Mutex::new(()),
+            ingestion: Ingestion::new(),
+            stopping: watch::Sender::new(false),
+        }
+    }
+
+    pub(super) fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.stopping.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn pause_changes(&self) -> impl Drop + '_ {
+        self.pipelines.read().await
+    }
+
+    pub(super) async fn collect_expired(&self) {
+        let _generation = self.ingestion.exclusive().await;
+        let existing = {
+            let pipelines = self.pipelines.write().await;
+            if *self.stopping.borrow() {
+                return;
+            }
+            let resources = &self.resources;
+            let removed = resources.alerts.collect_garbage(resources.clock.now());
+            let existing = resources.alerts.fingerprints();
+            pipelines.incoming().dispatcher.collect(&removed, &existing);
+            existing
+        };
+        self.resources.silences.retain_cache(&existing);
+    }
+
     fn ensure_running(&self) -> Result<watch::Ref<'_, bool>, ReloadError> {
         let stopping = self.stopping.borrow();
         if *stopping {

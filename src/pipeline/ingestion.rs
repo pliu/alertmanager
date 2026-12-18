@@ -90,7 +90,7 @@ impl App {
                 if !self.is_ready() {
                     return Err(ShuttingDown);
                 }
-                let pipeline = self.read_pipeline(Arc::clone).await;
+                let pipeline = self.with_incoming_pipeline(Arc::clone).await;
                 let alerts = prepare(&pipeline.config, now);
                 let batch = pipeline.dispatcher.plan(alerts).await.map_err(|error| {
                     tracing::error!(%error, "route evaluation failed");
@@ -116,12 +116,9 @@ impl App {
                 IngestError::History
             })?
             .ok_or(IngestError::GroupLimit)?;
-        // API snapshots see either side of publication, never a partially seeded batch.
-        let _publication = self.runtime.pipelines.write().await;
-        if !self.is_ready() {
-            return Err(ShuttingDown);
-        }
-        admitted.publish(|alert| self.alerts().put(alert, now));
-        Ok(())
+        self.publish_batch(turn, || {
+            admitted.publish(|alert| self.alerts().put(alert, now))
+        })
+        .await
     }
 }

@@ -13,8 +13,14 @@ pub(crate) struct Schedule {
     next: Option<Instant>,
     first: bool,
     interval: Duration,
+    // BTreeMap keys are already sorted. Activation only needs membership.
+    members: Vec<Fingerprint>,
+}
+
+struct Pending {
+    key: String,
     route_id: String,
-    members: Alerts,
+    ended: Vec<Arc<Alert>>,
 }
 
 impl Group {
@@ -23,8 +29,7 @@ impl Group {
             first: self.initial_wake.is_some(),
             next: self.next_flush,
             interval: self.route.group_interval,
-            route_id: self.route.id.clone(),
-            members: self.alerts.clone(),
+            members: self.alerts.keys().copied().collect(),
         }
     }
 
@@ -37,7 +42,7 @@ impl Group {
         self.alerts.retain(|fp, alert| {
             alert.revision > inherited_through
                 || alert.is_firing(now)
-                || saved.is_some_and(|d| d.members.contains_key(fp))
+                || saved.is_some_and(|d| d.members.binary_search(fp).is_ok())
         });
         if self.alerts.is_empty() {
             return false;
@@ -78,11 +83,11 @@ impl Dispatcher {
         now: DateTime<Utc>,
         limit: usize,
     ) -> bool {
-        let (mut latest, schedules) = current.snapshot();
+        let (mut latest, pending) = current.preflight(now);
         for alert in firing {
             keep_latest(&mut latest, alert);
         }
-        let batch = self.inherited(latest, &schedules, now);
+        let batch = self.inherited(latest, pending, now);
         if !self.fits_group_limit(&batch, limit) {
             return false;
         }
@@ -90,17 +95,28 @@ impl Dispatcher {
         true
     }
 
-    /// The preflight snapshot needs both alerts and schedules from the same instant.
-    pub(super) fn snapshot(&self) -> (Alerts, Deadlines) {
-        let mut alerts = Alerts::new();
-        let mut deadlines = Deadlines::new();
+    // Keep the latest revision per fingerprint. Only pending resolutions
+    // need their original group and branch during rerouting.
+    fn preflight(&self, now: DateTime<Utc>) -> (Alerts, Vec<Pending>) {
+        let mut latest = Alerts::new();
+        let mut pending = Vec::new();
         for (key, group) in self.state.groups().iter() {
-            deadlines.insert(key.clone(), group.schedule());
+            let mut ended = Vec::new();
             for alert in group.alerts.values() {
-                keep_latest(&mut alerts, alert.clone());
+                keep_latest(&mut latest, alert.clone());
+                if !alert.is_firing(now) {
+                    ended.push(alert.clone());
+                }
+            }
+            if !ended.is_empty() {
+                pending.push(Pending {
+                    key: key.clone(),
+                    route_id: group.route.id.clone(),
+                    ended,
+                });
             }
         }
-        (alerts, deadlines)
+        (latest, pending)
     }
 
     /// Route live alerts normally. For ended alerts, retain only the exact
@@ -109,7 +125,7 @@ impl Dispatcher {
     fn inherited(
         &self,
         alerts: BTreeMap<Fingerprint, Arc<Alert>>,
-        pending: &Deadlines,
+        pending: Vec<Pending>,
         now: DateTime<Utc>,
     ) -> Batch<Arc<Alert>> {
         let mut batch = self
@@ -118,15 +134,20 @@ impl Dispatcher {
         let routes = self.planner.router.routes_by_id();
         // A newer firing on a different branch cannot supersede a pending
         // resolution. Compare revisions only within the same target group.
-        for (key, schedule) in pending {
-            let Some(route) = routes.get(schedule.route_id.as_str()) else {
+        for Pending {
+            key,
+            route_id,
+            ended,
+        } in pending
+        {
+            let Some(route) = routes.get(route_id.as_str()) else {
                 continue;
             };
-            for alert in schedule.members.values().filter(|a| !a.is_firing(now)) {
+            for alert in ended {
                 let target = Target::new(Arc::clone(route), &alert.labels);
-                if target.key == *key {
+                if target.key == key {
                     batch.0.push((
-                        alert.clone(),
+                        alert,
                         Arc::new(Matches {
                             targets: vec![target],
                             receivers: Arc::default(),
@@ -175,8 +196,13 @@ impl Dispatcher {
     #[cfg(test)]
     pub(super) async fn drain(&self, grace: Duration) -> (Vec<Arc<Alert>>, Deadlines) {
         self.begin_drain(grace);
-        self.mode.closed().await;
-        let (held, deadlines) = self.snapshot();
+        let deadlines = self.finish_drain().await;
+        let mut held = Alerts::new();
+        for group in self.state.groups().values() {
+            for alert in group.alerts.values() {
+                keep_latest(&mut held, alert.clone());
+            }
+        }
         (held.into_values().collect(), deadlines)
     }
 

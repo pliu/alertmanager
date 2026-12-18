@@ -38,18 +38,7 @@ pub(super) async fn maintain(
                 tracing::error!(%error, "failed to purge state store");
             }
         } else {
-            // Keep garbage collection from removing an alert between put and observe.
-            let _generation = runtime.ingestion.exclusive().await;
-            let pipelines = runtime.pipelines.write().await;
-            let pipeline = pipelines.incoming();
-            if *stopping.borrow() {
-                break;
-            }
-            let removed = resources.alerts.collect_garbage(resources.clock.now());
-            let existing = resources.alerts.fingerprints();
-            pipeline.dispatcher.collect(&removed, &existing);
-            drop(pipelines);
-            resources.silences.retain_cache(&existing);
+            runtime.collect_expired().await;
         }
     }
 }

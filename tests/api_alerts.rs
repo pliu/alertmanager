@@ -92,7 +92,7 @@ route:
     assert_eq!(predicted[1]["node"], "log");
     assert_eq!(predicted[1]["labels"], json!({"alertname":"Down"}));
     assert!(app.alerts().fingerprints().is_empty());
-    assert_eq!(app.pipeline().await.group_count(), 0);
+    assert_eq!(app.active_pipeline().await.group_count(), 0);
     assert!(app.store().snapshot().is_empty());
 
     empty_ok(post(&router, input.to_string()).await).await;
@@ -213,7 +213,7 @@ async fn mixed_dry_run_reports_all_invalid_indexes_and_publishes_nothing() {
         "alert[1]: expected an alert object\nalert[3]: endsAt is before startsAt"
     );
     assert!(app.alerts().fingerprints().is_empty());
-    assert_eq!(app.pipeline().await.group_count(), 0);
+    assert_eq!(app.active_pipeline().await.group_count(), 0);
     let ingest_error = decode(
         post(&router, batch.to_string()).await,
         StatusCode::BAD_REQUEST,
@@ -864,7 +864,7 @@ route: {name: fallback, receivers: {shared/db: target}}
         json!({
             "cluster": {"status":"disabled"},
             "versionInfo": {"version":env!("CARGO_PKG_VERSION"), "revision":env!("ALERTMANAGER_REVISION")},
-            "config": {"original":app.pipeline().await.config.to_redacted_yaml(), "teams":{"applied":["data"],"retained":[],"skipped":[],"removed":[],"errors":[]}},
+            "config": {"original":app.active_pipeline().await.config.to_redacted_yaml(), "teams":{"applied":["data"],"retained":[],"skipped":[],"removed":[],"errors":[]}},
             "uptime": NOW,
         })
     );
@@ -1006,6 +1006,6 @@ async fn group_limit_rejects_new_groups_before_publishing_any_alerts() {
         post(&router, two).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(app.pipeline().await.groups().len(), 1);
+    assert_eq!(app.active_pipeline().await.groups().len(), 1);
     assert_eq!(app.alerts().firing(now()).len(), 1);
 }
