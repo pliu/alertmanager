@@ -73,7 +73,7 @@ impl App {
             };
             let suppressed = evaluation.inhibited_by(&alert.labels).is_some()
                 || !evaluation
-                    .silenced_by(&alert.labels, matches.teams().map(|(team, _)| team))
+                    .silenced_by(&alert.labels, matches.teams().map(|team| team.scope))
                     .is_empty();
             alerts[usize::from(suppressed)] += 1;
         }

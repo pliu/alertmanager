@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
@@ -9,6 +9,7 @@ use serde_json::value::RawValue;
 
 use crate::alerts::{Alert, Fingerprint, LabelSet};
 use crate::config::{Config, Scope};
+use crate::dispatch::Matches;
 use crate::pipeline::App;
 use crate::suppression::{AlertState, Causes, Evaluation};
 use crate::time::{checked_add_rfc3339, rfc3339_millis, truncate_to_millis};
@@ -186,16 +187,14 @@ pub(super) async fn list(
         };
         let mut teams = matches
             .teams()
-            .filter(|(_, targets)| {
-                query.matches_route(&targets[0].route)
-                    && query
-                        .matches_receivers(targets.iter().flat_map(|t| t.route.receivers.keys()))
+            .filter(|team| {
+                query.team.matches(team.scope.team_id())
+                    && query.matches_receivers(team.receiver_keys())
             })
-            .map(|(team, _)| team)
+            .map(|team| team.scope)
             .peekable();
         if teams.peek().is_some()
-            && let Some(common) =
-                Common::evaluate(alert, matches.receivers(&query.team), &evaluation, &query)
+            && let Some(common) = Common::evaluate(alert, matches, &evaluation, &query)
             && let Some(view) = common.view(alert, &query, &evaluation, teams, &[])
         {
             result.push(view);
@@ -235,7 +234,7 @@ pub(super) async fn groups(
             let alert_data = common.entry(fp).or_insert_with(|| {
                 Common::evaluate(
                     alert,
-                    snapshot.matches_by_alert.get(&fp)?.receivers(&query.team),
+                    snapshot.matches_by_alert.get(&fp)?,
                     &evaluation,
                     &query,
                 )
@@ -295,13 +294,22 @@ struct Common {
 impl Common {
     fn evaluate(
         alert: &Alert,
-        receivers: Arc<[Receiver]>,
+        matches: &Matches,
         evaluation: &Evaluation<'_>,
         query: &AlertQuery,
     ) -> Option<Self> {
         query.matches_labels(&alert.labels).then(|| Self {
             inhibited_by: evaluation.inhibited_by(&alert.labels),
-            receivers,
+            receivers: {
+                let mut seen = HashSet::new();
+                matches
+                    .teams()
+                    .filter(|team| query.team.matches(team.scope.team_id()))
+                    .flat_map(|team| team.receiver_keys())
+                    .filter(|name| seen.insert(name.as_str()))
+                    .map(|name| Receiver { name: name.clone() })
+                    .collect()
+            },
         })
     }
 

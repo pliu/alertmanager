@@ -589,9 +589,7 @@ async fn staged_alerts_are_indexed_once_across_teams() {
     for alert in alerts.items {
         let fp = alert.labels.fingerprint();
         let matches = &alerts.matches_by_alert[&fp];
-        let receivers = matches.receivers(&crate::config::TeamFilter::All);
-        assert_eq!(receivers.len(), 1);
-        assert_eq!(receivers[0].name, "slack");
+        assert_eq!(matches.teams().count(), 2);
         assert!(Arc::ptr_eq(matches, &groups.matches_by_alert[&fp]));
     }
     app.shutdown().await;

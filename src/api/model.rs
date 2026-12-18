@@ -4,7 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-pub use crate::dispatch::{Receiver, RouteError};
+pub use crate::dispatch::RouteError;
+
+/// One distinct receiver map key, in route traversal order.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct Receiver {
+    pub name: String,
+}
 
 fn null_default<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
     deserializer: D,

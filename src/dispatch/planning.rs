@@ -1,7 +1,7 @@
 //! Plan each fingerprint once per batch and cache firing routes.
 use super::{Router, Target};
 use crate::alerts::{Alert, Fingerprint, LabelSet};
-use crate::config::{Scope, TeamFilter};
+use crate::config::Scope;
 use chrono::{DateTime, Utc};
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
@@ -15,57 +15,42 @@ static MAX_JOBS: LazyLock<usize> = LazyLock::new(|| {
         .min(8)
 });
 
-/// One distinct receiver map key, in route traversal order.
-#[derive(serde::Deserialize, serde::Serialize)]
-pub struct Receiver {
-    pub name: String,
-}
-
 pub(crate) type MatchMap = HashMap<Fingerprint, Arc<Matches>>;
 
 pub(crate) struct Matches {
     pub(super) targets: Vec<Target>,
-    receivers: Arc<[Receiver]>,
 }
 
 impl Matches {
     fn new(router: &Router, labels: &LabelSet) -> Self {
         let routes = router.find(labels);
-        let receivers = receiver_names(routes.iter().map(Arc::as_ref));
         let targets = routes
             .into_iter()
             .map(|route| Target::new(route, labels))
             .collect();
-        Self { targets, receivers }
+        Self { targets }
     }
 
     // The router visits each team tree once, so its targets are contiguous.
-    pub(crate) fn teams(&self) -> impl Iterator<Item = (Scope, &[Target])> {
+    pub(crate) fn teams(&self) -> impl Iterator<Item = MatchedTeam<'_>> {
         self.targets
             .chunk_by(|a, b| a.route.team == b.route.team)
-            .map(|targets| (targets[0].route.scope(), targets))
-    }
-
-    pub(crate) fn receivers(&self, filter: &TeamFilter) -> Arc<[Receiver]> {
-        if matches!(filter, TeamFilter::All) {
-            return self.receivers.clone();
-        }
-        receiver_names(
-            self.targets
-                .iter()
-                .map(|t| t.route.as_ref())
-                .filter(|route| filter.matches(route.team.as_ref())),
-        )
+            .map(|targets| MatchedTeam {
+                scope: targets[0].route.scope(),
+                targets,
+            })
     }
 }
 
-fn receiver_names<'a>(routes: impl Iterator<Item = &'a super::Route>) -> Arc<[Receiver]> {
-    let mut seen = HashSet::new();
-    routes
-        .flat_map(|route| route.receivers.keys())
-        .filter(|name| seen.insert(name.as_str()))
-        .map(|name| Receiver { name: name.clone() })
-        .collect()
+pub(crate) struct MatchedTeam<'a> {
+    pub scope: Scope,
+    targets: &'a [Target],
+}
+
+impl<'a> MatchedTeam<'a> {
+    pub fn receiver_keys(&self) -> impl Iterator<Item = &'a String> + use<'a> {
+        self.targets.iter().flat_map(|t| t.route.receivers.keys())
+    }
 }
 
 /// Keep the matched routes attached to the alerts in input order.

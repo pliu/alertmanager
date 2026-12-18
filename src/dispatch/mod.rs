@@ -6,8 +6,7 @@ mod scheduler;
 
 #[cfg(test)]
 use handoff::Deadlines;
-pub use planning::Receiver;
-pub(crate) use planning::{Batch, MatchMap};
+pub(crate) use planning::{Batch, MatchMap, Matches};
 pub use prediction::{Prediction, RouteError, Target};
 
 use std::collections::BTreeMap;
