@@ -14,9 +14,17 @@ static MAX_JOBS: LazyLock<usize> = LazyLock::new(|| {
         .min(8)
 });
 
+/// One distinct receiver map key, in route traversal order.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct Receiver {
+    pub name: String,
+}
+
+pub(crate) type ReceiverMap = HashMap<Fingerprint, Arc<[Receiver]>>;
+
 pub(crate) struct Matches {
     pub(super) targets: Vec<Target>,
-    pub(super) receivers: Arc<[String]>,
+    pub(super) receivers: Arc<[Receiver]>,
 }
 
 impl Matches {
@@ -27,7 +35,7 @@ impl Matches {
             .iter()
             .flat_map(|route| route.receivers.keys())
             .filter(|name| seen.insert(name.as_str()))
-            .cloned()
+            .map(|name| Receiver { name: name.clone() })
             .collect();
         let targets = routes
             .into_iter()
@@ -82,14 +90,18 @@ impl Planner {
     pub(super) fn receivers<'a>(
         &self,
         alerts: impl Iterator<Item = &'a Arc<Alert>>,
-    ) -> HashMap<Fingerprint, Arc<[String]>> {
+    ) -> ReceiverMap {
         let routes = self.routes.read().unwrap();
-        alerts
-            .filter_map(|alert| {
-                let fp = alert.labels.fingerprint();
-                routes.get(&fp).map(|m| (fp, m.receivers.clone()))
-            })
-            .collect()
+        let mut result = ReceiverMap::new();
+        for alert in alerts {
+            let fp = alert.labels.fingerprint();
+            if let std::collections::hash_map::Entry::Vacant(entry) = result.entry(fp)
+                && let Some(matches) = routes.get(&fp)
+            {
+                entry.insert(matches.receivers.clone());
+            }
+        }
+        result
     }
 
     pub(super) fn retain_routes(&self, existing: &HashSet<Fingerprint>) {

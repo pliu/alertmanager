@@ -87,9 +87,7 @@ fn single_line(text: &str) -> String {
 }
 
 async fn scrape(State(app): State<Arc<App>>) -> Response {
-    let ((firing, groups), evaluation) = app
-        .snapshot(|pipeline, now| (app.alerts().firing(now), pipeline.group_count()))
-        .await;
+    let ((firing, groups), evaluation) = app.metrics_snapshot().await;
     let now = evaluation.now();
     let mut alerts = [0; 2];
     for (i, alert) in firing.into_iter().enumerate() {

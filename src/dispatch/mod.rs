@@ -6,7 +6,8 @@ mod scheduler;
 
 #[cfg(test)]
 use handoff::Deadlines;
-pub(crate) use planning::Batch;
+pub use planning::Receiver;
+pub(crate) use planning::{Batch, ReceiverMap};
 pub use prediction::{Prediction, RouteError, Target};
 
 use std::collections::BTreeMap;
@@ -138,7 +139,7 @@ impl Dispatcher {
     pub(crate) fn receivers<'a>(
         &self,
         alerts: impl Iterator<Item = &'a Arc<Alert>>,
-    ) -> std::collections::HashMap<Fingerprint, Arc<[String]>> {
+    ) -> ReceiverMap {
         self.planner.receivers(alerts)
     }
 

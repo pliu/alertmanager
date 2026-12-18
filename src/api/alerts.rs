@@ -143,9 +143,7 @@ pub(super) async fn dry_run(
     request: Request,
 ) -> Result<Json<Vec<Arc<DryRun>>>, ApiError> {
     let batch = AlertBatch::read(request).await?;
-    let (pipeline, now) = app
-        .with_incoming_pipeline(|p| (Arc::clone(p), app.now()))
-        .await;
+    let (pipeline, now) = app.preview_context().await;
     crate::blocking::offload(move || {
         let mut errors = Vec::new();
         let alerts = batch.validate(&pipeline.config, now, &mut errors);
@@ -177,22 +175,16 @@ pub(super) async fn list(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<AlertView>>, ApiError> {
     let query = AlertQuery::parse(query, false, app.filters.clone()).await?;
-    let ((alerts, routes), evaluation) = app
-        .snapshot(|pipeline, now| {
-            let alerts = app.alerts().firing(now);
-            let routes = pipeline.receivers(alerts.iter());
-            (alerts, routes)
-        })
-        .await;
+    let (snapshot, evaluation) = app.alert_snapshot().await;
     let mut result = Vec::new();
-    for (i, alert) in alerts.iter().enumerate() {
+    for (i, alert) in snapshot.items.iter().enumerate() {
         if i > 0 && i % 64 == 0 {
             tokio::task::yield_now().await;
         }
-        let Some(receivers) = routes.get(&alert.labels.fingerprint()) else {
+        let Some(receivers) = snapshot.receivers.get(&alert.labels.fingerprint()) else {
             continue;
         };
-        if query.matches_receivers(receivers.iter())
+        if query.matches_receivers(receivers.iter().map(|r| &r.name))
             && let Some(common) = Common::evaluate(alert, receivers, &evaluation, &query)
             && let Some(view) = common.view(alert, &query, &[])
         {
@@ -207,13 +199,8 @@ pub(super) async fn groups(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<GroupView>>, ApiError> {
     let query = AlertQuery::parse(query, true, app.filters.clone()).await?;
-    let ((mut groups, routes), evaluation) = app
-        .snapshot(|pipeline, _| {
-            let groups = pipeline.groups_matching(|route| query.matches_route(route));
-            let routes = pipeline.receivers(groups.iter().flat_map(|group| &group.alerts));
-            (groups, routes)
-        })
-        .await;
+    let (snapshot, evaluation) = app.group_snapshot(|route| query.matches_route(route)).await;
+    let mut groups = snapshot.items;
     let now = evaluation.now();
     groups.sort_unstable_by(|a, b| (&a.labels, &a.key).cmp(&(&b.labels, &b.key)));
     let mut result = Vec::new();
@@ -236,9 +223,9 @@ pub(super) async fn groups(
                 continue;
             }
             let fp = alert.labels.fingerprint();
-            let alert_data = common
-                .entry(fp)
-                .or_insert_with(|| Common::evaluate(alert, routes.get(&fp)?, &evaluation, &query));
+            let alert_data = common.entry(fp).or_insert_with(|| {
+                Common::evaluate(alert, snapshot.receivers.get(&fp)?, &evaluation, &query)
+            });
             if let Some(view) = alert_data
                 .as_ref()
                 .and_then(|data| data.view(alert, &query, &muted_by))
@@ -289,17 +276,13 @@ struct Common {
 impl Common {
     fn evaluate(
         alert: &Alert,
-        receivers: &[String],
+        receivers: &Arc<[Receiver]>,
         evaluation: &Evaluation<'_>,
         query: &AlertQuery,
     ) -> Option<Self> {
         query.matches_labels(&alert.labels).then(|| Self {
             causes: evaluation.explain(&alert.labels),
-            receivers: receivers
-                .iter()
-                .cloned()
-                .map(|name| Receiver { name })
-                .collect(),
+            receivers: receivers.clone(),
         })
     }
 

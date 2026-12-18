@@ -2,9 +2,9 @@
 mod ingestion;
 mod lifecycle;
 mod maintenance;
+mod snapshot;
 use lifecycle::PipelineRuntime;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,15 +15,14 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use url::Url;
 
-use crate::alerts::{Alert, AlertStore, Fingerprint, LabelSet};
+use crate::alerts::{AlertStore, LabelSet};
 use crate::config::{Config, ConfigError};
-use crate::dispatch::{Dispatcher, GroupView, Prediction, Route, Router};
+use crate::dispatch::{Dispatcher, GroupView, Prediction, Router};
 use crate::inhibition::Inhibitor;
 use crate::metrics;
 use crate::notify::Notifier;
 use crate::silences::Silences;
 use crate::store::StateStore;
-use crate::suppression::Evaluation;
 use crate::time::Clock;
 
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -145,21 +144,6 @@ impl App {
     pub(crate) fn metrics(&self) -> &metrics::Metrics {
         &self.runtime.resources.metrics
     }
-
-    /// Capture data, evaluation time and inhibition under one publication
-    /// boundary. Refresh silences only after releasing the pipeline lock.
-    pub(crate) async fn snapshot<T>(
-        &self,
-        read: impl FnOnce(&Pipeline, DateTime<Utc>) -> T,
-    ) -> (T, Evaluation<'_>) {
-        let (data, now, sources) = self
-            .with_incoming_pipeline(|pipeline| {
-                let now = self.now();
-                (read(pipeline, now), now, pipeline.dispatcher.sources())
-            })
-            .await;
-        (data, Evaluation::new(self.silences(), now, sources).await)
-    }
 }
 
 impl Pipeline {
@@ -172,23 +156,11 @@ impl Pipeline {
         self.dispatcher.preview(labels)
     }
 
-    pub(crate) fn groups_matching(&self, matches: impl Fn(&Route) -> bool) -> Vec<GroupView> {
-        self.dispatcher.groups_matching(matches)
-    }
     pub fn group_count(&self) -> usize {
         self.dispatcher.group_count()
     }
     pub fn is_draining(&self) -> bool {
         self.dispatcher.is_draining()
-    }
-
-    // Capture receiver handles alongside the alerts. A later GC may remove
-    // these fingerprints while a reader waits for its silence snapshot.
-    pub(crate) fn receivers<'a>(
-        &self,
-        alerts: impl Iterator<Item = &'a Arc<Alert>>,
-    ) -> HashMap<Fingerprint, Arc<[String]>> {
-        self.dispatcher.receivers(alerts)
     }
 }
 

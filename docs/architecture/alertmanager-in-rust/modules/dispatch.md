@@ -53,7 +53,7 @@ pub(crate) struct Flush {
 
 ## Interactions
 
-- `pipeline` shares a batch routing plan across dispatch and receiver queries. `api` reads group snapshots.
+- `pipeline/snapshot.rs` captures alert and group data, shared receiver lists and inhibition sources under the publication lock. Each query pins one receiver list per fingerprint, even across team groups. Silence refresh and HTTP formatting run after the lock is released. Metrics skip the receiver lookup.
 - Groups call `notify` through `Flusher`.
 - `cli` uses `Router` to test routes without a server.
 

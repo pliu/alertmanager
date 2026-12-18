@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-pub use crate::dispatch::RouteError;
+pub use crate::dispatch::{Receiver, RouteError};
 
 fn null_default<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
     deserializer: D,
@@ -41,11 +41,6 @@ pub struct SilenceRequest<T> {
     pub ends_at: T,
     pub created_by: String,
     pub comment: String,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct Receiver {
-    pub name: String,
 }
 
 #[derive(Deserialize, Serialize)]

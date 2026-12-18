@@ -528,7 +528,7 @@ async fn staged_alerts_are_indexed_once_across_teams() {
         fs::create_dir_all(&folder).unwrap();
         fs::write(
             folder.join("alertmanager.yml"),
-            "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
+            "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: ops}}]}",
         )
         .unwrap();
     }
@@ -564,7 +564,18 @@ async fn staged_alerts_are_indexed_once_across_teams() {
         3.0
     );
     assert_eq!(staged.group_count(), 2);
-    assert_eq!(app.alerts().fingerprints().len(), 2);
+    let (alerts, _) = app.alert_snapshot().await;
+    let (groups, _) = app.group_snapshot(|_| true).await;
+    assert_eq!(alerts.items.len(), 2);
+    assert_eq!(groups.items.len(), 2);
+    assert_eq!(groups.receivers.len(), 2);
+    for alert in alerts.items {
+        let fp = alert.labels.fingerprint();
+        let receivers = &alerts.receivers[&fp];
+        assert_eq!(receivers.len(), 1);
+        assert_eq!(receivers[0].name, "slack");
+        assert!(Arc::ptr_eq(receivers, &groups.receivers[&fp]));
+    }
     app.shutdown().await;
 }
 

@@ -69,10 +69,9 @@ async fn read_json_body(request: Request) -> Result<Bytes, ApiError> {
 }
 
 async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
-    let pipeline = app.with_incoming_pipeline(Arc::clone).await;
     Json(
-        pipeline
-            .config
+        app.incoming_config()
+            .await
             .receiver_names()
             .into_iter()
             .map(|name| model::Receiver { name })
@@ -81,10 +80,7 @@ async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
 }
 
 async fn teams(State(app): State<Arc<App>>) -> Json<Vec<crate::config::TeamId>> {
-    Json(
-        app.with_incoming_pipeline(|pipeline| pipeline.config.teams.keys().cloned().collect())
-            .await,
-    )
+    Json(app.incoming_config().await.teams.keys().cloned().collect())
 }
 
 /// List every destination node, even if it currently has no alert groups.
@@ -93,9 +89,7 @@ async fn routes(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<String>>, ApiError> {
     let filter = query::team_filter(query.as_deref())?;
-    let config = app
-        .with_incoming_pipeline(|pipeline| pipeline.config.clone())
-        .await;
+    let config = app.incoming_config().await;
     let mut nodes = Vec::new();
     config.visit_routes(&filter, |scope, route| {
         nodes.push(scope.qualify(&route.name))

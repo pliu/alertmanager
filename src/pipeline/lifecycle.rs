@@ -53,7 +53,7 @@ impl App {
         self.runtime.pipelines.read().await.active()
     }
 
-    pub(crate) async fn with_incoming_pipeline<T>(
+    pub(super) async fn with_incoming_pipeline<T>(
         &self,
         read: impl FnOnce(&Arc<Pipeline>) -> T,
     ) -> T {
