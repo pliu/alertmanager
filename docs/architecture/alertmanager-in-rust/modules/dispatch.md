@@ -6,7 +6,7 @@ Finds the routes of an alert, collects alerts into groups and decides when a gro
 
 `prediction.rs` provides the read-only `Router::predict` operation used by offline `amtool config routes test` and live API dry runs. Both evaluate the same selectors in tree order and build the same group targets as ingestion. They collect selector failures for the caller without accessing live caches, admission state or notification history.
 
-`planning.rs` owns the routing cache and builds ordered batches. `admission.rs` checks capacity and filters settled resolution replays. `mod.rs` maintains group membership and `scheduler.rs` runs timers and flushes.
+`planning.rs` owns the routing cache and builds ordered batches. `admission.rs` checks capacity and filters settled resolution replays. Ingestion publishes only through an admitted batch bound to the dispatcher that checked it. `mod.rs` maintains group membership and `scheduler.rs` runs timers and flushes.
 
 `handoff.rs` takes a consistent snapshot of schedules and the latest revision per fingerprint for reload preflight. The pipeline merges firing alerts into that map directly. During drain the replacement accepts updates with its timers stopped. Once the old timers exit, only membership and scheduling information need to be collected again. Reconciliation drops inherited resolutions that the old dispatcher has finished processing and preserves newer submissions before timers start.
 

@@ -1,21 +1,24 @@
 //! Owns the live pipeline and serializes changes to its indexes and timers.
 mod ingestion;
+mod lifecycle;
+mod maintenance;
 use ingestion::Ingestion;
+use lifecycle::Pipelines;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, MissedTickBehavior, interval_at};
+use tokio::time::Instant;
 use url::Url;
 
 use crate::alerts::{Alert, AlertStore, Fingerprint, LabelSet};
-use crate::config::{self, Config, ConfigError, Problem};
-use crate::dispatch::{Batch, Dispatcher, GroupView, Prediction, Route, Router, keep_latest};
+use crate::config::{Config, ConfigError};
+use crate::dispatch::{Dispatcher, GroupView, Prediction, Route, Router};
 use crate::inhibition::Inhibitor;
 use crate::metrics;
 use crate::notify::Notifier;
@@ -25,8 +28,6 @@ use crate::suppression::Evaluation;
 use crate::time::Clock;
 
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
-const PURGE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 pub struct App {
     pub(crate) filters: Arc<crate::selector::SelectorCache>,
@@ -54,7 +55,6 @@ pub enum IngestError {
     #[error("notification history unavailable")]
     History,
 }
-use IngestError::ShuttingDown;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReloadError {
@@ -72,20 +72,6 @@ struct PipelineResources {
     clock: Arc<dyn Clock>,
     external_url: Url,
     retention: Duration,
-}
-
-// During reload, submissions and their API snapshots use the validated
-// replacement. Only the active dispatcher may start group flushes.
-struct Pipelines {
-    active: Arc<Pipeline>,
-    staged: Option<Arc<Pipeline>>,
-    rejected_reload: Option<Arc<[String]>>,
-}
-
-impl Pipelines {
-    fn incoming(&self) -> &Arc<Pipeline> {
-        self.staged.as_ref().unwrap_or(&self.active)
-    }
 }
 
 // Take lifecycle (reload/shutdown), then ingestion, then pipelines.
@@ -143,16 +129,12 @@ impl App {
         let runtime = Arc::new(PipelineRuntime {
             config_file,
             resources,
-            pipelines: RwLock::new(Pipelines {
-                active: pipeline,
-                staged: None,
-                rejected_reload: None,
-            }),
+            pipelines: RwLock::new(Pipelines::new(pipeline)),
             lifecycle: Mutex::new(()),
             ingestion: Ingestion::new(),
             stopping: watch::Sender::new(false),
         });
-        let maintenance = tokio::spawn(maintain(
+        let maintenance = tokio::spawn(maintenance::maintain(
             Arc::downgrade(&runtime),
             runtime.stopping.subscribe(),
             Instant::now(),
@@ -185,7 +167,7 @@ impl App {
 
     /// The active publishing pipeline until its in-flight work has drained.
     pub async fn pipeline(&self) -> Arc<Pipeline> {
-        self.runtime.pipelines.read().await.active.clone()
+        self.runtime.pipelines.read().await.active()
     }
 
     pub(crate) async fn read_pipeline<T>(&self, read: impl FnOnce(&Arc<Pipeline>) -> T) -> T {
@@ -207,128 +189,6 @@ impl App {
             .await;
         (data, Evaluation::new(self.silences(), now, sources).await)
     }
-
-    pub(crate) async fn config_status(&self) -> (Arc<Config>, Option<Arc<[String]>>) {
-        let pipelines = self.runtime.pipelines.read().await;
-        match &pipelines.staged {
-            Some(staged) => (staged.config.clone(), None),
-            None => (
-                pipelines.active.config.clone(),
-                pipelines.rejected_reload.clone(),
-            ),
-        }
-    }
-
-    pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), IngestError> {
-        self.ingest_with(|_, _| alerts).await
-    }
-
-    pub(crate) async fn ingest_with(
-        &self,
-        prepare: impl FnOnce(&Config, DateTime<Utc>) -> Vec<Alert>,
-    ) -> Result<(), IngestError> {
-        if !self.is_ready() {
-            return Err(ShuttingDown);
-        }
-        let (turn, plan) = self
-            .runtime
-            .ingestion
-            .plan(self.runtime.resources.clock.as_ref(), |now| async move {
-                if !self.is_ready() {
-                    return Err(ShuttingDown);
-                }
-                let pipeline = self.read_pipeline(Arc::clone).await;
-                let alerts = prepare(&pipeline.config, now);
-                let batch = pipeline
-                    .dispatcher
-                    .planner
-                    .plan(alerts)
-                    .await
-                    .map_err(|error| {
-                        tracing::error!(%error, "route evaluation failed");
-                        IngestError::Routing
-                    })?;
-                Ok((pipeline, batch))
-            })
-            .await;
-        let (pipeline, mut batch) = plan?;
-        let now = turn.now;
-        let dispatcher = &pipeline.dispatcher;
-        let limit = pipeline.config.global.max_groups;
-        if !dispatcher.fits_group_limit(&batch, limit) {
-            if batch.has_resolutions(now) {
-                let store = self.store();
-                store.settle_notifications().await.map_err(|err| {
-                    tracing::error!(%err, "cannot check pending resolutions");
-                    IngestError::History
-                })?;
-                dispatcher.filter_replays(
-                    &mut batch,
-                    now,
-                    |fp| self.alerts().known_resolution(fp, now),
-                    |key, fp| {
-                        store
-                            .notification(&crate::store::NotificationKey::for_group(key.into()))
-                            .is_some_and(|entry| entry.knows(fp, now))
-                    },
-                );
-            }
-            if !dispatcher.fits_group_limit(&batch, limit) {
-                return Err(IngestError::GroupLimit);
-            }
-        }
-        // API snapshots see either side of publication, never a partially seeded batch.
-        let _publication = self.runtime.pipelines.write().await;
-        if !self.is_ready() {
-            return Err(ShuttingDown);
-        }
-        let batch = batch.store(|alert| self.alerts().put(alert, now));
-        pipeline.publish(batch, now);
-        Ok(())
-    }
-
-    pub async fn reload(&self) -> Result<config::ReloadReport, ReloadError> {
-        let runtime = self.runtime.clone();
-        // A disconnected caller can drop its join handle without stopping the swap.
-        tokio::spawn(async move { runtime.reload().await })
-            .await
-            .expect("configuration reload task panicked")
-    }
-
-    pub fn is_ready(&self) -> bool {
-        !*self.runtime.stopping.borrow()
-    }
-
-    pub fn begin_shutdown(&self) {
-        self.runtime.stopping.send_replace(true);
-    }
-
-    pub async fn wait_for_shutdown(&self) {
-        wait_for_shutdown(&mut self.runtime.stopping.subscribe()).await;
-    }
-
-    pub async fn shutdown(&self) {
-        self.begin_shutdown();
-        let _lifecycle = self.runtime.lifecycle.lock().await;
-        let mut maintenance = self.maintenance.lock().await;
-        if let Some(task) = maintenance.as_mut() {
-            // Serialize with in-flight ingestion and any reload that already started.
-            {
-                let _generation = self.runtime.ingestion.exclusive().await;
-                self.pipeline().await.dispatcher.stop(SHUTDOWN_GRACE).await;
-            }
-            if let Err(error) = task.await {
-                tracing::error!(%error, "maintenance task failed");
-            }
-            maintenance.take();
-        }
-        if let Some((stop, task)) = self.publisher.lock().await.take() {
-            let _ = stop.send(());
-            if let Err(error) = task.await {
-                tracing::error!(%error, "publisher task failed");
-            }
-        }
-    }
 }
 
 impl Pipeline {
@@ -338,7 +198,7 @@ impl Pipeline {
     /// Evaluate the pinned routing tree without consulting or populating the
     /// live route cache, reserving capacity, or publishing the alert.
     pub(crate) fn preview_routes(&self, labels: &LabelSet) -> Prediction {
-        self.dispatcher.planner.router.predict(labels)
+        self.dispatcher.preview(labels)
     }
 
     pub(crate) fn groups_matching(&self, matches: impl Fn(&Route) -> bool) -> Vec<GroupView> {
@@ -357,17 +217,7 @@ impl Pipeline {
         &self,
         alerts: impl Iterator<Item = &'a Arc<Alert>>,
     ) -> HashMap<Fingerprint, Arc<[String]>> {
-        self.dispatcher.planner.receivers(alerts)
-    }
-
-    fn publish(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
-        self.dispatcher.planner.cache_routes(&batch, now);
-        self.dispatcher.publish_at(batch, now);
-    }
-
-    fn stage_inherited(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
-        self.dispatcher.planner.cache_routes(&batch, now);
-        self.dispatcher.stage(batch);
+        self.dispatcher.receivers(alerts)
     }
 }
 
@@ -397,98 +247,6 @@ impl PipelineResources {
     }
 }
 
-impl PipelineRuntime {
-    fn ensure_running(&self) -> Result<watch::Ref<'_, bool>, ReloadError> {
-        let stopping = self.stopping.borrow();
-        if *stopping {
-            return Err(ReloadError::ShuttingDown);
-        }
-        Ok(stopping)
-    }
-
-    async fn reload(&self) -> Result<config::ReloadReport, ReloadError> {
-        let _lifecycle = self.lifecycle.lock().await;
-        let result = self.try_reload().await;
-        if let Err(ReloadError::Invalid(error)) = &result {
-            let mut pipelines = self.pipelines.write().await;
-            let _running = self.ensure_running()?;
-            self.resources.metrics.config_load_failed();
-            log_config_error("configuration reload failed", error);
-            pipelines.rejected_reload =
-                Some(error.problems.iter().map(ToString::to_string).collect());
-        }
-        result
-    }
-
-    async fn try_reload(&self) -> Result<config::ReloadReport, ReloadError> {
-        self.ensure_running()?;
-        let path = self.config_file.clone();
-        let resources = self.resources.clone();
-        let previous = self.pipelines.read().await.active.config.clone();
-        let replacement = tokio::task::spawn_blocking(move || {
-            config::reload(&path, &previous).map(|config| resources.build(config))
-        })
-        .await
-        .expect("configuration loader panicked")?;
-
-        let current = {
-            let _generation = self.ingestion.exclusive().await;
-            self.ensure_running()?;
-            let current = self.pipelines.read().await.active.clone();
-            self.stage(&current, &replacement)?;
-            let mut pipelines = self.pipelines.write().await;
-            let _running = self.ensure_running()?;
-            current.dispatcher.begin_drain(SHUTDOWN_GRACE);
-            pipelines.staged = Some(replacement.clone());
-            current
-        };
-
-        // Wait for local decisions only. Queue publication spans generations.
-        let deadlines = current.dispatcher.finish_drain().await;
-        {
-            let _generation = self.ingestion.exclusive().await;
-            let mut pipelines = self.pipelines.write().await;
-            pipelines.staged = None;
-            let _running = self.ensure_running()?;
-            replacement.dispatcher.activate(&deadlines);
-            pipelines.active = replacement.clone();
-            pipelines.rejected_reload = None;
-        }
-        log_config_warnings(&replacement.config);
-        self.resources
-            .metrics
-            .config_loaded(&replacement.config, self.resources.clock.now());
-        let report = &replacement.config.report;
-        if report.is_partial() {
-            tracing::warn!(?report, "configuration partially reloaded");
-        } else {
-            tracing::info!(?report, "configuration reloaded");
-        }
-        Ok(report.clone())
-    }
-
-    fn stage(&self, current: &Pipeline, replacement: &Pipeline) -> Result<(), ConfigError> {
-        let alerts = &self.resources.alerts;
-        let (mut latest, before) = current.dispatcher.snapshot();
-        for alert in alerts.firing(self.resources.clock.now()) {
-            keep_latest(&mut latest, alert);
-        }
-        let now = self.resources.clock.now();
-        let batch = replacement.dispatcher.inherited(latest, &before, now);
-        if !replacement
-            .dispatcher
-            .fits_group_limit(&batch, replacement.config.global.max_groups)
-        {
-            return Err(ConfigError::from(Problem {
-                path: "global.max_groups".into(),
-                message: "limit is too small for existing alerts".into(),
-            }));
-        };
-        replacement.stage_inherited(batch, now);
-        Ok(())
-    }
-}
-
 pub fn log_config_error(message: &str, error: &ConfigError) {
     for problem in &error.problems {
         tracing::error!(path = %problem.path, problem = %problem.message, "{message}");
@@ -499,56 +257,6 @@ pub fn log_config_warnings(config: &Config) {
     for warning in &config.warnings {
         tracing::warn!("{warning}");
     }
-}
-
-async fn maintain(
-    runtime: Weak<PipelineRuntime>,
-    mut stopping: watch::Receiver<bool>,
-    started: Instant,
-) {
-    let mut cleanup = interval_at(started + CLEANUP_INTERVAL, CLEANUP_INTERVAL);
-    let mut purge = interval_at(started + PURGE_INTERVAL, PURGE_INTERVAL);
-    cleanup.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    purge.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-    loop {
-        let purge_due = tokio::select! {
-            biased;
-            _ = wait_for_shutdown(&mut stopping) => break,
-            _ = purge.tick() => true,
-            _ = cleanup.tick() => false,
-        };
-        let Some(runtime) = runtime.upgrade() else {
-            break;
-        };
-        if *stopping.borrow() {
-            break;
-        }
-        let resources = &runtime.resources;
-        if purge_due {
-            if let Err(error) = resources.store.purge(resources.clock.now()).await {
-                tracing::error!(%error, "failed to purge state store");
-            }
-        } else {
-            // Keep garbage collection from removing an alert between put and observe.
-            let _generation = runtime.ingestion.exclusive().await;
-            let pipelines = runtime.pipelines.write().await;
-            let pipeline = pipelines.incoming();
-            if *stopping.borrow() {
-                break;
-            }
-            let removed = resources.alerts.collect_garbage(resources.clock.now());
-            pipeline.dispatcher.remove_sources(&removed);
-            let existing = resources.alerts.fingerprints();
-            pipeline.dispatcher.planner.retain_routes(&existing);
-            drop(pipelines);
-            resources.silences.retain_cache(&existing);
-        }
-    }
-}
-
-async fn wait_for_shutdown(stopping: &mut watch::Receiver<bool>) {
-    let _ = stopping.wait_for(|stopping| *stopping).await;
 }
 
 #[cfg(test)]

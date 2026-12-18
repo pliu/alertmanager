@@ -5,11 +5,63 @@ use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::store::{NotificationKey, NotificationLog, StoreError};
+
+/// Publication requires a plan admitted against this dispatcher. Storing
+/// alerts and updating indexes happen together under the caller's write lock.
+pub(crate) struct Admitted<'a> {
+    dispatcher: &'a Dispatcher,
+    batch: Batch<Alert>,
+    now: DateTime<Utc>,
+}
+
+impl Admitted<'_> {
+    pub(crate) fn publish(self, put: impl FnMut(Alert) -> Arc<Alert>) {
+        self.dispatcher.publish_at(self.batch.store(put), self.now);
+    }
+}
+
 impl Dispatcher {
+    pub(crate) async fn plan(
+        &self,
+        alerts: Vec<Alert>,
+    ) -> Result<Batch<Alert>, tokio::task::JoinError> {
+        self.planner.plan(alerts).await
+    }
+
+    pub(crate) async fn admit(
+        &self,
+        mut batch: Batch<Alert>,
+        limit: usize,
+        now: DateTime<Utc>,
+        known: impl Fn(Fingerprint) -> bool,
+        history: &dyn NotificationLog,
+    ) -> Result<Option<Admitted<'_>>, StoreError> {
+        if !self.fits_group_limit(&batch, limit) {
+            if !batch.has_resolutions(now) {
+                return Ok(None);
+            }
+            history.settle_notifications().await?;
+            self.filter_replays(&mut batch, now, known, |key, fp| {
+                history
+                    .notification(&NotificationKey::for_group(key.into()))
+                    .is_some_and(|entry| entry.knows(fp, now))
+            });
+            if !self.fits_group_limit(&batch, limit) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Admitted {
+            dispatcher: self,
+            batch,
+            now,
+        }))
+    }
+
     /// At capacity, retain just the branches that still owe a known resolution.
     /// Unknown resolutions (including post-restart replays) and transitions
     /// in the same batch must reach the notifier. Never mutate the route cache.
-    pub(crate) fn filter_replays(
+    fn filter_replays(
         &self,
         batch: &mut Batch<Alert>,
         now: DateTime<Utc>,
@@ -53,7 +105,7 @@ impl Dispatcher {
 
     // Writers are serialized by the pipeline. Timers can only remove groups
     // between admission and publication, so the projection is an upper bound.
-    pub(crate) fn fits_group_limit<T>(&self, batch: &Batch<T>, limit: usize) -> bool {
+    pub(super) fn fits_group_limit<T>(&self, batch: &Batch<T>, limit: usize) -> bool {
         if limit == 0 {
             return true;
         }

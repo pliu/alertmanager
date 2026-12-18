@@ -66,3 +66,62 @@ impl Ingestion {
         self.admission.lock().await
     }
 }
+
+use super::{App, IngestError, IngestError::ShuttingDown};
+use crate::{alerts::Alert, config::Config};
+use std::sync::Arc;
+
+impl App {
+    pub async fn ingest(&self, alerts: Vec<Alert>) -> Result<(), IngestError> {
+        self.ingest_with(|_, _| alerts).await
+    }
+
+    pub(crate) async fn ingest_with(
+        &self,
+        prepare: impl FnOnce(&Config, DateTime<Utc>) -> Vec<Alert>,
+    ) -> Result<(), IngestError> {
+        if !self.is_ready() {
+            return Err(ShuttingDown);
+        }
+        let (turn, plan) = self
+            .runtime
+            .ingestion
+            .plan(self.runtime.resources.clock.as_ref(), |now| async move {
+                if !self.is_ready() {
+                    return Err(ShuttingDown);
+                }
+                let pipeline = self.read_pipeline(Arc::clone).await;
+                let alerts = prepare(&pipeline.config, now);
+                let batch = pipeline.dispatcher.plan(alerts).await.map_err(|error| {
+                    tracing::error!(%error, "route evaluation failed");
+                    IngestError::Routing
+                })?;
+                Ok((pipeline, batch))
+            })
+            .await;
+        let (pipeline, batch) = plan?;
+        let now = turn.now;
+        let admitted = pipeline
+            .dispatcher
+            .admit(
+                batch,
+                pipeline.config.global.max_groups,
+                now,
+                |fp| self.alerts().known_resolution(fp, now),
+                self.store(),
+            )
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "cannot check pending resolutions");
+                IngestError::History
+            })?
+            .ok_or(IngestError::GroupLimit)?;
+        // API snapshots see either side of publication, never a partially seeded batch.
+        let _publication = self.runtime.pipelines.write().await;
+        if !self.is_ready() {
+            return Err(ShuttingDown);
+        }
+        admitted.publish(|alert| self.alerts().put(alert, now));
+        Ok(())
+    }
+}

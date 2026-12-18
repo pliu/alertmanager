@@ -501,10 +501,7 @@ async fn staged_multi_team_matches_use_normal_group_admission() {
         .unwrap(),
     );
     let staged = app.runtime.resources.build(config::load(&path).unwrap());
-    app.runtime
-        .stage(app.pipeline().await.as_ref(), &staged)
-        .unwrap();
-    app.runtime.pipelines.write().await.staged = Some(staged.clone());
+    app.runtime.begin_handoff(staged.clone()).await.unwrap();
     let router = server::routes(app.clone());
     for name in ["a", "a", "b"] {
         let response = request(

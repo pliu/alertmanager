@@ -66,8 +66,28 @@ impl Group {
 }
 
 impl Dispatcher {
+    /// Preflight without starting timers or publishing partial state.
+    pub(crate) fn stage_from(
+        &self,
+        current: &Self,
+        firing: Vec<Arc<Alert>>,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> bool {
+        let (mut latest, schedules) = current.snapshot();
+        for alert in firing {
+            keep_latest(&mut latest, alert);
+        }
+        let batch = self.inherited(latest, &schedules, now);
+        if !self.fits_group_limit(&batch, limit) {
+            return false;
+        }
+        self.stage(batch);
+        true
+    }
+
     /// The preflight snapshot needs both alerts and schedules from the same instant.
-    pub(crate) fn snapshot(&self) -> (Alerts, Deadlines) {
+    pub(super) fn snapshot(&self) -> (Alerts, Deadlines) {
         let mut alerts = Alerts::new();
         let mut deadlines = Deadlines::new();
         for (key, group) in self.state.groups().iter() {
@@ -82,7 +102,7 @@ impl Dispatcher {
     /// Route live alerts normally. For ended alerts, retain only the exact
     /// routes with an outstanding publication, even if a changed sibling now
     /// prevents the selector from being visited. Removed routes stay removed.
-    pub(crate) fn inherited(
+    fn inherited(
         &self,
         alerts: BTreeMap<Fingerprint, Arc<Alert>>,
         pending: &Deadlines,
@@ -116,7 +136,7 @@ impl Dispatcher {
 
     /// Before the replacement is exposed to writers, populate its groups
     /// without starting timers. New submissions use these same groups.
-    pub(crate) fn stage(&self, batch: Batch<Arc<Alert>>) {
+    pub(super) fn stage(&self, batch: Batch<Arc<Alert>>) {
         // AlertStore assigns strictly increasing revisions. Record the latest
         // revision this replacement could have inherited from the old pipeline.
         let inherited_through = batch

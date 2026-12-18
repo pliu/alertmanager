@@ -7,7 +7,7 @@ mod scheduler;
 
 #[cfg(test)]
 use handoff::Deadlines;
-pub(crate) use planning::Batch;
+use planning::Batch;
 pub use prediction::{Prediction, RouteError, Target};
 
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ use crate::time::Clock;
 pub use router::{Route, Router};
 
 pub struct Dispatcher {
-    pub(crate) planner: planning::Planner,
+    planner: planning::Planner,
     state: Arc<DispatchState>,
     mode: watch::Sender<DispatchMode>,
 }
@@ -124,15 +124,31 @@ impl Dispatcher {
         self.state.inhibitor.snapshot()
     }
 
-    pub(crate) fn remove_sources(&self, removed: &[Arc<Alert>]) {
+    pub(crate) fn preview(&self, labels: &crate::alerts::LabelSet) -> Prediction {
+        self.planner.router.predict(labels)
+    }
+    pub(crate) fn receivers<'a>(
+        &self,
+        alerts: impl Iterator<Item = &'a Arc<Alert>>,
+    ) -> std::collections::HashMap<Fingerprint, Arc<[String]>> {
+        self.planner.receivers(alerts)
+    }
+
+    pub(crate) fn collect(
+        &self,
+        removed: &[Arc<Alert>],
+        existing: &std::collections::HashSet<Fingerprint>,
+    ) {
+        self.planner.retain_routes(existing);
         self.state.inhibitor.remove(removed);
     }
 
-    pub(crate) fn publish(&self, batch: Batch<Arc<Alert>>) {
+    fn publish(&self, batch: Batch<Arc<Alert>>) {
         self.publish_at(batch, self.state.clock.now());
     }
 
-    pub(crate) fn publish_at(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
+    fn publish_at(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
+        self.planner.cache_routes(&batch, now);
         let edits = self
             .state
             .inhibitor
@@ -217,7 +233,7 @@ impl DispatchState {
     }
 }
 
-pub(crate) fn keep_latest(alerts: &mut Alerts, alert: Arc<Alert>) {
+fn keep_latest(alerts: &mut Alerts, alert: Arc<Alert>) {
     let latest = alerts
         .entry(alert.labels.fingerprint())
         .or_insert_with(|| Arc::clone(&alert));

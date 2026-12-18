@@ -65,11 +65,11 @@ impl<T: Borrow<Alert>> Lookups<T> {
 }
 
 impl Batch<Alert> {
-    pub(crate) fn has_resolutions(&self, now: DateTime<Utc>) -> bool {
+    pub(super) fn has_resolutions(&self, now: DateTime<Utc>) -> bool {
         self.0.iter().any(|(alert, _)| !alert.is_firing(now))
     }
 
-    pub(crate) fn store(self, mut put: impl FnMut(Alert) -> Arc<Alert>) -> Batch<Arc<Alert>> {
+    pub(super) fn store(self, mut put: impl FnMut(Alert) -> Arc<Alert>) -> Batch<Arc<Alert>> {
         let mut latest = BTreeMap::new();
         for (alert, matches) in self.0 {
             let alert = put(alert);
@@ -80,13 +80,13 @@ impl Batch<Alert> {
 }
 
 impl Batch<Arc<Alert>> {
-    pub(crate) fn alerts(&self) -> impl Iterator<Item = &Arc<Alert>> {
+    pub(super) fn alerts(&self) -> impl Iterator<Item = &Arc<Alert>> {
         self.0.iter().map(|(alert, _)| alert)
     }
 }
 
-pub(crate) struct Planner {
-    pub(crate) router: Arc<Router>,
+pub(super) struct Planner {
+    pub(super) router: Arc<Router>,
     routes: std::sync::RwLock<HashMap<Fingerprint, Arc<Matches>>>,
 }
 
@@ -103,7 +103,7 @@ impl Planner {
         self.routes.read().unwrap().len()
     }
 
-    pub(crate) fn receivers<'a>(
+    pub(super) fn receivers<'a>(
         &self,
         alerts: impl Iterator<Item = &'a Arc<Alert>>,
     ) -> HashMap<Fingerprint, Arc<[String]>> {
@@ -116,7 +116,7 @@ impl Planner {
             .collect()
     }
 
-    pub(crate) fn retain_routes(&self, existing: &HashSet<Fingerprint>) {
+    pub(super) fn retain_routes(&self, existing: &HashSet<Fingerprint>) {
         self.routes
             .write()
             .unwrap()
@@ -137,11 +137,11 @@ impl Planner {
         )
     }
 
-    pub(crate) fn route<T: Borrow<Alert>>(&self, alerts: impl IntoIterator<Item = T>) -> Batch<T> {
+    pub(super) fn route<T: Borrow<Alert>>(&self, alerts: impl IntoIterator<Item = T>) -> Batch<T> {
         self.lookups(alerts).finish(&self.router, HashMap::new())
     }
 
-    pub(crate) async fn plan(
+    pub(super) async fn plan(
         &self,
         alerts: Vec<Alert>,
     ) -> Result<Batch<Alert>, tokio::task::JoinError> {
@@ -185,7 +185,7 @@ impl Planner {
     }
 
     // Cache only after all capacity checks have succeeded.
-    pub(crate) fn cache_routes(&self, batch: &Batch<Arc<Alert>>, now: DateTime<Utc>) {
+    pub(super) fn cache_routes(&self, batch: &Batch<Arc<Alert>>, now: DateTime<Utc>) {
         let mut routes = self.routes.write().unwrap();
         for (alert, matches) in &batch.0 {
             // Ended members may carry a partial plan for this delivery only.
