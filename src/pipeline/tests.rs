@@ -293,8 +293,8 @@ time_intervals:
     assert_initial_metrics(&initial);
 
     for (start, end) in [(0, 5), (30, 40)] {
-        app.silences()
-            .set(SilenceInput {
+        app.set_silence(
+            SilenceInput {
                 team: crate::config::Scope::Shared,
                 id: None,
                 selector: r#"labels.alertname == "silenced""#.into(),
@@ -302,9 +302,11 @@ time_intervals:
                 ends_at: now() + TimeDelta::seconds(end),
                 created_by: "test".into(),
                 comment: "test".into(),
-            })
-            .await
-            .unwrap();
+            },
+            None,
+        )
+        .await
+        .unwrap();
     }
     decode(
         request(
@@ -431,7 +433,7 @@ time_intervals:
 
     assert_eq!(previous.samples["outbox_pending"], 1.0);
     timeout(DEADLINE, async {
-        while app.store().outbox().stats().pending > 0 {
+        while app.outbox_stats().pending > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

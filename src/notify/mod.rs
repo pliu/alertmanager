@@ -1,4 +1,4 @@
-pub mod decision;
+mod decision;
 mod history;
 mod message;
 
@@ -14,7 +14,7 @@ use crate::{
     time::Clock,
 };
 use async_trait::async_trait;
-pub use decision::{DecideInput, Decision, decide};
+use decision::{DecideInput, Decision, decide};
 use history::Update;
 use url::Url;
 

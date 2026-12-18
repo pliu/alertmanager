@@ -747,16 +747,18 @@ route:
 "#,
     );
     let silence_id = app
-        .silences()
-        .set(SilenceInput {
-            team: alertmanager::config::Scope::Shared,
-            id: None,
-            selector: r#"labels.alertname == "Silenced""#.into(),
-            starts_at: Some(now()),
-            ends_at: now() + TimeDelta::hours(1),
-            created_by: "operator".into(),
-            comment: "Maintenance".into(),
-        })
+        .set_silence(
+            SilenceInput {
+                team: alertmanager::config::Scope::Shared,
+                id: None,
+                selector: r#"labels.alertname == "Silenced""#.into(),
+                starts_at: Some(now()),
+                ends_at: now() + TimeDelta::hours(1),
+                created_by: "operator".into(),
+                comment: "Maintenance".into(),
+            },
+            None,
+        )
         .await
         .unwrap();
     let alerts = [

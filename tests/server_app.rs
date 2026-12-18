@@ -253,7 +253,7 @@ async fn a_stalled_queue_does_not_block_reload_or_other_groups() {
     assert_eq!(other["groupLabels"]["alertname"], "B");
     assert_eq!(other["receivers"]["slack"], "new");
     timeout(TEST_TIMEOUT, async {
-        while server.app.store().outbox().stats().pending < 3 {
+        while server.app.outbox_stats().pending < 3 {
             sleep(Duration::from_millis(5)).await;
         }
     })
@@ -267,7 +267,7 @@ async fn a_stalled_queue_does_not_block_reload_or_other_groups() {
     assert_eq!(resolved["receivers"]["slack"], "new");
     gate.notify_one();
     server.app.shutdown().await;
-    assert_eq!(server.app.store().outbox().stats().pending, 0);
+    assert_eq!(server.app.outbox_stats().pending, 0);
 }
 
 #[tokio::test]

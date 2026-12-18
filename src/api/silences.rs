@@ -8,7 +8,6 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::config::Scope;
 use crate::pipeline::App;
 use crate::silences::{SilenceError, SilenceInput, SilenceState, state};
 use crate::store::Silence;
@@ -57,15 +56,8 @@ pub(super) async fn set(
 ) -> Result<Json<SilenceResult>, ApiError> {
     let body = read_json_body(request).await?;
     let (input, expected) = SilenceRequest::parse(&body)?;
-    if input.id.is_none()
-        && let Scope::Team(id) = &input.team
-        && !app.incoming_config().await.teams.contains_key(id)
-    {
-        return Err(ApiError::bad_request(format!("team: unknown team {id}")));
-    }
     let id = app
-        .silences()
-        .set_if_current(input, expected)
+        .set_silence(input, expected)
         .await
         .map_err(silence_error)?;
     Ok(Json(SilenceResult { id: id.to_string() }))

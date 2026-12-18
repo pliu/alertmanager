@@ -113,7 +113,7 @@ async fn scrape(State(app): State<Arc<App>>) -> Response {
 
     match app
         .metrics()
-        .encode(alerts, silences, groups, app.store().outbox().stats(), now)
+        .encode(alerts, silences, groups, app.outbox_stats(), now)
     {
         Ok(body) => ([(CONTENT_TYPE, prometheus::TEXT_FORMAT)], body).into_response(),
         Err(error) => {

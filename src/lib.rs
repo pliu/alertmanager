@@ -12,7 +12,7 @@ mod inhibition;
 mod labels;
 mod metrics;
 pub mod notification;
-pub mod notify;
+mod notify;
 pub mod pipeline;
 mod publisher;
 pub mod queue;

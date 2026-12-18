@@ -21,7 +21,7 @@ use crate::dispatch::{Dispatcher, GroupView, Prediction, Router};
 use crate::inhibition::Inhibitor;
 use crate::metrics;
 use crate::notify::Notifier;
-use crate::silences::Silences;
+use crate::silences::{SilenceError, SilenceInput, Silences};
 use crate::store::StateStore;
 use crate::time::Clock;
 
@@ -132,11 +132,26 @@ impl App {
         &self.runtime.resources.alerts
     }
 
-    pub fn silences(&self) -> &Silences {
+    pub async fn set_silence(
+        &self,
+        input: SilenceInput,
+        expected: Option<DateTime<Utc>>,
+    ) -> Result<uuid::Uuid, SilenceError> {
+        // Removed teams keep their silences until expiry. Only creation needs a live owner.
+        if input.id.is_none()
+            && let crate::config::Scope::Team(id) = &input.team
+            && !self.incoming_config().await.teams.contains_key(id)
+        {
+            return Err(SilenceError::Invalid(format!("team: unknown team {id}")));
+        }
+        self.silences().set_if_current(input, expected).await
+    }
+
+    pub(crate) fn silences(&self) -> &Silences {
         &self.runtime.resources.silences
     }
-    pub fn store(&self) -> &dyn StateStore {
-        self.runtime.resources.store.as_ref()
+    pub fn outbox_stats(&self) -> crate::store::OutboxStats {
+        self.runtime.resources.store.outbox().stats()
     }
     pub fn now(&self) -> DateTime<Utc> {
         self.runtime.resources.clock.now()
