@@ -82,20 +82,11 @@ fn single_line(text: &str) -> String {
 }
 
 async fn scrape(State(app): State<Arc<App>>) -> Response {
-    let (pipeline, sources, firing, groups, now) = app
-        .read_pipeline(|pipeline| {
-            let now = app.now();
-            (
-                Arc::clone(pipeline),
-                pipeline.suppression.inhibitor.snapshot(),
-                app.alerts().firing(now),
-                pipeline.group_count(),
-                now,
-            )
-        })
+    let ((firing, groups), evaluation) = app
+        .snapshot(|pipeline, now| (app.alerts().firing(now), pipeline.group_count()))
         .await;
+    let now = evaluation.now();
     let mut alerts = [0; 2];
-    let evaluation = pipeline.suppression.with_sources(now, sources).await;
     for (i, alert) in firing.into_iter().enumerate() {
         if i > 0 && i % 64 == 0 {
             tokio::task::yield_now().await;

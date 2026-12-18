@@ -9,8 +9,9 @@ use crate::{
     alerts::Alert,
     dispatch::{Flush, Flusher},
     queue::Notification,
+    silences::Silences,
     store::{NotificationKey, NotificationLog},
-    suppression::Suppression,
+    suppression::Evaluation,
     time::Clock,
 };
 use async_trait::async_trait;
@@ -20,7 +21,7 @@ use url::Url;
 
 pub struct Notifier {
     metrics: crate::metrics::PublishMetrics,
-    suppression: Suppression,
+    silences: Arc<Silences>,
     store: Arc<dyn NotificationLog>,
     clock: Arc<dyn Clock>,
     external_url: String,
@@ -46,7 +47,7 @@ fn normalize_external_url(url: &Url) -> String {
 
 impl Notifier {
     pub(crate) fn build(
-        suppression: Suppression,
+        silences: Arc<Silences>,
         store: Arc<dyn NotificationLog>,
         clock: Arc<dyn Clock>,
         external_url: Url,
@@ -55,7 +56,7 @@ impl Notifier {
     ) -> Self {
         Self {
             metrics,
-            suppression,
+            silences,
             store,
             clock,
             external_url: normalize_external_url(&external_url),
@@ -75,7 +76,7 @@ impl Notifier {
             );
             return classified;
         }
-        let evaluation = self.suppression.at(flush.now).await;
+        let evaluation = Evaluation::new(&self.silences, flush.now, flush.sources.clone()).await;
         for batch in flush.alerts.chunks(64) {
             for alert in batch {
                 let muted = evaluation.suppressed(&alert.labels);

@@ -7,17 +7,13 @@ use crate::{
     queue::{InMemoryQueue, Status},
     silences::Silences,
     store::{Outbox, StateStore, Store},
-    suppression::Suppression,
     time::TokioClock,
 };
 
 fn notifier(store: Arc<Store>) -> Notifier {
     let clock = Arc::new(TokioClock::new(at(0)));
     Notifier::build(
-        Suppression {
-            silences: Arc::new(Silences::new(store.clone(), clock.clone(), REPEAT)),
-            inhibitor: Arc::new(Inhibitor::new(vec![])),
-        },
+        Arc::new(Silences::new(store.clone(), clock.clone(), REPEAT)),
         store,
         clock,
         URL.parse().unwrap(),
@@ -242,7 +238,7 @@ async fn resolution_waits_for_cancelled_firing_commit() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(dir.path()).unwrap());
     let n = notifier(store.clone());
-    n.suppression.at(at(0)).await;
+    n.silences.snapshot(at(0)).await;
     let tx = crate::store::tests::pause_disk_writes(&store).await;
     let member = alert("n", -1, 1);
     let mut firing = n.flush(flush(vec![member.clone()], at(0)));
@@ -264,4 +260,27 @@ async fn resolution_waits_for_cancelled_firing_commit() {
         assert_eq!(event.status, expected);
         store.acknowledge(&event).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn flush_uses_the_sources_pinned_with_its_members() {
+    let store = Arc::new(Store::in_memory());
+    let n = notifier(store.clone());
+    let index = Inhibitor::new(vec![crate::config::InhibitRule {
+        name: "critical".into(),
+        selector: crate::selector::PairSelector::compile(
+            r#"source.labels.node == "critical" && target.labels.node == "warning""#,
+        )
+        .unwrap(),
+    }]);
+    let pair = vec![alert("critical", -1, 100), alert("warning", -1, 100)];
+    index.publish(pair.iter(), at(0));
+    let mut old_group = flush(pair, at(0));
+    old_group.sources = index.snapshot();
+    let resolved = [alert("critical", -1, 1), alert("warning", -1, 1)];
+    index.publish(resolved.iter(), at(1));
+    n.flush(old_group).await.unwrap();
+    let events = store.heads(&Default::default(), 10).await.unwrap().0;
+    assert_eq!(events[0].alerts.len(), 1);
+    assert_eq!(events[0].alerts[0].labels["node"], "critical");
 }

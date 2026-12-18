@@ -268,6 +268,7 @@ fn flush(alerts: Vec<Arc<Alert>>, now: DateTime<Utc>) -> Flush {
         .remove(0);
     let group_labels = route.group_labels(&alerts[0].labels);
     Flush {
+        sources: Default::default(),
         group_key: route.group_key(&group_labels),
         group_labels,
         route,

@@ -334,6 +334,7 @@ time_intervals:
             .find(|group| group.labels["alertname"] == name)
             .unwrap();
         Flush {
+            sources: pipeline.dispatcher.sources(),
             group_key: group.key,
             route: group.route,
             group_labels: group.labels,

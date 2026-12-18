@@ -21,7 +21,7 @@ impl Inhibitor {
 
 ## Interactions
 
-- `pipeline` publishes the latest revision of each fingerprint in a single batch before dispatching it. Replacing one source with another in that batch leaves no gap in inhibition.
+- Dispatch prepares source edits before taking the group lock, then applies them with the corresponding membership updates. Each flush pins the source index under that same lock. API and metrics reads also pin the index while holding the publication lock. Replacing one source with another in that batch leaves no gap in inhibition.
 - Each alert query, metrics scrape and notification flush uses one snapshot of all source indexes for the entire suppression evaluation.
 - Reload builds a new `Inhibitor` and seeds it with inherited firing alerts.
 

@@ -21,7 +21,7 @@ use crate::metrics;
 use crate::notify::Notifier;
 use crate::silences::Silences;
 use crate::store::StateStore;
-use crate::suppression::Suppression;
+use crate::suppression::Evaluation;
 use crate::time::Clock;
 
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -40,7 +40,6 @@ pub struct Pipeline {
     #[cfg(test)]
     notifier: Arc<Notifier>,
     pub config: Arc<Config>,
-    pub(crate) suppression: Suppression,
     dispatcher: Dispatcher,
 }
 
@@ -192,6 +191,21 @@ impl App {
     pub(crate) async fn read_pipeline<T>(&self, read: impl FnOnce(&Arc<Pipeline>) -> T) -> T {
         let pipelines = self.runtime.pipelines.read().await;
         read(pipelines.incoming())
+    }
+
+    /// Capture data, evaluation time and inhibition under one publication
+    /// boundary. Refresh silences only after releasing the pipeline lock.
+    pub(crate) async fn snapshot<T>(
+        &self,
+        read: impl FnOnce(&Pipeline, DateTime<Utc>) -> T,
+    ) -> (T, Evaluation<'_>) {
+        let (data, now, sources) = self
+            .read_pipeline(|pipeline| {
+                let now = self.now();
+                (read(pipeline, now), now, pipeline.dispatcher.sources())
+            })
+            .await;
+        (data, Evaluation::new(self.silences(), now, sources).await)
     }
 
     pub(crate) async fn config_status(&self) -> (Arc<Config>, Option<Arc<[String]>>) {
@@ -348,15 +362,11 @@ impl Pipeline {
 
     fn publish(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
         self.dispatcher.planner.cache_routes(&batch, now);
-        self.suppression.inhibitor.publish(batch.alerts(), now);
-        self.dispatcher.publish(batch);
+        self.dispatcher.publish_at(batch, now);
     }
 
     fn stage_inherited(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
         self.dispatcher.planner.cache_routes(&batch, now);
-        self.suppression
-            .inhibitor
-            .publish(batch.alerts().filter(|a| a.is_firing(now)), now);
         self.dispatcher.stage(batch);
     }
 }
@@ -365,16 +375,10 @@ impl PipelineResources {
     fn build(&self, config: Config) -> Arc<Pipeline> {
         let config = Arc::new(config);
         let router = Arc::new(Router::configured(&config, self.metrics.reporter.clone()));
-        let inhibitor = Arc::new(Inhibitor::with_reporter(
-            config.inhibit_rules.clone(),
-            self.metrics.reporter.clone(),
-        ));
-        let suppression = Suppression {
-            silences: self.silences.clone(),
-            inhibitor,
-        };
+        let inhibitor =
+            Inhibitor::with_reporter(config.inhibit_rules.clone(), self.metrics.reporter.clone());
         let notifier = Notifier::build(
-            suppression.clone(),
+            self.silences.clone(),
             self.store.clone(),
             self.clock.clone(),
             self.external_url.clone(),
@@ -382,10 +386,10 @@ impl PipelineResources {
             self.metrics.publications.clone(),
         );
         let notifier = Arc::new(notifier);
-        let dispatcher = Dispatcher::new(router, notifier.clone(), self.clock.clone());
+        let dispatcher =
+            Dispatcher::with_inhibitor(router, notifier.clone(), self.clock.clone(), inhibitor);
         Arc::new(Pipeline {
             config,
-            suppression,
             dispatcher,
             #[cfg(test)]
             notifier,
@@ -532,7 +536,7 @@ async fn maintain(
                 break;
             }
             let removed = resources.alerts.collect_garbage(resources.clock.now());
-            pipeline.suppression.inhibitor.remove(&removed);
+            pipeline.dispatcher.remove_sources(&removed);
             let existing = resources.alerts.fingerprints();
             pipeline.dispatcher.planner.retain_routes(&existing);
             drop(pipelines);

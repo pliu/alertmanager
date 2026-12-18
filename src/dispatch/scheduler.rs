@@ -49,6 +49,7 @@ impl DispatchState {
                 waiting = false;
                 let started_at = Instant::now();
                 let flush = Flush {
+                    sources: self.inhibitor.snapshot(),
                     group_key: key.clone(),
                     group_labels: group.labels.clone(),
                     route: Arc::clone(&group.route),

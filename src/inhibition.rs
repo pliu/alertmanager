@@ -17,10 +17,13 @@ pub struct Inhibitor {
 }
 
 /// Readers pin a complete batch without retaining a lock across evaluation or I/O.
-pub(crate) struct Snapshot {
+#[derive(Clone, Default)]
+pub struct Snapshot {
     rules: Arc<[IndexedRule]>,
     sources: Arc<[Arc<SourceIndex>]>,
 }
+
+pub(crate) struct Edits<'a>(Vec<(usize, Vec<String>, &'a Arc<Alert>, bool)>);
 
 struct IndexedRule {
     reporter: Reporter,
@@ -57,24 +60,28 @@ impl Inhibitor {
     }
 
     pub fn observe(&self, alert: &Arc<Alert>) {
-        self.apply([(alert, true)]);
+        self.apply(self.prepare([(alert, true)]));
     }
 
     pub fn remove(&self, alerts: &[Arc<Alert>]) {
-        self.apply(alerts.iter().map(|a| (a, false)));
+        self.apply(self.prepare(alerts.iter().map(|a| (a, false))));
     }
 
+    #[cfg(test)]
     pub(crate) fn publish<'a>(
         &self,
         alerts: impl Iterator<Item = &'a Arc<Alert>>,
         now: DateTime<Utc>,
     ) {
-        self.apply(alerts.map(|a| (a, a.is_firing(now))));
+        self.apply(self.prepare(alerts.map(|a| (a, a.is_firing(now)))));
     }
 
-    fn apply<'a>(&self, changes: impl IntoIterator<Item = (&'a Arc<Alert>, bool)>) {
+    pub(crate) fn prepare<'a>(
+        &self,
+        changes: impl IntoIterator<Item = (&'a Arc<Alert>, bool)>,
+    ) -> Edits<'a> {
         if self.rules.is_empty() {
-            return;
+            return Edits(Vec::new());
         }
         // Evaluate CEL before taking the write lock. Only overlapping readers
         // force copies, and untouched rules and buckets stay shared.
@@ -91,6 +98,10 @@ impl Inhibitor {
                 edits.push((index, key, alert, firing));
             }
         }
+        Edits(edits)
+    }
+
+    pub(crate) fn apply(&self, Edits(edits): Edits<'_>) {
         if edits.is_empty() {
             return;
         }

@@ -2,11 +2,11 @@
 use crate::{
     alerts::{Fingerprint, LabelSet},
     dispatch::Route,
-    inhibition::{Inhibitor, Snapshot},
+    inhibition::Snapshot,
     silences::{SilenceSnapshot, Silences},
 };
 use chrono::{DateTime, Utc};
-use std::sync::Arc;
+
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -21,26 +21,6 @@ impl AlertState {
         match self {
             Self::Active => "active",
             Self::Suppressed => "suppressed",
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct Suppression {
-    pub silences: Arc<Silences>,
-    pub inhibitor: Arc<Inhibitor>,
-}
-
-impl Suppression {
-    pub async fn at(&self, now: DateTime<Utc>) -> Evaluation<'_> {
-        self.with_sources(now, self.inhibitor.snapshot()).await
-    }
-
-    pub async fn with_sources(&self, now: DateTime<Utc>, inhibitor: Snapshot) -> Evaluation<'_> {
-        Evaluation {
-            now,
-            silences: self.silences.snapshot(now).await,
-            inhibitor,
         }
     }
 }
@@ -66,7 +46,23 @@ impl Causes {
     }
 }
 
-impl Evaluation<'_> {
+impl<'a> Evaluation<'a> {
+    pub(crate) async fn new(
+        silences: &'a Silences,
+        now: DateTime<Utc>,
+        inhibitor: Snapshot,
+    ) -> Self {
+        Self {
+            now,
+            silences: silences.snapshot(now).await,
+            inhibitor,
+        }
+    }
+
+    pub(crate) fn now(&self) -> DateTime<Utc> {
+        self.now
+    }
+
     pub fn suppressed(&self, labels: &LabelSet) -> bool {
         !self.silences.matches(labels).is_empty()
             || self.inhibitor.inhibited_by(labels, self.now).is_some()

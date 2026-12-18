@@ -20,6 +20,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use crate::alerts::{Alert, Fingerprint};
+use crate::inhibition::{Inhibitor, Snapshot};
 use crate::time::Clock;
 
 pub use router::{Route, Router};
@@ -43,6 +44,8 @@ pub trait Flusher: Send + Sync {
 }
 
 pub struct Flush {
+    /// Inhibition sources from the same publication as the group members.
+    pub sources: Snapshot,
     pub group_key: String,
     pub group_labels: BTreeMap<String, String>,
     pub route: Arc<Route>,
@@ -84,6 +87,7 @@ impl Group {
 }
 
 struct DispatchState {
+    inhibitor: Inhibitor,
     groups: Mutex<BTreeMap<String, Group>>,
     notifier: Arc<dyn Flusher>,
     clock: Arc<dyn Clock>,
@@ -91,9 +95,19 @@ struct DispatchState {
 
 impl Dispatcher {
     pub fn new(router: Arc<Router>, notifier: Arc<dyn Flusher>, clock: Arc<dyn Clock>) -> Self {
+        Self::with_inhibitor(router, notifier, clock, Inhibitor::new(vec![]))
+    }
+
+    pub(crate) fn with_inhibitor(
+        router: Arc<Router>,
+        notifier: Arc<dyn Flusher>,
+        clock: Arc<dyn Clock>,
+        inhibitor: Inhibitor,
+    ) -> Self {
         Self {
             planner: planning::Planner::new(router),
             state: Arc::new(DispatchState {
+                inhibitor,
                 groups: Mutex::default(),
                 notifier,
                 clock,
@@ -106,14 +120,31 @@ impl Dispatcher {
         self.publish(self.planner.route([alert]));
     }
 
+    pub(crate) fn sources(&self) -> Snapshot {
+        self.state.inhibitor.snapshot()
+    }
+
+    pub(crate) fn remove_sources(&self, removed: &[Arc<Alert>]) {
+        self.state.inhibitor.remove(removed);
+    }
+
     pub(crate) fn publish(&self, batch: Batch<Arc<Alert>>) {
-        let now = self.state.clock.now();
+        self.publish_at(batch, self.state.clock.now());
+    }
+
+    pub(crate) fn publish_at(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
+        let edits = self
+            .state
+            .inhibitor
+            .prepare(batch.alerts().map(|a| (a, a.is_firing(now))));
         let mut groups = self.state.groups();
         let running = match *self.mode.borrow() {
             DispatchMode::Stopping { .. } => return,
             DispatchMode::Staged { .. } => false,
             DispatchMode::Running => true,
         };
+        // Timer snapshots take this same lock. CEL evaluation stays outside it.
+        self.state.inhibitor.apply(edits);
         for (alert, matches) in batch.0 {
             for target in &matches.targets {
                 let group = groups.entry(target.key.clone()).or_insert_with(|| {

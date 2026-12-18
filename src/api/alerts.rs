@@ -147,21 +147,13 @@ pub(super) async fn list(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<AlertView>>, ApiError> {
     let query = AlertQuery::parse(query, false, app.filters.clone()).await?;
-    let (pipeline, sources, alerts, routes, now) = app
-        .read_pipeline(|pipeline| {
-            let now = app.now();
+    let ((alerts, routes), evaluation) = app
+        .snapshot(|pipeline, now| {
             let alerts = app.alerts().firing(now);
             let routes = pipeline.receivers(alerts.iter());
-            (
-                Arc::clone(pipeline),
-                pipeline.suppression.inhibitor.snapshot(),
-                alerts,
-                routes,
-                now,
-            )
+            (alerts, routes)
         })
         .await;
-    let evaluation = pipeline.suppression.with_sources(now, sources).await;
     let mut result = Vec::new();
     for (i, alert) in alerts.iter().enumerate() {
         if i > 0 && i % 64 == 0 {
@@ -185,21 +177,14 @@ pub(super) async fn groups(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<GroupView>>, ApiError> {
     let query = AlertQuery::parse(query, true, app.filters.clone()).await?;
-    let (pipeline, sources, mut groups, routes, now) = app
-        .read_pipeline(|pipeline| {
-            let now = app.now();
+    let ((mut groups, routes), evaluation) = app
+        .snapshot(|pipeline, _| {
             let groups = pipeline.groups_matching(|route| query.matches_route(route));
             let routes = pipeline.receivers(groups.iter().flat_map(|group| &group.alerts));
-            (
-                Arc::clone(pipeline),
-                pipeline.suppression.inhibitor.snapshot(),
-                groups,
-                routes,
-                now,
-            )
+            (groups, routes)
         })
         .await;
-    let evaluation = pipeline.suppression.with_sources(now, sources).await;
+    let now = evaluation.now();
     groups.sort_unstable_by(|a, b| (&a.labels, &a.key).cmp(&(&b.labels, &b.key)));
     let mut result = Vec::new();
     // A single alert can appear in many team groups. Its suppression causes
