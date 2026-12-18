@@ -3,20 +3,10 @@ global:
   resolve_timeout: 5m
   max_groups: 10000
   max_reload_buffer_alerts: 10000
-  max_concurrent_webhooks: 64
 route:
   name: fallback
-  receiver: unmatched
+  receivers: {slack: "#triage"}
   group_by: [alertname, cluster]
   group_wait: 30s
   group_interval: 5m
   repeat_interval: 4h
-receivers:
-  - name: unmatched
-    webhook_configs:
-      - url: http://127.0.0.1:5001/triage
-        send_resolved: true
-  - name: incident-log
-    webhook_configs:
-      - url: http://127.0.0.1:5001/incidents
-        send_resolved: true

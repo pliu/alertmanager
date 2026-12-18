@@ -4,14 +4,14 @@ use std::time::Duration;
 
 use alertmanager::alerts::{Alert, LabelSet};
 use alertmanager::config;
+use alertmanager::queue::{Notification, NotificationQueue, PublishError};
 use alertmanager::store::{
     NotificationEntry, NotificationKey, NotificationLog, Record, StateStore, Store,
 };
 use alertmanager::time::{SystemClock, TokioClock};
 use alertmanager::{pipeline::App, server};
+use axum::Router;
 use axum::http::StatusCode;
-use axum::routing::post;
-use axum::{Json, Router};
 use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::Client;
 use serde_json::Value;
@@ -50,7 +50,6 @@ struct TestApp {
     app: Arc<App>,
     config_file: PathBuf,
     _dir: TempDir,
-    webhook: HttpServer,
     deliveries: mpsc::UnboundedReceiver<Value>,
 }
 
@@ -60,9 +59,9 @@ impl TestApp {
     }
 
     async fn start_with_delivery_gate(gate: Option<Arc<Notify>>) -> Self {
-        Self::configured(gate, |file, url| {
+        Self::configured(gate, |file| {
             write_team(file, DATA);
-            std::fs::write(file, yaml(url)).unwrap();
+            std::fs::write(file, YAML).unwrap();
             config::load(file).unwrap()
         })
         .await
@@ -70,28 +69,28 @@ impl TestApp {
 
     async fn configured(
         gate: Option<Arc<Notify>>,
-        configure: impl FnOnce(&std::path::Path, &str) -> config::Config,
+        configure: impl FnOnce(&std::path::Path) -> config::Config,
     ) -> Self {
         let (sender, deliveries) = mpsc::unbounded_channel();
-        let webhook = HttpServer::start(Router::new().route(
-            "/",
-            post(move |Json(body): Json<Value>| {
-                let sender = sender.clone();
-                let gate = gate.clone();
-                async move {
-                    sender.send(body).unwrap();
-                    if let Some(gate) = gate {
-                        gate.notified().await;
-                    }
-                    StatusCode::NO_CONTENT
+        struct TestQueue {
+            sender: mpsc::UnboundedSender<Value>,
+            gate: Option<Arc<Notify>>,
+        }
+        #[async_trait::async_trait]
+        impl NotificationQueue for TestQueue {
+            async fn publish(&self, event: Arc<Notification>) -> Result<(), PublishError> {
+                self.sender
+                    .send(serde_json::to_value(event).unwrap())
+                    .unwrap();
+                if let Some(gate) = &self.gate {
+                    gate.notified().await;
                 }
-            }),
-        ))
-        .await;
-
+                Ok(())
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
         let config_file = dir.path().join("alertmanager.yml");
-        let config = configure(&config_file, &webhook.url);
+        let config = configure(&config_file);
         let app = Arc::new(
             App::new(
                 config_file.clone(),
@@ -100,6 +99,7 @@ impl TestApp {
                 Arc::new(SystemClock),
                 Url::parse(EXTERNAL_URL).unwrap(),
                 Duration::from_secs(3600),
+                Arc::new(TestQueue { sender, gate }),
             )
             .unwrap(),
         );
@@ -107,7 +107,6 @@ impl TestApp {
             app,
             config_file,
             _dir: dir,
-            webhook,
             deliveries,
         }
     }
@@ -115,7 +114,7 @@ impl TestApp {
     async fn deliver(&mut self) -> Value {
         timeout(TEST_TIMEOUT, self.deliveries.recv())
             .await
-            .expect("webhook delivery timed out")
+            .expect("queue publish timed out")
             .unwrap()
     }
 }
@@ -127,14 +126,16 @@ fn write_team(file: &std::path::Path, team: &str) {
 }
 
 const DATA: &str =
-    "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/db}]}";
+    "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: shared/db}}]}";
 
-fn yaml(webhook: &str) -> String {
-    format!(
-        "teams_dir: teams\nroute:\n  name: fallback\n  receiver: db\n  group_by: [alertname]\n  group_wait: 10ms\n  group_interval: 1h\n\
-         receivers:\n- name: db\n  webhook_configs:\n  - url: {webhook}\n"
-    )
-}
+const YAML: &str = "teams_dir: teams
+route:
+  name: fallback
+  receivers: {slack: db}
+  group_by: [alertname]
+  group_wait: 10ms
+  group_interval: 1h
+";
 
 fn firing_alert(name: &str) -> Alert {
     let now = Utc::now();
@@ -163,17 +164,13 @@ async fn wait_for_notification_record(store: &dyn StateStore) {
 #[tokio::test]
 async fn reload_keeps_pending_resolved_notification() {
     let mut server = TestApp::start().await;
-    std::fs::write(
-        &server.config_file,
-        yaml(&server.webhook.url).replace("1h", "300ms"),
-    )
-    .unwrap();
+    std::fs::write(&server.config_file, YAML.replace("1h", "300ms")).unwrap();
     server.app.reload().await.unwrap();
     let mut alert = firing_alert("DatabaseDown");
     server.app.ingest(vec![alert.clone()]).await.unwrap();
     let body = server.deliver().await;
     assert_eq!(body["status"], "firing");
-    assert_eq!(body["receiver"], "shared/db");
+    assert_eq!(body["receivers"]["slack"], "shared/db");
     assert_eq!(body["externalURL"], EXTERNAL_URL);
     assert_eq!(body["alerts"][0]["labels"]["alertname"], "DatabaseDown");
     wait_for_notification_record(server.app.store()).await;
@@ -244,12 +241,11 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
         &server.config_file,
         r#"route:
   name: fallback
-  receiver: missing
+  receivers: {slack: missing}
   group_interval: 0s
   routes:
   - name: invalid
     selector: 'labels.alertname.matches("[")'
-receivers: []
 "#,
     )
     .unwrap();
@@ -258,7 +254,7 @@ receivers: []
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response.text().await.unwrap();
     assert_eq!(body.lines().count(), error.problems.len());
-    assert!(body.contains("route.receiver: undefined receiver"));
+    assert!(body.contains("route.routes: put routing branches"));
     assert!(body.contains("route.group_interval"));
     assert!(body.contains("invalid regular expression"));
     assert!(Arc::ptr_eq(&reloaded, &server.app.pipeline().await));
@@ -286,19 +282,11 @@ receivers: []
 }
 
 #[tokio::test]
-async fn reload_reports_client_creation_failure_at_named_webhook() {
+async fn server_and_cli_reject_removed_receiver_settings() {
     let server = TestApp::start().await;
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let key = rcgen::KeyPair::generate().unwrap();
-    let dir = server.config_file.parent().unwrap();
-    std::fs::write(dir.join("client.crt"), cert.cert.pem()).unwrap();
-    std::fs::write(dir.join("client.key"), key.serialize_pem()).unwrap();
-
-    let url = &server.webhook.url;
-    let mut config = yaml(url);
-    config.push_str(&format!(
-        "  - url: {url}\n    http_config:\n      tls_config:\n        cert_file: client.crt\n        key_file: client.key\n"
-    ));
+    let config = format!(
+        "{YAML}receivers: [{{name: db, webhook_configs: [{{url: https://example.invalid/private-token}}]}}]"
+    );
     std::fs::write(&server.config_file, config).unwrap();
     assert!(config::load(&server.config_file).is_err());
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_amtool"))
@@ -307,7 +295,9 @@ async fn reload_reports_client_creation_failure_at_named_webhook() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("webhook_configs[1]"));
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("receivers"));
+    assert!(!diagnostic.contains("private-token"));
     let original = server.app.pipeline().await;
 
     let http = HttpServer::start(server::routes(server.app.clone())).await;
@@ -322,12 +312,8 @@ async fn reload_reports_client_creation_failure_at_named_webhook() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response.text().await.unwrap();
     assert_eq!(body.lines().count(), 1);
-    assert!(
-        body.contains(
-            "alertmanager.yml:receivers[0].webhook_configs[1].http_config.tls_config.key_file: "
-        ),
-        "{body}"
-    );
+    assert!(body.contains("alertmanager.yml:receivers: "), "{body}");
+    assert!(!body.contains("private-token"));
     assert!(Arc::ptr_eq(&original, &server.app.pipeline().await));
     server.app.shutdown().await;
 }
@@ -348,7 +334,7 @@ async fn ingestion_during_drain_buffers_latest_revision_and_enforces_new_limits(
         &server.config_file,
         format!(
             "global:\n  max_groups: 2\n  max_reload_buffer_alerts: 1\n  resolve_timeout: 2m\n{}",
-            yaml(&server.webhook.url)
+            YAML
         ),
     )
     .unwrap();
@@ -544,12 +530,7 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
     let store = Arc::new(Store::in_memory());
     let record = NotificationEntry {
         unseen_until_ms: Default::default(),
-        destination: None,
-        key: NotificationKey {
-            group_key: "group".into(),
-            receiver: "db".into(),
-            integration: "webhook[0]".into(),
-        },
+        key: NotificationKey::for_group("group".into()),
         firing: Default::default(),
         notified_at: now,
         updated_at: now,
@@ -566,9 +547,13 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
     write_team(&file, DATA);
     std::fs::write(
         &file,
-        "teams_dir: teams\nroute: {name: fallback, receiver: db}\nreceivers: [{name: db}]",
+        "teams_dir: teams\nroute: {name: fallback, receivers: {slack: db}}",
     )
     .unwrap();
+    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
+        32.try_into().unwrap(),
+    ));
+    let _events = queue.subscribe();
     let app = App::new(
         file.clone(),
         config::load(&file).unwrap(),
@@ -576,6 +561,7 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
         Arc::new(TokioClock::new(now)),
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(3600),
+        queue,
     )
     .unwrap();
     let mut resolved = firing_alert("DatabaseDown");
@@ -636,7 +622,7 @@ async fn lowering_group_capacity_preserves_the_live_pipeline_on_rejection() {
         .unwrap();
     std::fs::write(
         &server.config_file,
-        format!("global: {{max_groups: 1}}\n{}", yaml(&server.webhook.url)),
+        format!("global: {{max_groups: 1}}\n{}", YAML),
     )
     .unwrap();
     let alertmanager::pipeline::ReloadError::Invalid(error) =
@@ -659,8 +645,12 @@ async fn no_dead_source_after_reload() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("am.yml");
     write_team(&file, DATA);
-    std::fs::write(&file,"teams_dir: teams\nroute: {name: fallback, receiver: db, group_wait: 3m}\nreceivers: [{name: db}]\ninhibit_rules:\n  - selector: 'source.labels.alertname == \"Source\" && target.labels.alertname == \"Target\"'\n").unwrap();
+    std::fs::write(&file,"teams_dir: teams\nroute: {name: fallback, receivers: {slack: db}, group_wait: 3m}\ninhibit_rules:\n  - selector: 'source.labels.alertname == \"Source\" && target.labels.alertname == \"Target\"'\n").unwrap();
     let now = DateTime::UNIX_EPOCH;
+    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
+        32.try_into().unwrap(),
+    ));
+    let _events = queue.subscribe();
     let app = App::new(
         file.clone(),
         config::load(&file).unwrap(),
@@ -668,6 +658,7 @@ async fn no_dead_source_after_reload() {
         Arc::new(TokioClock::new(now)),
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(3600),
+        queue,
     )
     .unwrap();
     let mut alert = firing_alert("Source");
@@ -715,22 +706,19 @@ async fn shutdown_during_drain_never_installs_replacement() {
 }
 
 #[tokio::test]
-async fn additional_integration_is_due_before_next_group_interval() {
+async fn editing_a_fallback_receiver_does_not_republish_existing_groups() {
     let mut server = TestApp::start().await;
     server.app.ingest(vec![firing_alert("A")]).await.unwrap();
     server.deliver().await;
     wait_for_notification_record(server.app.store()).await;
-    // Even two identical URLs are independent integrations.
-    let url = &server.webhook.url;
     std::fs::write(
         &server.config_file,
-        format!("{}  - url: {url}\n", yaml(url)),
+        YAML.replace("slack: db", "slack: other"),
     )
     .unwrap();
     server.app.reload().await.unwrap();
-    assert_eq!(server.deliver().await["status"], "firing");
     server.app.shutdown().await;
-    assert_eq!(server.app.store().snapshot().len(), 2);
+    assert_eq!(server.app.store().snapshot().len(), 1);
     assert!(server.deliveries.try_recv().is_err());
 }
 
@@ -745,11 +733,10 @@ teams_dir: teams
 global: {max_groups: 2}
 route:
   name: fallback
-  receiver: main
+  receivers: {slack: main}
   group_by: [alertname]
   group_wait: 0s
   group_interval: 1s
-receivers: [{name: main}, {name: fast}, {name: slow}]
 "#,
     )
     .unwrap();
@@ -758,11 +745,15 @@ receivers: [{name: main}, {name: fast}, {name: slow}]
         r#"route:
   name: root
   routes:
-    - {name: fast, receiver: shared/fast, selector: 'true', continue: true}
-    - {name: slow, receiver: shared/slow, selector: 'labels.alertname == "A"', group_interval: 1h}
+    - {name: fast, receivers: {slack: shared/fast}, selector: 'true', continue: true}
+    - {name: slow, receivers: {slack: shared/slow}, selector: 'labels.alertname == "A"', group_interval: 1h}
 "#,
     );
     let now = Utc::now();
+    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
+        32.try_into().unwrap(),
+    ));
+    let _events = queue.subscribe();
     let app = App::new(
         file.clone(),
         config::load(&file).unwrap(),
@@ -770,6 +761,7 @@ receivers: [{name: main}, {name: fast}, {name: slow}]
         Arc::new(TokioClock::new(now)),
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(3600),
+        queue,
     )
     .unwrap();
     let mut a = firing_alert("A");
@@ -787,7 +779,7 @@ receivers: [{name: main}, {name: fast}, {name: slow}]
     assert!(
         groups
             .iter()
-            .all(|g| g.labels["alertname"] != "A" || g.route.receiver == "shared/slow")
+            .all(|g| g.labels["alertname"] != "A" || g.route.receivers["slack"] == "shared/slow")
     );
     app.shutdown().await;
 }
@@ -798,10 +790,14 @@ async fn replayed_resolution_does_not_displace_a_live_refresh() {
     let file = tmp.path().join("am.yml");
     write_team(
         &file,
-        "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/main}]}",
+        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: shared/main}}]}",
     );
-    std::fs::write(&file,"teams_dir: teams\nglobal: {max_groups: 1}\nroute: {name: fallback, receiver: main, group_by: [alertname], group_wait: 0s, group_interval: 1s}\nreceivers: [{name: main}]").unwrap();
+    std::fs::write(&file,"teams_dir: teams\nglobal: {max_groups: 1}\nroute: {name: fallback, receivers: {slack: main}, group_by: [alertname], group_wait: 0s, group_interval: 1s}").unwrap();
     let now = Utc::now();
+    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
+        32.try_into().unwrap(),
+    ));
+    let _events = queue.subscribe();
     let app = App::new(
         file.clone(),
         config::load(&file).unwrap(),
@@ -809,6 +805,7 @@ async fn replayed_resolution_does_not_displace_a_live_refresh() {
         Arc::new(TokioClock::new(now)),
         Url::parse(EXTERNAL_URL).unwrap(),
         Duration::from_secs(3600),
+        queue,
     )
     .unwrap();
     let mut old = firing_alert("old");
@@ -832,22 +829,11 @@ async fn replayed_resolution_does_not_displace_a_live_refresh() {
 #[tokio::test]
 async fn two_teams_share_one_receiver_but_keep_independent_delivery_history() {
     use alertmanager::store::Record;
-    let mut recorder = TestApp::configured(None, |main, url| {
-        std::fs::write(
-            main,
-            format!(
-                r#"teams_dir: teams
-global: {{max_groups: 2}}
-route: {{name: fallback, receiver: fallback, group_by: [alertname], group_wait: 0s, group_interval: 200ms}}
-receivers:
-  - name: fallback
-  - name: log
-    webhook_configs: [{{url: {}, send_resolved: true}}]
-"#,
-                url
-            ),
-        )
-        .unwrap();
+    let mut recorder = TestApp::configured(None, |main| {
+        std::fs::write(main, r#"teams_dir: teams
+global: {max_groups: 2}
+route: {name: fallback, receivers: {slack: fallback}, group_by: [alertname], group_wait: 0s, group_interval: 200ms}
+"#).unwrap();
         for (team, interval) in [("db", "150ms"), ("ops", "1s")] {
             let dir = main.parent().unwrap().join("teams").join(team);
             std::fs::create_dir_all(&dir).unwrap();
@@ -858,7 +844,7 @@ receivers:
 route:
   name: root
   group_interval: {interval}
-  routes: [{{name: main, selector: 'true', receiver: shared/log}}]
+  routes: [{{name: main, selector: 'true', receivers: {{slack: shared/log}}}}]
 "#
                 ),
             )
@@ -891,7 +877,7 @@ route:
     assert!(
         predicted
             .iter()
-            .all(|g| g["receiver"]["name"] == "shared/log")
+            .all(|g| g["receivers"]["slack"] == "shared/log")
     );
     assert!(recorder.deliveries.try_recv().is_err());
     assert!(app.store().snapshot().is_empty());
@@ -927,7 +913,7 @@ route:
         for _ in 0..2 {
             let body = recorder.deliver().await;
             assert_eq!(body["status"], status);
-            assert_eq!(body["receiver"], "shared/log");
+            assert_eq!(body["receivers"]["slack"], "shared/log");
             if status == "resolved" && keys.len() == 2 {
                 assert!(body["groupKey"].as_str().unwrap().starts_with("team/db/"));
             }

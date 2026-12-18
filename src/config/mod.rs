@@ -6,20 +6,14 @@ pub mod source;
 pub use identity::{Scope, TeamId};
 pub mod interval;
 mod route;
-mod webhook;
 mod yaml;
 
 pub use interval::TimeInterval;
 pub use route::{GroupBy, RouteConfig, RouteOptions};
-pub use webhook::{
-    Authorization, BasicAuth, HttpConfig, Secret, TlsConfig, WebhookConfig, WebhookValueError,
-};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    path::Path,
-    sync::Arc,
     time::Duration,
 };
 
@@ -52,7 +46,6 @@ pub struct Global {
     pub resolve_timeout: Duration,
     pub max_groups: usize,
     pub max_reload_buffer_alerts: usize,
-    pub max_concurrent_webhooks: usize,
 }
 
 #[derive(Debug)]
@@ -63,7 +56,6 @@ pub struct Config {
     pub teams_dir: String,
     pub report: ReloadReport,
     version: [u8; 32],
-    pub receivers: BTreeMap<String, Arc<Receiver>>,
     pub inhibit_rules: Vec<InhibitRule>,
     pub time_intervals: BTreeMap<String, TimeInterval>,
     pub warnings: Vec<String>,
@@ -74,13 +66,6 @@ pub struct InhibitRule {
     pub name: String,
     #[serde(serialize_with = "serialize_pair_selector")]
     pub selector: PairSelector,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Receiver {
-    pub name: String,
-    #[serde(rename = "webhook_configs")]
-    pub webhooks: Vec<Arc<WebhookConfig>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -133,25 +118,28 @@ impl fmt::Display for ConfigError {
 }
 
 #[cfg(test)]
-pub(crate) fn general_fixture(yaml: &str, base: &Path) -> Result<Config, ConfigError> {
+pub(crate) fn general_fixture(yaml: &str) -> Result<Config, ConfigError> {
     let mut value = yaml::GENERAL.read(yaml)?;
     if value.is_mapping() && value.get("teams_dir").is_none() {
         value["teams_dir"] = "teams".into();
     }
-    compile_general(&value, base)
+    compile_general(&value)
 }
 
 #[cfg(test)]
 pub(crate) fn add_test_team(config: &mut Config, yaml: &str) -> Result<(), ConfigError> {
     let id = TeamId::parse("test").unwrap();
-    let (team, warnings) =
-        teams::compile_team(&id, Path::new("teams/test/alertmanager.yml"), yaml, config)?;
+    let (team, warnings) = teams::compile_team(
+        std::path::Path::new("teams/test/alertmanager.yml"),
+        yaml,
+        config,
+    )?;
     config.warnings.extend(warnings);
     config.teams.insert(id, team);
     Ok(())
 }
 
-fn compile_general(value: &serde_yaml_ng::Value, base: &Path) -> Result<Config, ConfigError> {
+fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> {
     let mut validation = Validation {
         problems: yaml::GENERAL.check(value)?,
         warnings: Vec::new(),
@@ -162,33 +150,22 @@ fn compile_general(value: &serde_yaml_ng::Value, base: &Path) -> Result<Config, 
         validation.duration(&global, "resolve_timeout", DEFAULT_RESOLVE, false)
     });
 
-    let mut limit = |name, default, min, max| {
+    let mut limit = |name| {
         let Some(node) = root.get("global").and_then(|g| g.get(name)) else {
-            return default;
+            return 0;
         };
-        match node.unsigned().and_then(|n| usize::try_from(n).ok()) {
-            Some(n) if (min..=max).contains(&n) => n,
-            _ => {
+        node.unsigned()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or_else(|| {
                 validation.problem(
                     node.path,
-                    format!("expected a value from {min} through {max}"),
+                    format!("expected a value from 0 through {}", usize::MAX),
                 );
-                default
-            }
-        }
+                0
+            })
     };
-    let max_groups = limit("max_groups", 0, 0, usize::MAX);
-    let max_reload_buffer_alerts = limit("max_reload_buffer_alerts", 0, 0, usize::MAX);
-    let max_concurrent_webhooks = limit(
-        "max_concurrent_webhooks",
-        64,
-        1,
-        tokio::sync::Semaphore::MAX_PERMITS,
-    );
-    validation.required(&root, "receivers");
-    let receivers = receivers(&root, base, Scope::Shared, &mut validation);
-    let receiver_names = receivers.keys().cloned().collect();
-
+    let max_groups = limit("max_groups");
+    let max_reload_buffer_alerts = limit("max_reload_buffer_alerts");
     let mut time_intervals = BTreeMap::new();
     let mut interval_names = BTreeSet::new();
     for node in root.list("time_intervals") {
@@ -227,7 +204,7 @@ fn compile_general(value: &serde_yaml_ng::Value, base: &Path) -> Result<Config, 
 
     let route = validation
         .required(&root, "route")
-        .map(|node| route::compile_tree(&node, &receiver_names, &time_intervals, &mut validation));
+        .map(|node| route::compile_tree(&node, &time_intervals, &mut validation));
     if !validation.problems.is_empty() {
         return Err(ConfigError {
             problems: validation.problems,
@@ -238,10 +215,8 @@ fn compile_general(value: &serde_yaml_ng::Value, base: &Path) -> Result<Config, 
             resolve_timeout,
             max_groups,
             max_reload_buffer_alerts,
-            max_concurrent_webhooks,
         },
         route: route.expect("validated configuration has a root route"),
-        receivers,
         teams: BTreeMap::new(),
         teams_dir: root
             .text("teams_dir")
@@ -253,38 +228,6 @@ fn compile_general(value: &serde_yaml_ng::Value, base: &Path) -> Result<Config, 
         time_intervals,
         warnings: validation.warnings,
     })
-}
-
-fn receivers(
-    root: &Node<'_>,
-    base: &Path,
-    scope: Scope<'_>,
-    validation: &mut Validation,
-) -> BTreeMap<String, Arc<Receiver>> {
-    let mut receivers = BTreeMap::new();
-    let mut receiver_names = BTreeSet::new();
-    for node in root.list("receivers") {
-        let name = validation.name(&node, None, &mut receiver_names);
-        let mut ids = webhook::IntegrationIds::default();
-        let webhooks = node
-            .list("webhook_configs")
-            .iter()
-            .filter_map(|node| webhook::compile(node, base, validation, &mut ids))
-            .map(Arc::new)
-            .collect();
-        if let Some(name) = name {
-            let name = match scope.definition(&name) {
-                Ok(name) => name,
-                Err(msg) => {
-                    validation.problem(node.field("name"), msg);
-                    continue;
-                }
-            };
-            receivers.insert(name.clone(), Arc::new(Receiver { name, webhooks }));
-        }
-    }
-
-    receivers
 }
 
 const DEFAULT_RESOLVE: Duration = Duration::from_secs(300);
@@ -345,6 +288,15 @@ impl Validation {
 }
 
 impl Config {
+    /// Integration keys used by at least one group-producing node.
+    pub fn receiver_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        self.visit_routes(&TeamFilter::All, |_, route| {
+            names.extend(route.receivers.keys().cloned())
+        });
+        names
+    }
+
     /// Count nodes that can deliver alerts. A team root only supplies defaults.
     pub fn route_count(&self) -> usize {
         let mut count = 0;
@@ -369,7 +321,7 @@ impl Config {
         }
     }
 
-    /// Effective snapshot for operators. Secret fields are always redacted.
+    /// Effective snapshot for operators.
     pub fn to_redacted_yaml(&self) -> String {
         self.redacted_yaml_for(&TeamFilter::All)
             .expect("full configuration is always available")
@@ -386,7 +338,6 @@ impl Config {
             teams_dir: &'a str,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             teams: BTreeMap<&'a TeamId, &'a RouteConfig>,
-            receivers: Vec<&'a Receiver>,
             #[serde(skip_serializing_if = "Option::is_none")]
             inhibit_rules: Option<&'a [InhibitRule]>,
             time_intervals: Vec<&'a TimeInterval>,
@@ -394,13 +345,8 @@ impl Config {
 
         let document = if let TeamFilter::Team(id) = filter {
             let team = self.teams.get(id)?;
-            // Include unused local receivers, plus shared dependencies of the selected tree.
-            let mut receivers: BTreeMap<_, _> = team.receivers.iter().collect();
             let mut intervals = BTreeMap::new();
             team.root.visit(&mut |route| {
-                if let Some(receiver) = self.receivers.get(&route.receiver) {
-                    receivers.insert(&route.receiver, receiver);
-                }
                 for interval in route
                     .active_time_intervals
                     .iter()
@@ -414,7 +360,6 @@ impl Config {
                 route: None,
                 teams_dir: "",
                 teams: BTreeMap::from([(id, &team.root)]),
-                receivers: receivers.into_values().map(Arc::as_ref).collect(),
                 inhibit_rules: None,
                 time_intervals: intervals.into_values().collect(),
             }
@@ -428,15 +373,6 @@ impl Config {
                     .iter()
                     .filter(|(id, _)| filter.matches(Some(id)))
                     .map(|(id, t)| (id, &t.root))
-                    .collect(),
-                receivers: self
-                    .receivers
-                    .values()
-                    .map(Arc::as_ref)
-                    .filter(|receiver| {
-                        matches!(filter, TeamFilter::All)
-                            || Scope::Shared.local_name(&receiver.name).is_some()
-                    })
                     .collect(),
                 inhibit_rules: Some(&self.inhibit_rules),
                 time_intervals: self.time_intervals.values().collect(),

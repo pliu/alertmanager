@@ -1,4 +1,6 @@
-# Local webhook benchmark
+# Historical local webhook benchmark
+
+These results predate queue-only publishing. The current scripts measure Rust queue output on stdout and Go webhook arrival over HTTP. The team benchmark records acknowledgement counts and total reload time with memory before and after reload. Use the cited historical revisions for the original delivery and drain measurements.
 
 On an Apple M4 Pro running macOS arm64, the Rust release build ingested more alerts per second and used less peak memory than Go Alertmanager v0.28.1. Go reached the median webhook earlier at both sizes. At 25,000 alerts Rust finished the burst sooner and had lower tail latency.
 

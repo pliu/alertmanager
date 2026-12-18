@@ -95,10 +95,13 @@ impl AlertQuery {
             .all(|selector| selector.matches(labels).unwrap_or(false))
     }
 
-    pub(super) fn matches_receiver(&self, name: &str) -> bool {
+    pub(super) fn matches_receivers<'a>(
+        &self,
+        mut names: impl Iterator<Item = &'a String>,
+    ) -> bool {
         self.receiver
             .as_ref()
-            .is_none_or(|regex| regex.is_match(name))
+            .is_none_or(|regex| names.any(|name| regex.is_match(name)))
     }
 }
 

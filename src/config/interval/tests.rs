@@ -1,11 +1,9 @@
-use std::path::Path;
-
 use serde_yaml_ng::Value;
 
 use super::*;
 use crate::config::{self, Config};
 
-const BASIC: &str = "route: {name: fallback, receiver: test}\nreceivers: [{name: test}]\n";
+const BASIC: &str = "route: {name: fallback, receivers: {}}\n";
 
 fn interval_yaml(entries: &str) -> String {
     let entries = entries.replace('\n', "\n  ");
@@ -20,11 +18,11 @@ fn parse(entries: &str) -> TimeInterval {
 }
 
 fn load_config(yaml: &str) -> Config {
-    config::general_fixture(yaml, Path::new(".")).unwrap()
+    config::general_fixture(yaml).unwrap()
 }
 
 fn check_problem(yaml: &str, expected: &str) {
-    let error = config::general_fixture(yaml, Path::new(".")).unwrap_err();
+    let error = config::general_fixture(yaml).unwrap_err();
     assert_eq!(error.problems.len(), 1, "{yaml}\n{error}");
     assert_eq!(error.problems[0].path, expected, "{yaml}\n{error}");
 }

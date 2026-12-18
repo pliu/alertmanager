@@ -9,6 +9,7 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 | Flag | Default | Meaning |
 |---|---|---|
 | `--config-file` | `alertmanager.yml` | Configuration file |
+| `--notification-queue-capacity` | `1024` | Positive event capacity of the in-memory queue subscription writing JSON lines to stdout |
 | `--data-dir` | `data` | Folder for the store |
 | `--retention` | `120h` | How long expired silences and notification records are kept; must be positive |
 | `--listen-address` | `0.0.0.0:9093` | Address and port |
@@ -99,13 +100,13 @@ sequenceDiagram
   R->>N: reconcile inherited revisions and start timers
 ```
 
-- Everything that can fail, including the creation of the HTTP clients, happens before the old pipeline is stopped. A failure to create a client is reported as a `Problem` of its webhook. If anything fails, the old pipeline continues, the problems are logged, and the metric for the last reload is set to 0.
+- Validate the configuration and check capacity before the old pipeline stops. A rejected reload leaves the active pipeline in place. The same `Arc<dyn NotificationQueue>` is passed to every generation.
 - The new pipeline gets all firing alerts from the alert store, plus the alerts that the old groups still held. The second part has resolved alerts whose notification is still pending. If an alert is in both, the higher `revision` is used.
-- For the same group and receiver, the dispatcher preserves the running interval deadline when the interval is unchanged. During the initial wait it takes the earlier of the saved and fresh deadlines. Repeated reloads cannot indefinitely delay the first delivery. The server rejects a reload if the new group limit cannot accommodate existing alerts.
-- Preflight and handoff count an ended alert only in groups that still hold it. A grace interruption makes the group due immediately. Added delivery targets trigger an early evaluation and existing integrations keep their history. The inhibitor only receives live sources.
+- For the same group, even after a receiver map edit, the dispatcher preserves the running interval deadline when the interval is unchanged. During the initial wait it takes the earlier of the saved and fresh deadlines. Repeated reloads cannot indefinitely delay the first delivery. The server rejects a reload if the new group limit cannot accommodate existing alerts.
+- Preflight and handoff count an ended alert only in groups that still hold it. A grace interruption makes the group due immediately. Accepted events keep their original routing and membership. The inhibitor only receives live sources.
 - During drain, incoming requests use the replacement's defaults, routes, inhibition rules and group limit. The HTTP API shows these changes immediately. The Rust `App::pipeline()` accessor still returns the active delivery pipeline until activation.
 - The replacement's `global.max_reload_buffer_alerts` caps distinct submitted fingerprints during the drain. Inherited alerts take no slots until resubmitted. When full, the server still accepts updates for already buffered fingerprints. A batch exceeding either limit returns HTTP 503 before changing the alert store, route cache, or buffer. The buffer count resets after each drain.
-- The replacement keeps the latest revision per fingerprint in its groups. After drain, it drops inherited resolutions that the old pipeline finished. Newer revisions survive this check because the old pipeline never saw them. The new timers cannot send while old deliveries are still running.
+- The replacement keeps the latest revision per fingerprint in its groups. After drain, it drops inherited resolutions that the old pipeline finished. Newer revisions survive this check because the old pipeline never saw them. The new timers cannot send while old publications are still in flight.
 - Shutdown during drain prevents activation. Buffered alerts are volatile, like other in-memory alerts.
 - Flags cannot be reloaded.
 
@@ -118,7 +119,7 @@ sequenceDiagram
 
 ### Shutdown
 
-On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts with 503. It then stops accepting connections, stops the dispatcher with 5 seconds of grace, waits for running store writes, and exits with code 0. A second signal exits immediately with code 1. Pending groups are not flushed early, because Prometheus sends the alerts again after the restart.
+On `SIGTERM` or `SIGINT`, the server reports "not ready" and refuses new alerts with 503. It then stops accepting connections, stops the dispatcher with 5 seconds of grace, waits for running store writes, and gives the stdout subscriber up to five seconds to drain. Output errors and drain timeouts are fatal. A second signal exits immediately with code 1. Pending groups are not flushed early, because Prometheus sends the alerts again after the restart.
 
 ### Logs
 
@@ -135,14 +136,13 @@ Each `App` owns its registry and selector diagnostics. Reloads reuse both.
 | `alertmanager_alerts_invalid_total` | Counter | |
 | `alertmanager_silences` | Gauge | `state`: `pending`, `active`, `expired` |
 | `alertmanager_dispatcher_aggregation_groups` | Gauge | |
-| `alertmanager_webhook_url_lookup_errors_total` | Counter | `receiver` |
-| `alertmanager_notifications_total` | Counter | `integration`: `webhook`; `receiver` |
-| `alertmanager_notification_queue_seconds` | Histogram | `receiver` |
-| `alertmanager_notifications_failed_total` | Counter | `integration`, `receiver` |
+| `alertmanager_notifications_total` | Counter | `integration` = `queue`, `team`, `node` |
+| `alertmanager_notifications_acknowledged_total` | Counter | `integration`, `team`, `node` |
+| `alertmanager_notifications_failed_total` | Counter | `integration`, `team`, `node` |
 | `alertmanager_notification_latency_seconds` | Histogram | `integration` |
 | `alertmanager_selector_errors_total` | Counter | `kind`: `route`, `silence`, `inhibit_rule` |
 | `alertmanager_config_last_reload_successful` | Gauge | |
 | `alertmanager_config_last_reload_success_timestamp_seconds` | Gauge | |
 | `alertmanager_build_info` | Gauge, always 1 | `version`, `revision` |
 
-Gauges for alerts, silences and groups are computed when metrics are requested. `notifications_total` counts started deliveries, including those queued for an HTTP slot, once each regardless of retries. `notifications_failed_total` counts those that finally failed. A URL lookup error increments the lookup counter on each attempt. A lookup that recovers and skips delivery does not increment either delivery counter.
+Gauges for alerts, silences and groups are computed when metrics are requested. `notifications_total` counts publish calls. `notifications_acknowledged_total` counts successful queue handoffs. `notifications_failed_total` counts errors and cancellations. Latency measures the publish call. External delivery and local history writes are separate from queue acknowledgement.

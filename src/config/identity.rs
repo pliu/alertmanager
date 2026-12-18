@@ -1,5 +1,4 @@
 //! Names are qualified once at the configuration boundary.
-use std::collections::BTreeSet;
 
 const SHARED: &str = "shared";
 
@@ -78,87 +77,19 @@ impl<'a> Scope<'a> {
     pub(crate) fn qualify(self, name: &str) -> String {
         format!("{}/{name}", self.name())
     }
-
-    pub(crate) fn local_name(self, name: &str) -> Option<&str> {
-        name.strip_prefix(self.name())?.strip_prefix('/')
-    }
-
-    pub fn definition(self, name: &str) -> Result<String, &'static str> {
-        if name.is_empty()
-            || name.trim() != name
-            || name.chars().any(char::is_control)
-            || name.contains('/')
-        {
-            return Err("expected a nonempty bare receiver name");
-        }
-        Ok(self.qualify(name))
-    }
-
-    pub fn resolve(self, name: &str, available: &BTreeSet<String>) -> Result<String, &'static str> {
-        let key = match (self, Self::Shared.local_name(name)) {
-            (Self::Team(_), Some(bare)) => Self::Shared.definition(bare)?,
-            _ => self.definition(name)?,
-        };
-        if !available.contains(&key) {
-            return Err("undefined receiver");
-        }
-        Ok(key)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn team_names_and_receiver_scopes() {
+    fn team_names_and_node_scopes() {
         for name in ["", "shared", "0db", "Db", "a/b", "../x", "café"] {
             assert!(TeamId::parse(name).is_err());
         }
         let team = TeamId::parse("db-1_west").unwrap();
         let scope = Scope::Team(&team);
-        let names = [
-            "db-1_west/page",
-            "other/page",
-            "shared/page",
-            "shared/audit",
-        ]
-        .map(String::from)
-        .into();
-        assert_eq!(scope.resolve("page", &names), Ok("db-1_west/page".into()));
-        assert_eq!(
-            scope.resolve("shared/page", &names),
-            Ok("shared/page".into())
-        );
-        assert_eq!(
-            Scope::Shared.resolve("page", &names),
-            Ok("shared/page".into())
-        );
-        for name in [
-            "",
-            "other/page",
-            "db-1_west/page",
-            "shared/",
-            "shared/x/y",
-            "audit",
-            "missing",
-        ] {
-            assert!(scope.resolve(name, &names).is_err());
-        }
-        let other = TeamId::parse("other").unwrap();
-        assert_eq!(
-            Scope::Team(&other).resolve("page", &names),
-            Ok("other/page".into())
-        );
-        assert!(scope.definition("shared/page").is_err());
-        for name in [
-            "shared/page",
-            "other/page",
-            "missing",
-            " page",
-            "page ",
-            "a\nb",
-        ] {
-            assert!(Scope::Shared.resolve(name, &names).is_err(), "{name:?}");
-        }
+        assert_eq!(scope.qualify("page"), "db-1_west/page");
+        assert_eq!(Scope::Shared.qualify("page"), "shared/page");
     }
 }

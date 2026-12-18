@@ -5,13 +5,12 @@ use std::{
 
 use serde::{Serialize, Serializer};
 
-use super::{Scope, TeamId, TimeInterval, Validation, serialize_duration, yaml::Node};
+use super::{TimeInterval, Validation, serialize_duration, yaml::Node};
 use crate::selector::Selector;
 
+/// Grouping and timing settings that child routes can inherit.
 #[derive(Clone, Debug, Serialize)]
 pub struct RouteOptions {
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub receiver: String,
     pub group_by: GroupBy,
     #[serde(serialize_with = "serialize_duration")]
     pub group_wait: Duration,
@@ -24,6 +23,7 @@ pub struct RouteOptions {
 #[derive(Debug, Default)]
 pub struct RouteConfig {
     pub name: String,
+    pub receivers: BTreeMap<String, String>,
     pub selector: Option<Selector>,
     pub continue_matching: bool,
     pub options: RouteOptions,
@@ -57,7 +57,6 @@ impl std::ops::Deref for RouteConfig {
 impl Default for RouteOptions {
     fn default() -> Self {
         Self {
-            receiver: String::new(),
             group_by: GroupBy::Labels(BTreeSet::new()),
             group_wait: Duration::from_secs(30),
             group_interval: Duration::from_secs(300),
@@ -68,32 +67,28 @@ impl Default for RouteOptions {
 
 pub(super) fn compile_tree(
     node: &Node<'_>,
-    receivers: &BTreeSet<String>,
     intervals: &BTreeMap<String, TimeInterval>,
     validation: &mut Validation,
 ) -> RouteConfig {
+    if node.get("routes").is_some() {
+        validation.problem(node.field("routes"), "put routing branches in team files");
+    }
     Compiler {
-        scope: Scope::Shared,
         names: BTreeSet::new(),
-        receivers,
         intervals,
         validation,
     }
-    .route(node, &RouteConfig::default(), true)
+    .route(node, &RouteOptions::default(), true)
 }
 
 pub(super) fn compile_team(
     node: &Node<'_>,
-    id: &TeamId,
-    receivers: &BTreeSet<String>,
-    parent: &RouteConfig,
+    parent: &RouteOptions,
     intervals: &BTreeMap<String, TimeInterval>,
     validation: &mut Validation,
 ) -> RouteConfig {
     let mut compiler = Compiler {
-        scope: Scope::Team(id),
         names: BTreeSet::new(),
-        receivers,
         intervals,
         validation,
     };
@@ -107,15 +102,13 @@ pub(super) fn compile_team(
 }
 
 struct Compiler<'a> {
-    scope: Scope<'a>,
     names: BTreeSet<String>,
-    receivers: &'a BTreeSet<String>,
     intervals: &'a BTreeMap<String, TimeInterval>,
     validation: &'a mut Validation,
 }
 
 impl Compiler<'_> {
-    fn route(&mut self, node: &Node<'_>, parent: &RouteConfig, root: bool) -> RouteConfig {
+    fn route(&mut self, node: &Node<'_>, parent: &RouteOptions, root: bool) -> RouteConfig {
         let name = self
             .validation
             .name(node, None, &mut self.names)
@@ -138,23 +131,6 @@ impl Compiler<'_> {
                         .problem(node.field(field), "field is forbidden on the root route");
                 }
             }
-            match self.scope {
-                Scope::Team(_) => {
-                    if node.get("receiver").is_some() {
-                        self.validation.problem(
-                            node.field("receiver"),
-                            "team roots cannot specify a receiver",
-                        );
-                    }
-                }
-                Scope::Shared => {
-                    self.validation.required(node, "receiver");
-                    if node.get("routes").is_some() {
-                        self.validation
-                            .problem(node.field("routes"), "put routing branches in team files");
-                    }
-                }
-            }
         }
         let selector = if !root {
             self.validation
@@ -169,25 +145,10 @@ impl Compiler<'_> {
         } else {
             None
         };
-        let receiver = if root && matches!(self.scope, Scope::Team(_)) {
-            String::new()
-        } else {
-            match node.text("receiver") {
-                Some(name) => self
-                    .scope
-                    .resolve(name, self.receivers)
-                    .unwrap_or_else(|msg| {
-                        self.validation.problem(node.field("receiver"), msg);
-                        String::new()
-                    }),
-                None => {
-                    if !root && parent.receiver.is_empty() {
-                        self.validation.required(node, "receiver");
-                    }
-                    parent.receiver.clone()
-                }
-            }
-        };
+        let receivers = node
+            .get("receivers")
+            .and_then(|map| map.decode(self.validation))
+            .unwrap_or_default();
         let group_by = self.group_by(node, &parent.group_by);
         let group_wait = self
             .validation
@@ -208,8 +169,8 @@ impl Compiler<'_> {
             name,
             selector,
             continue_matching: node.boolean("continue", false),
+            receivers,
             options: RouteOptions {
-                receiver,
                 group_by,
                 group_wait,
                 group_interval,
@@ -222,7 +183,7 @@ impl Compiler<'_> {
         route.routes = node
             .list("routes")
             .iter()
-            .map(|child| self.route(child, &route, false))
+            .map(|child| self.route(child, &route.options, false))
             .collect();
         route
     }
@@ -285,6 +246,7 @@ impl Serialize for RouteConfig {
         #[derive(Serialize)]
         struct View<'a> {
             name: &'a str,
+            receivers: &'a BTreeMap<String, String>,
             #[serde(flatten)]
             options: &'a RouteOptions,
             #[serde(flatten)]
@@ -301,6 +263,7 @@ impl Serialize for RouteConfig {
         }
         View {
             name: &self.name,
+            receivers: &self.receivers,
             options: &self.options,
             routes: &self.routes,
             child: self.selector.as_ref().map(|s| Child {

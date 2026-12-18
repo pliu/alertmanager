@@ -170,7 +170,7 @@ pub(super) async fn list(
         let Some(receivers) = routes.get(&alert.labels.fingerprint()) else {
             continue;
         };
-        if receivers.iter().any(|name| query.matches_receiver(name))
+        if query.matches_receivers(receivers.iter())
             && let Some(common) = Common::evaluate(alert, receivers, &evaluation, &query)
             && let Some(view) = common.view(alert, &query, &[])
         {
@@ -200,9 +200,7 @@ pub(super) async fn groups(
         })
         .await;
     let evaluation = pipeline.suppression.with_sources(now, sources).await;
-    groups.sort_unstable_by(|a, b| {
-        (&a.labels, &a.route.receiver, &a.key).cmp(&(&b.labels, &b.route.receiver, &b.key))
-    });
+    groups.sort_unstable_by(|a, b| (&a.labels, &a.key).cmp(&(&b.labels, &b.key)));
     let mut result = Vec::new();
     // A single alert can appear in many team groups. Its suppression causes
     // and receiver list are common to every route in this response.
@@ -210,7 +208,7 @@ pub(super) async fn groups(
     let mut scanned = 0usize;
     for group in groups
         .into_iter()
-        .filter(|group| query.matches_receiver(&group.route.receiver))
+        .filter(|group| query.matches_receivers(group.route.receivers.keys()))
     {
         let muted_by = muted_by_time(&group.route, now);
         let mut alerts = Vec::new();

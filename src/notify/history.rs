@@ -1,4 +1,4 @@
-//! The remote acknowledgement precedes the durable log write. Keep the latest
+//! The queue acknowledgement precedes the durable log write. Keep the latest
 //! acknowledgement visible to subsequent flushes, including after cancellation
 //! or a pipeline swap. A group has only one active flush across generations.
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +35,6 @@ pub(super) struct Update {
     pub firing: BTreeSet<Fingerprint>,
     pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
     pub notified_at: DateTime<Utc>,
-    pub destination: Option<[u8; 32]>,
 }
 
 impl Update {
@@ -43,15 +42,13 @@ impl Update {
         flush: &Flush,
         old: Option<&NotificationEntry>,
         firing: BTreeSet<Fingerprint>,
-        digest: [u8; 32],
     ) -> Self {
         let mut update = Self {
             firing,
             unseen_until_ms: BTreeMap::new(),
             notified_at: flush.now,
-            destination: Some(digest),
         };
-        if let Some(old) = old.filter(|e| e.destination.is_none_or(|dest| dest == digest)) {
+        if let Some(old) = old {
             let missing = old.firing.difference(&update.firing).copied().collect();
             update.preserve_unseen(flush, old, missing);
         }
@@ -63,7 +60,6 @@ impl Update {
             firing,
             unseen_until_ms: BTreeMap::new(),
             notified_at: old.notified_at,
-            destination: old.destination,
         };
         // A muted resolution can be the first replay after a restart.
         update.preserve_unseen(flush, old, update.firing.clone());
@@ -98,23 +94,10 @@ impl Update {
 
 impl Notifier {
     // Keep the latest version for monotonic writes even if membership expired.
-    fn latest(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
+    pub(super) fn latest(&self, key: &NotificationKey) -> Option<Arc<NotificationEntry>> {
         self.pending
             .get(key)
             .or_else(|| self.store.notification(key))
-    }
-
-    pub(super) fn history(
-        &self,
-        key: &NotificationKey,
-        previous: Option<&str>,
-    ) -> Option<Arc<NotificationEntry>> {
-        self.latest(key).or_else(|| {
-            self.store.notification(&NotificationKey {
-                integration: previous?.to_owned(),
-                ..key.clone()
-            })
-        })
     }
 
     pub(super) async fn record(
@@ -123,7 +106,7 @@ impl Notifier {
         update: Update,
         flush_now: DateTime<Utc>,
         retention: Duration,
-    ) -> Result<Arc<NotificationEntry>, String> {
+    ) -> Result<(), String> {
         let now = self.clock.now();
         let old = self.latest(key);
         let expires_at = TimeDelta::from_std(retention)
@@ -133,7 +116,6 @@ impl Notifier {
             .min(rfc3339_millis::MAX);
         let entry = Arc::new(NotificationEntry {
             key: key.clone(),
-            destination: update.destination,
             firing: update.firing,
             unseen_until_ms: update.unseen_until_ms,
             notified_at: update.notified_at,
@@ -145,8 +127,7 @@ impl Notifier {
             .lock()
             .unwrap()
             .insert(key.clone(), entry.clone());
-        self.persist(&entry).await?;
-        Ok(entry)
+        self.persist(&entry).await
     }
 
     pub(super) async fn retry_pending(&self, key: &NotificationKey) -> Result<(), String> {
@@ -168,7 +149,6 @@ impl Notifier {
                     stored.updated_at >= crate::time::truncate_to_millis(entry.updated_at)
                         && stored.firing == entry.firing
                         && stored.unseen_until_ms == entry.unseen_until_ms
-                        && stored.destination == entry.destination
                 }) =>
             {
                 "notification log write was rejected by the store"
@@ -185,7 +165,7 @@ impl Notifier {
                 return Ok(());
             }
         };
-        tracing::error!(receiver = %key.receiver, reason, "Failed to record webhook notification");
+        tracing::error!(reason, "Failed to record queue acknowledgement");
         Err(reason.to_owned())
     }
 }

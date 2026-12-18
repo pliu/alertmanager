@@ -18,8 +18,7 @@ use support::{Harness, SILENCE, expect_status};
 
 const CONFIG: &str = r#"
 teams_dir: teams
-route: {name: fallback, receiver: fallback}
-receivers: [{name: fallback}]
+route: {name: fallback, receivers: {shared/fallback: target}}
 inhibit_rules:
   - name: critical-hides-warning
     selector: source.labels.severity == "critical" && target.labels.severity == "warning" && source.labels.team == target.labels.team
@@ -30,16 +29,11 @@ route:
   routes:
     - name: database
       selector: labels.team == "db"
-      receiver: db
+      receivers: {data/db: target}
       continue: true
     - name: audit
       selector: labels.team == "db"
-      receiver: audit
-receivers:
-  - name: db
-    webhook_configs:
-      - url: https://example.invalid/secret-token
-  - name: audit
+      receivers: {data/audit: target}
 "#;
 
 fn write_offline(path: &std::path::Path) {
@@ -215,8 +209,7 @@ async fn adds_and_queries_alerts_and_reports_status_and_config() {
     assert!(status["uptime"].is_string());
 
     let shown = check(run(&url, &["config", "show"]), 0);
-    assert!(stdout(&shown).contains("<secret>"));
-    assert!(!stdout(&shown).contains("secret-token"));
+    assert!(stdout(&shown).contains("data/db: target"));
     assert_eq!(
         stdout(&shown).trim_end(),
         status["config"]["original"].as_str().unwrap().trim_end()
@@ -439,14 +432,16 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
     let invalid = dir.path().join("invalid.yml");
     let warning = dir.path().join("warning.yml");
     write_offline(&valid);
-    fs::write(&invalid, "route:\n  name: fallback\n  receiver: absent\n  routes:\n    - name: invalid\n      receiver: absent\nreceivers:\n  - name: available\n").unwrap();
-    // Use a separate valid config with an unused receiver.
     fs::write(
-        &warning,
-        "teams_dir: teams\nroute:\n  name: fallback\n  receiver: used\nreceivers:\n  - name: used\n  - name: unused\n",
+        &invalid,
+        "route:\n  name: fallback\n  receiver: absent\n  routes:\n    - name: invalid\n",
     )
     .unwrap();
-
+    fs::write(
+        &warning,
+        "teams_dir: teams\nroute: {name: fallback, repeat_interval: 1s}\n",
+    )
+    .unwrap();
     let checked = check(
         amtool()
             .args(["--url", "unusable", "--output", "json", "check-config"])
@@ -464,7 +459,7 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
         amtool().arg("check-config").arg(&warning).output().unwrap(),
         0,
     );
-    assert!(stderr(&checked).contains("unused"));
+    assert!(stderr(&checked).contains("shorter"));
 
     let (_server, url) = start_server().await;
     check(
@@ -500,7 +495,14 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
     let lines: Vec<_> = stdout(&routes).lines().skip(1).collect();
     let test_receivers: Vec<_> = lines
         .iter()
-        .map(|line| line.split_whitespace().nth(1).unwrap())
+        .map(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .nth(1)
+                .unwrap()
+        })
         .collect();
     assert_eq!(test_receivers, actual_receivers);
     assert!(
@@ -526,7 +528,7 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
             .collect::<Vec<_>>(),
         [
             "(general)",
-            "shared/fallback",
+            r#"{"shared/fallback":"target"}"#,
             "fallback",
             "{}",
             "shared/{}:{}",
@@ -555,8 +557,7 @@ async fn checks_all_files_and_tests_routes_offline_in_server_order() {
 async fn offline_predictions_match_the_live_dry_run_including_selector_errors() {
     let general = r#"
 teams_dir: teams
-route: {name: fallback, receiver: log, group_by: [alertname]}
-receivers: [{name: log}]
+route: {name: fallback, receivers: {shared/log: target}, group_by: [alertname]}
 "#;
     let team = r#"
 route:
@@ -564,12 +565,12 @@ route:
   routes:
     - name: high
       selector: 'int(labels.port) > 80'
-      receiver: shared/log
+      receivers: {shared/log: target}
       continue: true
       group_by: [cluster]
     - name: critical
       selector: 'labels.severity == "critical"'
-      receiver: shared/log
+      receivers: {shared/log: target}
 "#;
     let mut server = Harness::new().await;
     server.write_config(general);
@@ -956,7 +957,7 @@ fn check_config_reports_every_invalid_file_with_stdout_closed() {
     let last = dir.path().join("last-invalid.yml");
     write_offline(&valid);
     for path in [&first, &last] {
-        fs::write(path, "route: {}\nreceivers: []\n").unwrap();
+        fs::write(path, "route: {}\n").unwrap();
     }
 
     let (reader, writer) = std::io::pipe().unwrap();
@@ -971,7 +972,7 @@ fn check_config_reports_every_invalid_file_with_stdout_closed() {
         1,
     );
     let errors = stderr(&result);
-    assert!(errors.contains("first-invalid.yml:route.receiver"));
-    assert!(errors.contains("last-invalid.yml:route.receiver"));
+    assert!(errors.contains("first-invalid.yml:route.name"));
+    assert!(errors.contains("last-invalid.yml:route.name"));
     assert!(!errors.contains("Broken pipe"));
 }

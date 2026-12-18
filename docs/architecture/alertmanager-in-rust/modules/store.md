@@ -19,15 +19,17 @@ pub struct Silence {
     pub expires_at: DateTime<Utc>,
 }
 
-pub struct NotificationKey { pub group_key: String, pub receiver: String, pub integration: String }
+pub struct NotificationKey { pub group_key: String, /* private disk format fields */ }
+impl NotificationKey {
+    pub fn for_group(group_key: String) -> Self;
+}
 
 pub struct NotificationEntry {
     pub key: NotificationKey,
-    pub destination: Option<[u8; 32]>, // SHA-256 digest, absent in legacy records
-    /// Alerts that the receiver currently believes to be firing.
+    /// Firing members acknowledged by the queue.
     pub firing: BTreeSet<Fingerprint>,
     pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
-    /// Time of the last delivered notification.
+    /// Flush time of the last acknowledged publication.
     pub notified_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -97,7 +99,7 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 |---|---|---|
 | `meta` | `"version"` | Format version, currently 1 |
 | `silences` | ID as text | Record as JSON |
-| `notifications` | JSON array of group key, receiver and integration | Record as JSON |
+| `notifications` | JSON array `[groupKey, "", "queue/v1"]`. The last two fields keep legacy keys readable while queue history varies only by group | Record as JSON |
 
 - At startup all records are read into memory, and reads never touch the file.
 - `commit_silence` compares the previously read silence with the recovered version under the writer lock. A changed or expired version rejects the edit before either record is written.

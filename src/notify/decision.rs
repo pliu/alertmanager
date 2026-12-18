@@ -26,7 +26,6 @@ pub struct DecideInput<'a> {
     pub firing: &'a [Arc<Alert>],
     pub resolved: &'a [Arc<Alert>],
     pub muted_resolved: &'a [Arc<Alert>],
-    pub send_resolved: bool,
     pub repeat_interval: Duration,
     pub now: DateTime<Utc>,
 }
@@ -37,16 +36,11 @@ impl DecideInput<'_> {
             .is_some_and(|entry| entry.knows(alert.labels.fingerprint(), self.now))
     }
 
-    /// Retire ended alerts that can never require transport, even when a
-    /// sibling needs a URL lookup or an HTTP request that might time out.
+    /// Retire muted resolutions even if a sibling publication later fails.
     pub(super) fn retirement(&self) -> Option<BTreeSet<Fingerprint>> {
         let old = self.entry?;
-        let ended = self
-            .muted_resolved
-            .iter()
-            .chain(self.resolved.iter().filter(|_| !self.send_resolved));
         let mut remaining = None;
-        for alert in ended {
+        for alert in self.muted_resolved {
             let fp = alert.labels.fingerprint();
             if old.knows(fp, self.now) {
                 remaining
@@ -56,29 +50,13 @@ impl DecideInput<'_> {
         }
         remaining
     }
-
-    pub(super) fn for_destination(mut self, digest: [u8; 32]) -> Decision {
-        if self
-            .entry
-            .and_then(|e| e.destination)
-            .is_some_and(|old| old != digest)
-        {
-            if self.firing.is_empty() {
-                // Retire ended fingerprints from the old log without sending them to a new endpoint.
-                self.send_resolved = false;
-            } else {
-                self.entry = None;
-            }
-        }
-        decide(self)
-    }
 }
 
 pub fn decide(input: DecideInput<'_>) -> Decision {
     let reported: Vec<_> = input
         .resolved
         .iter()
-        .filter(|alert| input.send_resolved && input.known(alert))
+        .filter(|alert| input.known(alert))
         .cloned()
         .collect();
 
@@ -86,13 +64,11 @@ pub fn decide(input: DecideInput<'_>) -> Decision {
         || !reported.is_empty()
         || (!input.firing.is_empty()
             && input.entry.is_some_and(|entry| {
-                // Refresh a pre-digest record once, even inside the repeat interval.
-                entry.destination.is_none()
-                    || input
-                        .now
-                        .signed_duration_since(entry.notified_at)
-                        .to_std()
-                        .is_ok_and(|elapsed| elapsed >= input.repeat_interval)
+                input
+                    .now
+                    .signed_duration_since(entry.notified_at)
+                    .to_std()
+                    .is_ok_and(|elapsed| elapsed >= input.repeat_interval)
             }))
     {
         let firing = input

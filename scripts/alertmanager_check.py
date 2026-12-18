@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Alertmanager webhook behavior and benchmark the HTTP alert pipeline."""
+"""Compare Go webhook and Rust queue events and benchmark alert processing."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -57,20 +57,15 @@ class WebhookServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
-def webhook_handler(deliveries, gate):
+def webhook_handler(deliveries):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             received = monotonic()
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             event = (received, self.path, payload)
-            held = gate is not None and payload["groupKey"].startswith("team/t0/")
-            if held:
-                deliveries.put(event)
-                gate.wait(TIMEOUT)
             self.send_response(204)
             self.end_headers()
-            if not held:
-                deliveries.put(event)
+            deliveries.put(event)
 
         def log_message(self, *_args):
             pass
@@ -113,10 +108,11 @@ def config(webhook, upstream, *, group_wait="150ms", repeat="1h", benchmark=Fals
                 ),
             }
         ]
-    result["receivers"] = [
-        {"name": name, "webhook_configs": [{"url": f"{webhook}/{name}", "send_resolved": True}]}
-        for name in receivers
-    ]
+    if upstream:
+        result["receivers"] = [
+            {"name": name, "webhook_configs": [{"url": f"{webhook}/{name}", "send_resolved": True}]}
+            for name in receivers
+        ]
     return result
 
 
@@ -125,10 +121,11 @@ def write_config(path, webhook, upstream, *, teams=None, dense=False, **settings
     if not upstream:
         general["teams_dir"] = "teams"
         general["route"]["name"] = "fallback"
+        general["route"]["receivers"] = {"audit": general["route"].pop("receiver")}
         branches = general["route"].pop("routes", [{"selector": "true", "receiver": "default"}])
         for branch in branches:
             branch["name"] = branch["receiver"]
-            branch["receiver"] = "shared/" + branch["receiver"]
+            branch["receivers"] = {"audit": branch.pop("receiver")}
         if teams:
             general.setdefault("global", {})["max_groups"] = teams
             general["route"]["group_interval"] = "1h"
@@ -138,65 +135,89 @@ def write_config(path, webhook, upstream, *, teams=None, dense=False, **settings
             if teams:
                 # Keep predicate cost and submitted labels constant across modes.
                 branches = [{"name": "main", "selector": f'labels.team == "t{0 if dense else i}"',
-                             "receiver": "shared/default"}]
+                             "receivers": {"audit": "default"}}]
             (folder / "alertmanager.yml").write_text(
                 json.dumps({"route": {"name": "root", "routes": branches}}), encoding="utf-8")
     path.write_text(json.dumps(general), encoding="utf-8")
 
 
 @contextmanager
-def server(binary, upstream, *, memory=None, gate=None, **settings):
-    deliveries = Queue()
-    with tempfile.TemporaryDirectory(prefix="alertmanager-check-") as folder, \
-            WebhookServer(("127.0.0.1", 0), webhook_handler(deliveries, gate)) as hook:
-        hook_thread = Thread(target=hook.serve_forever, kwargs={"poll_interval": 0.05})
-        hook_thread.start()
+def recorder(deliveries, upstream):
+    if not upstream:
+        yield None
+        return
+    with WebhookServer(("127.0.0.1", 0), webhook_handler(deliveries)) as hook:
+        thread = Thread(target=hook.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
         try:
-            root = Path(folder)
-            settings_file = root / "alertmanager.yml"
-            write_config(settings_file, f"http://127.0.0.1:{hook.server_port}", upstream, **settings)
-            # Upstream's log can display the configured address (port zero).
-            with socket.socket() as reservation:
-                reservation.bind(("127.0.0.1", 0))
-                port = reservation.getsockname()[1]
-            address = f"127.0.0.1:{port}"
-            flags = (
-                [f"--web.listen-address={address}", f"--storage.path={root / 'data'}",
-                 "--cluster.listen-address="] if upstream else
-                [f"--listen-address={address}", f"--data-dir={root / 'data'}"]
-            )
-            log = root / "server.log"
-            with log.open("wb") as output, subprocess.Popen(
-                [str(binary), f"--config.file={settings_file}" if upstream else
-                 f"--config-file={settings_file}", *flags],
-                stdout=output, stderr=subprocess.STDOUT,
-                env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
-            ) as child:
-                try:
-                    deadline = monotonic() + TIMEOUT
-                    while child.poll() is None and monotonic() < deadline:
-                        with closing(HTTPConnection("127.0.0.1", port, timeout=1)) as probe:
-                            try:
-                                request(probe, "GET", "/-/ready")
-                                break
-                            except (OSError, RuntimeError):
-                                sleep(0.02)
-                    else:
-                        raise RuntimeError("server did not become ready")
-                    if memory is not None:
-                        memory["ready_rss_mib"] = resident_mib(child.pid)
-                    yield port, deliveries, child.pid, settings_file
-                    if memory is not None:
-                        memory["after_delivery_rss_mib"] = resident_mib(child.pid)
-                except Exception as error:
-                    raise RuntimeError(f"{binary}: {error}\n{log.read_text()[-4000:]}") from error
-                finally:
-                    if gate is not None:
-                        gate.set()
-                    stop_server(child, memory)
+            yield f"http://127.0.0.1:{hook.server_port}"
         finally:
             hook.shutdown()
-            hook_thread.join()
+            thread.join()
+
+
+def destination(body):
+    return body["receiver"] if "receiver" in body else body["receivers"]["audit"]
+
+
+def read_queue(stream, deliveries):
+    for line in stream:
+        received = monotonic()
+        body = json.loads(line)
+        receiver = destination(body)
+        deliveries.put((received, f"/{receiver}", body))
+
+
+@contextmanager
+def server(binary, upstream, *, memory=None, **settings):
+    deliveries = Queue()
+    with tempfile.TemporaryDirectory(prefix="alertmanager-check-") as folder, recorder(
+            deliveries, upstream) as hook:
+        root = Path(folder)
+        settings_file = root / "alertmanager.yml"
+        write_config(settings_file, hook, upstream, **settings)
+        # Upstream's log can display the configured address (port zero).
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        address = f"127.0.0.1:{port}"
+        flags = (
+            [f"--web.listen-address={address}", f"--storage.path={root / 'data'}",
+             "--cluster.listen-address="] if upstream else
+            [f"--listen-address={address}", f"--data-dir={root / 'data'}"]
+        )
+        log = root / "server.log"
+        with log.open("wb") as output, subprocess.Popen(
+            [str(binary), f"--config.file={settings_file}" if upstream else
+             f"--config-file={settings_file}", *flags],
+            stdout=output if upstream else subprocess.PIPE, stderr=output,
+            env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
+        ) as child:
+            if not upstream:
+                reader = Thread(target=read_queue, args=(child.stdout, deliveries))
+                reader.start()
+            try:
+                deadline = monotonic() + TIMEOUT
+                while child.poll() is None and monotonic() < deadline:
+                    with closing(HTTPConnection("127.0.0.1", port, timeout=1)) as probe:
+                        try:
+                            request(probe, "GET", "/-/ready")
+                            break
+                        except (OSError, RuntimeError):
+                            sleep(0.02)
+                else:
+                    raise RuntimeError("server did not become ready")
+                if memory is not None:
+                    memory["ready_rss_mib"] = resident_mib(child.pid)
+                yield port, deliveries, child.pid, settings_file
+                if memory is not None:
+                    memory["after_delivery_rss_mib"] = resident_mib(child.pid)
+            except Exception as error:
+                raise RuntimeError(f"{binary}: {error}\n{log.read_text()[-4000:]}") from error
+            finally:
+                stop_server(child, memory)
+                if not upstream:
+                    reader.join()
 
 
 def resident_mib(pid):
@@ -246,7 +267,7 @@ def collect(deliveries, count):
         for _ in range(count):
             events.append(deliveries.get(timeout=max(0, deadline - monotonic())))
     except Empty as error:
-        raise RuntimeError(f"received {len(events)} of {count} expected webhooks") from error
+        raise RuntimeError(f"received {len(events)} of {count} expected notifications") from error
     return events
 
 
@@ -255,7 +276,7 @@ def quiet(deliveries, seconds):
         event = deliveries.get(timeout=seconds)
     except Empty:
         return
-    raise RuntimeError(f"unexpected webhook: {event[1:]}")
+    raise RuntimeError(f"unexpected notification: {event[1:]}")
 
 
 def submit(connection, alerts):
@@ -267,9 +288,9 @@ def submit(connection, alerts):
 def expect_phase(deliveries, expected, alert_status, since, min_delay=0):
     events = {}
     for received, path, body in collect(deliveries, len(expected)):
-        receiver = body["receiver"].removeprefix("shared/")
+        receiver = destination(body)
         if path != f"/{receiver}" or receiver not in expected or receiver in events:
-            raise RuntimeError(f"unexpected webhook receiver: {path} / {receiver}")
+            raise RuntimeError(f"unexpected notification receiver: {path} / {receiver}")
         alerts = body["alerts"]
         expected_statuses = {name: alert_status[name] for name in expected[receiver]}
         status = "firing" if "firing" in expected_statuses.values() else "resolved"
@@ -278,7 +299,7 @@ def expect_phase(deliveries, expected, alert_status, since, min_delay=0):
             raise RuntimeError(f"expected {expected_statuses} for {receiver}: {body}")
         elapsed = received - since
         if elapsed < min_delay or elapsed > 2:
-            raise RuntimeError(f"{status} webhook arrived outside timing window: {elapsed:.3f}s")
+            raise RuntimeError(f"{status} notification arrived outside timing window: {elapsed:.3f}s")
         events[receiver] = (elapsed, body)
     return events
 
@@ -336,17 +357,17 @@ def scenario(binary, upstream, end):
         phases = {"firing": firing, "repeat": repeat, "release": release, "resolved": resolution}
         for phase, events in phases.items():
             for receiver, (_, body) in events.items():
-                if body["receiver"] != (receiver if upstream else "shared/" + receiver):
-                    raise RuntimeError(f"unexpected qualified receiver: {body['receiver']}")
+                if not upstream and body["receivers"] != {"audit": receiver}:
+                    raise RuntimeError(f"unexpected receiver map: {body['receivers']}")
                 if body["groupKey"] != firing[receiver][1]["groupKey"]:
                     raise RuntimeError(f"{phase} changed the group key for {receiver}")
                 for item in body["alerts"]:
                     if parse_timestamp(item["startsAt"]) != parse_timestamp(start):
-                        raise RuntimeError(f"{phase} webhook changed startsAt: {item}")
+                        raise RuntimeError(f"{phase} notification changed startsAt: {item}")
                     expected_end = final_end if phase == "resolved" else resolved
                     if (item["status"] == "resolved" and
                             parse_timestamp(item["endsAt"]) != parse_timestamp(expected_end)):
-                        raise RuntimeError(f"resolved webhook changed endsAt: {item}")
+                        raise RuntimeError(f"resolved notification changed endsAt: {item}")
         return phases
 
 
@@ -354,18 +375,15 @@ def parse_timestamp(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def webhook_contract(body):
-    """Keep the shared webhook fields, independent of instance URLs and alert ordering."""
-    fields = ("version", "status", "receiver", "groupLabels", "commonLabels",
-              "commonAnnotations", "truncatedAlerts")
+def notification_contract(body):
+    """Compare fields shared by Go webhooks and Rust queue snapshots."""
+    fields = ("status", "groupLabels", "commonLabels", "commonAnnotations")
     result = {field: body[field] for field in fields}
-    result["receiver"] = body["receiver"].removeprefix("shared/")
+    result["receiver"] = destination(body)
     result["alerts"] = []
     for item in sorted(body["alerts"], key=lambda item: item["labels"]["instance"]):
         fields = ("status", "labels", "annotations", "generatorURL", "fingerprint")
         normalized = {field: item[field] for field in fields}
-        if item["status"] == "firing":
-            normalized["endsAt"] = parse_timestamp(item["endsAt"]).isoformat()
         result["alerts"].append(normalized)
     return result
 
@@ -380,8 +398,8 @@ def compare(rust, upstream):
             rust_delay, rust_body = candidate[phase][receiver]
             print(f"{phase:8} {receiver:8} upstream {upstream_delay * 1000:7.1f} ms"
                   f"  rust {rust_delay * 1000:7.1f} ms")
-            left = webhook_contract(upstream_body)
-            right = webhook_contract(rust_body)
+            left = notification_contract(upstream_body)
+            right = notification_contract(rust_body)
             for field in left:
                 if left[field] != right[field]:
                     mismatches.append(f"{phase} / {receiver} / {field}:"
@@ -418,7 +436,7 @@ def load(port, deliveries, batches, batch_size, workers, prefix):
 
     first_sent = min(before for before, _ in sent.values())
     last_ack = max(ack for _, ack in sent.values())
-    ingest, webhook = [], []
+    ingest, latency = [], []
     last_received = 0
     expected_instances = {f"node-{item}" for item in range(batch_size)}
     for received, path, body in collect(deliveries, batches):
@@ -433,10 +451,10 @@ def load(port, deliveries, batches, batch_size, workers, prefix):
                                f"received {len(items)} of {batch_size} expected alerts")
         before, acknowledged = sent.pop(batch)
         ingest.append(acknowledged - before)
-        webhook.append(received - before)
+        latency.append(received - before)
         last_received = max(last_received, received)
 
-    return ingest, webhook, first_sent, last_ack, last_received
+    return ingest, latency, first_sent, last_ack, last_received
 
 
 def percentiles(samples):
@@ -450,7 +468,7 @@ def benchmark(binary, upstream, args):
     with server(binary, upstream, memory=memory, group_wait="100ms",
                 benchmark=True) as (port, deliveries, _, _):
         load(port, deliveries, args.workers, args.batch_size, args.workers, "warmup")
-        ingest, webhook, first_sent, last_ack, last_received = load(
+        ingest, latency, first_sent, last_ack, last_received = load(
             port, deliveries, args.batches, args.batch_size, args.workers, "sample"
         )
     alerts = args.batches * args.batch_size
@@ -458,9 +476,9 @@ def benchmark(binary, upstream, args):
         "alerts": alerts, "batches": args.batches, "batch_size": args.batch_size,
         "workers": args.workers,
         "ingest_alerts_per_second": round(alerts / (last_ack - first_sent), 1),
-        "delivered_alerts_per_second": round(alerts / (last_received - first_sent), 1),
+        "observed_alerts_per_second": round(alerts / (last_received - first_sent), 1),
         "post_latency": percentiles(ingest),
-        "webhook_latency": percentiles(webhook),
+        "webhook_latency" if upstream else "queue_output_latency": percentiles(latency),
         "server_memory": memory,
     }
 

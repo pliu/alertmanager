@@ -35,7 +35,7 @@ function ReloadRejection({ errors, team }) {
 
 function TeamReport({ report, team, rejected }) {
   if (!report) return null;
-  if (team === "shared") return html`<p>General settings, fallback route and shared receivers</p>`;
+  if (team === "shared") return html`<p>General settings and fallback route</p>`;
   if (team) {
     const retained = report.retained.includes(team);
     return html`

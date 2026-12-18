@@ -3,18 +3,12 @@ route:
   routes:
     - name: database
       selector: labels.team == "db"
-      receiver: primary
+      receivers: {slack: data/primary, email: primary@example.org}
       continue: true
       routes:
         - name: critical
+          receivers: {slack: data/primary}
           selector: labels.severity == "critical"
     - name: audit
       selector: labels.team == "db"
-      receiver: audit
-receivers:
-  - name: primary
-    webhook_configs:
-      - url: https://example.invalid/one
-      - url: https://example.invalid/two
-  - name: audit
-    webhook_configs: [{url: https://example.invalid/audit}]
+      receivers: {slack: data/audit}

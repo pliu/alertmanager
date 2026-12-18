@@ -40,46 +40,6 @@ pub struct GroupView {
 #[async_trait]
 pub trait Flusher: Send + Sync {
     async fn flush(&self, flush: Flush) -> Result<(), FlushError>;
-
-    async fn flush_tracked(&self, flush: Flush, _queue: &QueueWait) -> Result<(), FlushError> {
-        self.flush(flush).await
-    }
-}
-
-/// Track initial contention separately from the HTTP retry budget. Parallel
-/// integrations share one allowance. Retries cannot keep extending the flush.
-#[derive(Default)]
-pub struct QueueWait(Mutex<Option<(Instant, Option<Duration>)>>);
-
-impl QueueWait {
-    pub async fn measure<T>(&self, wait: impl Future<Output = T>) -> T {
-        let start = Instant::now();
-        let first = {
-            let mut state = self.0.lock().unwrap();
-            if state.is_none() {
-                *state = Some((start, None));
-                true
-            } else {
-                false
-            }
-        };
-        let result = wait.await;
-        if first {
-            *self.0.lock().unwrap() = Some((start, Some(start.elapsed())));
-        }
-        result
-    }
-
-    fn allowance(&self) -> Duration {
-        self.0
-            .lock()
-            .unwrap()
-            .map_or(Duration::ZERO, |(start, finished)| {
-                finished
-                    .unwrap_or_else(|| start.elapsed())
-                    .min(Duration::from_secs(10))
-            })
-    }
 }
 
 pub struct Flush {
@@ -92,12 +52,9 @@ pub struct Flush {
     pub now: DateTime<Utc>,
 }
 
-/// Returned if any webhook of the receiver failed.
-#[derive(Debug)]
-pub struct FlushError {
-    /// Integration name and reason for each failure.
-    pub failures: Vec<(String, String)>,
-}
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct FlushError(pub String);
 
 #[derive(Clone, Copy)]
 enum DispatchMode {

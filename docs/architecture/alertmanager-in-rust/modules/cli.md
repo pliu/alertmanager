@@ -34,7 +34,7 @@ The server URL comes from `--url`, else the environment variable `ALERTMANAGER_U
 ## Interactions
 
 - Uses [api](api.md) over HTTP.
-- `check-config` and `config routes test` work without a server and use [config](config.md) and [dispatch](dispatch.md) directly. `check-config` also builds the same webhook HTTP clients as the server, without sending test requests.
+- `check-config` and `config routes test` work without a server and use [config](config.md) and [dispatch](dispatch.md) directly. `check-config` validates configuration without publishing any events.
 
 ## Behavior
 
@@ -64,8 +64,8 @@ amtool silence add 'labels.cluster == "a" && labels.severity != "critical"' --co
 
 ### Configuration
 
-- `check-config` prints, for each file, either the number of routes, receivers and inhibition rules, or all problems with their paths. Warnings are printed but do not change the exit code.
+- `check-config` prints, for each file, either the number of routes, distinct receiver map keys and inhibition rules, or all problems with their paths. Warnings are printed but do not change the exit code.
 - `config show` prints the server's redacted configuration.
 - `config routes test` accepts one label set as `NAME=VALUE` arguments. It uses the same predictor as the [dry-run API](api.md#previewing-alerts). Local files must pass strict validation. The running server may have retained an older team during a partial reload.
-- The default table lists team, qualified receiver, node, grouping labels, group key and route ID in match order. General fallback is labeled `(general)`. Runtime selector errors appear on standard error and evaluation continues with other branches.
+- The default table lists team, receiver map, node, grouping labels, group key and route ID in match order. General fallback is labeled `(general)`. Runtime selector errors appear on standard error and evaluation continues with other branches.
 - `--output json` prints a one-element array in the dry-run response format, including `fingerprint`, `groups` and `selectorErrors`. This replaces the previous table printed in JSON mode. For CI, assert that `selectorErrors` is empty and compare the groups with expected values. A runtime error on an individual branch leaves the command successful, just as a dry run returns HTTP 200. Invalid configuration or labels fail the command.

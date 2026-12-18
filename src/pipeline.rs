@@ -36,6 +36,7 @@ pub struct App {
 }
 
 pub struct Pipeline {
+    #[cfg(test)]
     notifier: Arc<Notifier>,
     pub config: Arc<Config>,
     pub(crate) suppression: Suppression,
@@ -64,6 +65,7 @@ pub enum ReloadError {
 }
 
 struct PipelineResources {
+    queue: Arc<dyn crate::queue::NotificationQueue>,
     alerts: AlertStore,
     pending: crate::notify::PendingWrites,
     metrics: Arc<metrics::Metrics>,
@@ -75,7 +77,7 @@ struct PipelineResources {
 }
 
 // During reload, submissions and their API snapshots use the validated
-// replacement. Only the active dispatcher may have deliveries in flight.
+// replacement. Only the active dispatcher may have publications in flight.
 struct Pipelines {
     active: Arc<Pipeline>,
     staged: Option<StagedPipeline>,
@@ -138,6 +140,7 @@ impl App {
         clock: Arc<dyn Clock>,
         external_url: Url,
         retention: Duration,
+        queue: Arc<dyn crate::queue::NotificationQueue>,
     ) -> Result<Self, ConfigError> {
         let started_at = clock.now();
         let metrics = Arc::new(metrics::Metrics::new());
@@ -148,6 +151,7 @@ impl App {
             metrics.reporter.clone(),
         ));
         let resources = Arc::new(PipelineResources {
+            queue,
             pending: Default::default(),
             alerts: AlertStore::new(),
             metrics,
@@ -203,7 +207,7 @@ impl App {
         &self.runtime.resources.metrics
     }
 
-    /// The active delivery pipeline until its in-flight work has drained.
+    /// The active publishing pipeline until its in-flight work has drained.
     pub async fn pipeline(&self) -> Arc<Pipeline> {
         self.runtime.pipelines.read().await.active.clone()
     }
@@ -376,14 +380,14 @@ impl PipelineResources {
             inhibitor,
         };
         let notifier = Notifier::build(
-            config.clone(),
+            self.queue.clone(),
             suppression.clone(),
             self.store.clone(),
             self.clock.clone(),
             self.external_url.clone(),
             self.retention,
             crate::notify::Runtime {
-                metrics: Some(self.metrics.deliveries.clone()),
+                metrics: self.metrics.publications.clone(),
                 pending: self.pending.clone(),
             },
         );
@@ -393,6 +397,7 @@ impl PipelineResources {
             config,
             suppression,
             dispatcher,
+            #[cfg(test)]
             notifier,
         })
     }
@@ -445,15 +450,8 @@ impl PipelineRuntime {
             current
         };
 
-        // No ingestion or publication lock is held over old HTTP attempts.
-        let deadlines = current
-            .dispatcher
-            .finish_drain(|receiver| {
-                replacement
-                    .notifier
-                    .has_new_targets(&current.notifier, receiver)
-            })
-            .await;
+        // No ingestion or publication lock is held over old queue publishes.
+        let deadlines = current.dispatcher.finish_drain().await;
         {
             let _generation = self.ingestion.exclusive().await;
             let mut pipelines = self.pipelines.write().await;

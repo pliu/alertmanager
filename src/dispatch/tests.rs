@@ -28,7 +28,6 @@ pub(super) fn at(s: i64) -> DateTime<Utc> {
 pub(super) fn route(wait: u64, interval: u64) -> RouteConfig {
     RouteConfig {
         options: crate::config::RouteOptions {
-            receiver: "test".into(),
             group_wait: seconds(wait),
             group_interval: seconds(interval),
             ..Default::default()
@@ -90,9 +89,7 @@ impl Flusher for ScriptedFlusher {
         match step {
             Some(Step::SuccessAfter(s)) => sleep(seconds(s)).await,
             Some(Step::Fail) => {
-                return Err(FlushError {
-                    failures: vec![("webhook[0]".into(), "failed".into())],
-                });
+                return Err(FlushError("failed".into()));
             }
             Some(Step::Hang) => pending::<()>().await,
             Some(Step::Panic) => panic!("test flusher panicked"),
@@ -541,18 +538,6 @@ async fn buffered_group_wait_starts_at_ingestion_and_elapsed_wait_fires_on_activ
     next.activate(&Deadlines::new());
     assert_eq!(flushes.recv().await.unwrap().now, at(6));
     next.stop(Duration::ZERO).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn queue_time_is_bounded_and_only_granted_once() {
-    let queue = QueueWait::default();
-    assert_eq!(queue.allowance(), Duration::ZERO);
-    queue.measure(sleep(seconds(2))).await;
-    queue.measure(sleep(seconds(8))).await;
-    assert_eq!(queue.allowance(), seconds(2));
-    let slow = QueueWait::default();
-    slow.measure(sleep(seconds(30))).await;
-    assert_eq!(slow.allowance(), seconds(10));
 }
 
 #[tokio::test]

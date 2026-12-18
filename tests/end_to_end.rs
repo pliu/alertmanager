@@ -31,9 +31,8 @@ async fn expect_delivery(
 ) -> Delivery {
     let delivery = server.next_delivery().await;
     let body = &delivery.body;
-    assert_eq!(delivery.path, format!("/{receiver}"));
-    assert_eq!(body["receiver"], format!("shared/{receiver}"));
-    assert_eq!(body["version"], "4");
+    assert_eq!(body["receivers"]["slack"], format!("shared/{receiver}"));
+    assert_eq!(body["version"], 1);
     assert_eq!(body["status"], status);
     assert_eq!(body["groupLabels"], json!({"alertname": "InstanceDown"}));
     let alerts = body["alerts"].as_array().unwrap();
@@ -111,12 +110,14 @@ async fn repeats_a_firing_notification_without_resubmission() {
         submitted.elapsed() >= repeat_interval,
         "notification repeated too soon"
     );
-    assert_eq!(repeat.path, first.path);
-    assert_eq!(repeat.body, first.body);
+    assert_ne!(repeat.body["id"], first.body["id"]);
+    for field in ["alerts", "receivers", "groupKey", "status"] {
+        assert_eq!(repeat.body[field], first.body[field]);
+    }
 }
 
 #[tokio::test]
-async fn silence_created_through_the_api_suppresses_webhooks_until_expired() {
+async fn silence_created_through_the_api_suppresses_publications_until_expired() {
     let mut server = start().await;
     let id = silence(&server).await;
     server.ingest(&[alert("muted")]).await;
@@ -217,7 +218,7 @@ async fn renaming_a_node_updates_groups_without_repeating_notifications() {
     let sent = expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
     server.write_team(
         "test",
-        "route: {name: root, routes: [{name: renamed, selector: 'true', receiver: shared/primary}]}",
+        "route: {name: root, routes: [{name: renamed, selector: 'true', receivers: {slack: shared/primary}}]}",
     );
     expect_status(server.post("/-/reload"), StatusCode::OK).await;
     let groups = expect_status(
@@ -235,15 +236,72 @@ async fn renaming_a_node_updates_groups_without_repeating_notifications() {
 }
 
 #[tokio::test]
-async fn valid_reload_sends_existing_alerts_to_the_new_receiver() {
+async fn queue_events_use_only_receivers_from_the_matching_node() {
+    let mut server = Harness::new().await;
+    server.write_config("teams_dir: teams\nroute: {name: fallback, group_wait: 0s, group_by: [instance], receivers: {audit: general}}");
+    server.write_team(
+        "ops",
+        r##"route:
+  name: root
+  routes:
+    - name: parent
+      selector: 'true'
+      receivers: {slack: "#parent", pagerduty: primary}
+      routes:
+        - name: child
+          selector: 'labels.instance == "child"'
+          receivers: {slack: "#child"}
+        - name: omitted
+          selector: 'labels.instance == "omitted"'
+        - name: empty
+          selector: 'labels.instance == "empty"'
+          receivers: {}
+"##,
+    );
+    server.start().await;
+    let mut expected = std::collections::BTreeMap::from([
+        (
+            "parent",
+            json!({"slack": "#parent", "pagerduty": "primary"}),
+        ),
+        ("child", json!({"slack": "#child"})),
+        ("omitted", json!({})),
+        ("empty", json!({})),
+    ]);
+    let alerts: Vec<_> = expected.keys().map(|name| alert(name)).collect();
+    server.ingest(&alerts).await;
+    while !expected.is_empty() {
+        let event = server.next_delivery().await.body;
+        let node = event["node"].as_str().unwrap();
+        assert_eq!(event["groupLabels"]["instance"], node);
+        assert_eq!(event["receivers"], expected.remove(node).unwrap());
+    }
+    server.expect_quiet().await;
+}
+
+#[tokio::test]
+async fn receiver_edits_apply_only_to_future_publications() {
     let mut server = start().await;
     server.ingest(&[alert("node-1")]).await;
     expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
 
     server.configure(REPLACEMENT, NO_REPEAT, "");
     expect_status(server.post("/-/reload"), StatusCode::OK).await;
-    expect_delivery(&mut server, REPLACEMENT, "firing", &["node-1"]).await;
     server.expect_quiet().await;
+    server.ingest(&[alert("node-2")]).await;
+    expect_delivery(&mut server, REPLACEMENT, "firing", &["node-1", "node-2"]).await;
+
+    // Changing destinations again must preserve the group's known firing set.
+    server.configure("final", NO_REPEAT, "");
+    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    let end = Utc::now();
+    server
+        .ingest(&[
+            resolved(alert("node-1"), end),
+            resolved(alert("node-2"), end),
+        ])
+        .await;
+    expect_delivery(&mut server, "final", "resolved", &["node-1", "node-2"]).await;
 }
 
 #[tokio::test]
@@ -252,16 +310,14 @@ async fn invalid_reload_keeps_the_original_receiver() {
     server.ingest(&[alert("node-1")]).await;
     expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
 
-    server.write_config(
-        "route: {name: fallback, receiver: missing}\nreceivers: [{name: replacement}]\n",
-    );
+    server.write_config("route: {name: fallback, receivers: {slack: []}}\n");
     let error = expect_status(server.post("/-/reload"), StatusCode::BAD_REQUEST)
         .await
         .text()
         .await
         .unwrap();
     assert!(
-        error.contains("route.receiver") && error.contains("undefined receiver"),
+        error.contains("route.receivers.slack") && error.contains("expected a string"),
         "{error}"
     );
 
@@ -308,56 +364,51 @@ async fn accepts_a_prometheus_v2_alert_payload() {
         alert["startsAt"],
         start.to_rfc3339_opts(SecondsFormat::Millis, true)
     );
-    assert_eq!(alert["endsAt"], "0001-01-01T00:00:00Z");
+    assert_eq!(
+        alert["endsAt"],
+        end.to_rfc3339_opts(SecondsFormat::Millis, true)
+    );
     assert_eq!(alert["generatorURL"], generator_url);
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn nested_routes_and_webhooks_deduplicate_after_restart() {
+async fn nested_routes_and_receivers_deduplicate_after_restart() {
     use alertmanager::store::{Record, StateStore, Store};
     use std::collections::BTreeSet;
     let mut server = Harness::new().await;
-    let base = server.webhook_url();
-    let yaml = include_str!("fixtures/alertmanager.yml").replace("https://example.invalid", base);
-    server.write_team(
-        "data",
-        &include_str!("fixtures/teams/data/alertmanager.yml")
-            .replace("https://example.invalid", base),
-    );
+    let yaml = include_str!("fixtures/alertmanager.yml");
+    server.write_team("data", include_str!("fixtures/teams/data/alertmanager.yml"));
     let primary =
         r#"team/data/{}/{labels.team == "db"}/{labels.severity == "critical"}:{alertname="Down"}"#;
     let audit = r#"team/data/{}/{labels.team == "db"}#2:{alertname="Down"}"#;
     let expected = [
-        ("/one", "data/primary", primary),
-        ("/two", "data/primary", primary),
-        ("/audit", "data/audit", audit),
-        (
-            "/fallback",
-            "shared/fallback",
-            r#"shared/{}:{alertname="Down"}"#,
-        ),
+        ("data/primary", primary),
+        ("data/audit", audit),
+        ("shared/fallback", r#"shared/{}:{alertname="Down"}"#),
     ];
-    server.write_config(&yaml);
+    server.write_config(yaml);
     let alerts = [
         json!({"labels":{"alertname":"Down","team":"db","severity":"critical"}}),
         json!({"labels":{"alertname":"Down","team":"other"}}),
     ];
     server.start().await;
     server.ingest(&alerts).await;
-    let mut pending =
-        BTreeSet::from(expected.map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())));
+    let mut pending = BTreeSet::from(expected.map(|(a, b)| (a.to_string(), b.to_string())));
     for _ in expected {
         let d = server.next_delivery().await;
         assert_eq!(d.body["alerts"].as_array().unwrap().len(), 1);
         assert_eq!(
             d.body["alerts"][0]["labels"]["team"],
-            if d.path == "/fallback" { "other" } else { "db" }
+            if d.body["receivers"]["slack"] == "shared/fallback" {
+                "other"
+            } else {
+                "db"
+            }
         );
         assert!(
             pending.remove(&(
-                d.path.clone(),
-                d.body["receiver"].as_str().unwrap().into(),
+                d.body["receivers"]["slack"].as_str().unwrap().into(),
                 d.body["groupKey"].as_str().unwrap().into()
             )),
             "{d:?}"
@@ -371,21 +422,15 @@ async fn nested_routes_and_webhooks_deduplicate_after_restart() {
             .snapshot()
             .into_iter()
             .filter_map(|record| match record {
-                Record::Notification(n) => {
-                    Some((n.key.group_key, n.key.receiver, n.key.integration))
-                }
+                Record::Notification(n) => Some(n.key.group_key),
                 _ => None,
             })
             .collect();
         assert_eq!(actual.len(), expected.len());
-        let mut recorded: Vec<_> = actual
-            .iter()
-            .map(|(key, name, _)| (key.as_str(), name.as_str()))
-            .collect();
-        let mut wanted = expected.map(|(_, name, key)| (key, name));
-        recorded.sort();
-        wanted.sort();
-        assert_eq!(recorded, wanted);
+        assert_eq!(
+            actual,
+            BTreeSet::from(expected.map(|(_, key)| key.to_string()))
+        );
     }
     server.start().await;
     server.ingest(&alerts).await;
@@ -394,9 +439,8 @@ async fn nested_routes_and_webhooks_deduplicate_after_restart() {
         .ingest(&[json!({"labels":{"alertname":"Down","team":"other","instance":"second"}})])
         .await;
     let fresh = server.next_delivery().await;
-    assert_eq!(fresh.path, "/fallback");
-    assert_eq!(fresh.body["receiver"], "shared/fallback");
-    assert_eq!(fresh.body["groupKey"], expected[3].2);
+    assert_eq!(fresh.body["receivers"]["slack"], "shared/fallback");
+    assert_eq!(fresh.body["groupKey"], expected[2].1);
     server.expect_quiet().await;
 }
 
@@ -404,7 +448,7 @@ async fn nested_routes_and_webhooks_deduplicate_after_restart() {
 async fn api_shows_team_ownership_for_shared_groups_and_one_fallback() {
     let mut server = Harness::new().await;
     server.write_config(
-        "teams_dir: teams\nroute: {name: fallback, receiver: other}\nreceivers: [{name: other},{name: log}]\ntime_intervals: [{name: work, time_intervals: [{}]}, {name: unused, time_intervals: [{}]}]",
+        "teams_dir: teams\nroute: {name: fallback, receivers: {audit: other}}\ntime_intervals: [{name: work, time_intervals: [{}]}, {name: unused, time_intervals: [{}]}]",
     );
     for team in ["payments", "ops"] {
         server.write_team(
@@ -412,10 +456,7 @@ async fn api_shows_team_ownership_for_shared_groups_and_one_fallback() {
             r#"
 route:
   name: root
-  routes: [{name: main, selector: 'labels.instance == "both"', receiver: shared/log, active_time_intervals: [work]}]
-receivers:
-  - name: local
-    webhook_configs: [{url: https://example.invalid/hidden-token}]
+  routes: [{name: main, selector: 'labels.instance == "both"', receivers: {slack: incidents}, active_time_intervals: [work]}]
 "#,
         );
     }
@@ -430,12 +471,12 @@ receivers:
     };
     assert_eq!(
         get("/api/v2/receivers").await,
-        json!([{"name":"ops/local"},{"name":"payments/local"},{"name":"shared/log"},{"name":"shared/other"}])
+        json!([{"name":"audit"},{"name":"slack"}])
     );
-    let matched = get("/api/v2/alerts?receiver=shared%2Flog").await;
+    let matched = get("/api/v2/alerts?receiver=slack").await;
     assert_eq!(matched.as_array().unwrap().len(), 1);
-    assert_eq!(matched[0]["receivers"], json!([{"name":"shared/log"}]));
-    let groups = get("/api/v2/alerts/groups?receiver=shared%2Flog").await;
+    assert_eq!(matched[0]["receivers"], json!([{"name":"slack"}]));
+    let groups = get("/api/v2/alerts/groups?receiver=slack").await;
     assert_eq!(groups.as_array().unwrap().len(), 2);
     assert_eq!(groups[0]["team"], "ops");
     assert_eq!(groups[1]["team"], "payments");
@@ -458,11 +499,11 @@ receivers:
         json!([])
     );
     assert_eq!(
-        get("/api/v2/alerts/groups?team=payments&receiver=shared%2Flog").await,
+        get("/api/v2/alerts/groups?team=payments&receiver=slack").await,
         json!([groups[1]])
     );
     assert_eq!(get("/api/v2/alerts/groups?team=unknown").await, json!([]));
-    let fallback = get("/api/v2/alerts/groups?receiver=shared%2Fother").await;
+    let fallback = get("/api/v2/alerts/groups?receiver=audit").await;
     assert_eq!(fallback.as_array().unwrap().len(), 1);
     assert!(fallback[0].get("team").is_none());
     assert_eq!(get("/api/v2/alerts/groups?team=shared").await, fallback);
@@ -476,24 +517,24 @@ receivers:
         json!(["ops", "payments"])
     );
     let yaml = status["config"]["original"].as_str().unwrap();
-    assert!(yaml.contains("payments/local") && yaml.contains("shared/log"));
-    assert!(!yaml.contains("hidden-token"));
+    assert!(yaml.contains("slack: incidents") && yaml.contains("audit: other"));
     let payments = get("/api/v2/status?team=payments").await;
     let yaml = payments["config"]["original"].as_str().unwrap();
-    assert!(!yaml.contains("hidden-token"));
     let selected: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
     assert_eq!(selected["teams"].as_mapping().unwrap().len(), 1);
     assert_eq!(selected["teams"]["payments"]["name"], "root");
     assert_eq!(selected["teams"]["payments"]["routes"][0]["name"], "main");
-    assert_eq!(selected["receivers"].as_sequence().unwrap().len(), 2);
-    assert_eq!(selected["receivers"][0]["name"], "payments/local");
-    assert_eq!(selected["receivers"][1]["name"], "shared/log");
+    assert_eq!(
+        selected["teams"]["payments"]["routes"][0]["receivers"]["slack"],
+        "incidents"
+    );
+    assert!(selected.get("receivers").is_none());
     assert_eq!(selected["time_intervals"].as_sequence().unwrap().len(), 1);
     assert_eq!(selected["time_intervals"][0]["name"], "work");
     let general = get("/api/v2/status?team=shared").await;
     let yaml = general["config"]["original"].as_str().unwrap();
-    assert!(yaml.contains("shared/other") && yaml.contains("shared/log"));
-    assert!(!yaml.contains("payments") && !yaml.contains("ops/local"));
+    assert!(yaml.contains("audit: other") && !yaml.contains("slack:"));
+    assert!(!yaml.contains("payments") && !yaml.contains("local"));
     expect_status(
         server.get("/api/v2/status?team=missing"),
         StatusCode::NOT_FOUND,
@@ -511,12 +552,10 @@ receivers:
 #[tokio::test]
 async fn reload_publishes_only_usable_edits_and_reports_active_versions() {
     let mut server = Harness::new().await;
-    server.write_config(
-        "teams_dir: teams\nroute: {name: fallback, receiver: fallback}\nreceivers: [{name: fallback}]",
-    );
+    server.write_config("teams_dir: teams\nroute: {name: fallback, receivers: {slack: fallback}}");
     let local = |name: &str| {
         format!(
-            "route: {{name: root, routes: [{{name: main, selector: 'true', receiver: {name}}}]}}\nreceivers: [{{name: {name}}}]"
+            "route: {{name: root, routes: [{{name: main, selector: 'true', receivers: {{slack: {name}}}}}]}}"
         )
     };
     server.write_team("ops", &local("old"));
@@ -565,7 +604,7 @@ async fn reload_publishes_only_usable_edits_and_reports_active_versions() {
     let partial = status().await;
     assert_eq!(partial["teams"], report);
     let yaml = partial["original"].as_str().unwrap();
-    assert!(yaml.contains("ops/new") && yaml.contains("payments/old"));
+    assert!(yaml.contains("slack: new") && yaml.contains("slack: old"));
     assert!(!partial.to_string().contains("broken-secret"));
     assert_eq!(metrics().await, (0.0, timestamp));
     expect_status(server.post("/-/reload"), StatusCode::BAD_REQUEST).await;
@@ -591,7 +630,7 @@ async fn adding_and_removing_a_team_keeps_sibling_history() {
     expect_delivery(&mut server, PRIMARY, "firing", &["first"]).await;
     server.write_team(
         "new",
-        "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/primary}]}",
+        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: shared/primary}}]}",
     );
     expect_status(server.post("/-/reload"), StatusCode::OK).await;
     let added = expect_delivery(&mut server, PRIMARY, "firing", &["first"]).await;
@@ -623,8 +662,8 @@ async fn example_team_routing_lifecycle() {
     async fn check_calls(server: &mut Harness, name: &str, state: &str, platform: &str) {
         let mut paths = BTreeSet::from(
             [
-                ("payments", "/payments"),
-                ("payments", "/incidents"),
+                ("payments", "#payments-on-call"),
+                ("payments", "#incidents"),
                 ("platform", platform),
             ]
             .map(|(owner, path)| (owner.to_string(), path.to_string())),
@@ -642,7 +681,13 @@ async fn example_team_routing_lifecycle() {
                 .next()
                 .unwrap();
             assert!(
-                paths.remove(&(owner.to_owned(), delivery.path.clone())),
+                paths.remove(&(
+                    owner.to_owned(),
+                    delivery.body["receivers"]["slack"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                )),
                 "{delivery:?}"
             );
             assert!(keys.insert(key.to_owned()));
@@ -655,18 +700,12 @@ async fn example_team_routing_lifecycle() {
     assert!(general.contains("group_wait: 30s") && general.contains("group_interval: 5m"));
     assert!(payments.contains("group_wait: 5s"));
     let general = general
-        .replace("http://127.0.0.1:5001", server.webhook_url())
         .replace("group_wait: 30s", "group_wait: 100ms")
         .replace("group_interval: 5m", "group_interval: 200ms");
     let payments = payments.replace("group_wait: 5s", "group_wait: 100ms");
     let platform = include_str!("../examples/teams/platform/alertmanager.yml");
     server.write_config(&general);
     server.write_team("payments", &payments);
-    server.write_team_file(
-        "payments",
-        "on-call.url",
-        &format!("{}/payments", server.webhook_url()),
-    );
     server.write_team("platform", platform);
     server.start().await;
     let checkout = |name: &str| {
@@ -676,18 +715,14 @@ async fn example_team_routing_lifecycle() {
     };
     let mut first = checkout("First");
     server.ingest(std::slice::from_ref(&first)).await;
-    check_calls(&mut server, "First", "firing", "/incidents").await;
+    check_calls(&mut server, "First", "firing", "#incidents").await;
     first["endsAt"] = json!(Utc::now().to_rfc3339());
     server.ingest(&[first]).await;
-    check_calls(&mut server, "First", "resolved", "/incidents").await;
+    check_calls(&mut server, "First", "resolved", "#incidents").await;
 
     server.write_team("payments", "route: [");
-    let edited = platform.replace("shared/incident-log", "new-log");
-    let replacement = format!(
-        "{edited}\nreceivers:\n  - name: new-log\n    webhook_configs: [{{url: {}/platform}}]\n",
-        server.webhook_url()
-    );
-    server.write_team("platform", &replacement);
+    let edited = platform.replace("#incidents", "new-log");
+    server.write_team("platform", &edited);
     let partial = expect_status(server.post("/-/reload"), StatusCode::OK)
         .await
         .json::<Value>()
@@ -698,7 +733,7 @@ async fn example_team_routing_lifecycle() {
     assert!(!partial["errors"].as_array().unwrap().is_empty());
     let mut fresh = checkout("Fresh");
     server.ingest(std::slice::from_ref(&fresh)).await;
-    check_calls(&mut server, "Fresh", "firing", "/platform").await;
+    check_calls(&mut server, "Fresh", "firing", "new-log").await;
     server.write_team("payments", &payments);
     let repaired = expect_status(server.post("/-/reload"), StatusCode::OK).await;
     assert!(repaired.bytes().await.unwrap().is_empty());
@@ -709,7 +744,7 @@ async fn example_team_routing_lifecycle() {
     server.expect_quiet().await;
     fresh["endsAt"] = json!(Utc::now().to_rfc3339());
     server.ingest(&[fresh]).await;
-    check_calls(&mut server, "Fresh", "resolved", "/platform").await;
+    check_calls(&mut server, "Fresh", "resolved", "new-log").await;
 }
 
 #[tokio::test]
@@ -738,7 +773,7 @@ async fn restart_preserves_staggered_resolutions() {
 async fn changing_continue_preserves_an_owed_sibling_resolution() {
     let mut s = Harness::new().await;
     s.configure(PRIMARY, NO_REPEAT, "");
-    let team = "route:\n  name: root\n  routes:\n    - {name: fast, selector: 'true', receiver: shared/primary, continue: true}\n    - {name: slow, selector: 'true', receiver: shared/primary, group_interval: 1500ms}";
+    let team = "route:\n  name: root\n  routes:\n    - {name: fast, selector: 'true', receivers: {slack: shared/primary}, continue: true}\n    - {name: slow, selector: 'true', receivers: {slack: shared/primary}, group_interval: 1500ms}";
     s.write_team("test", team);
     s.start().await;
     let a = alert("a");
@@ -761,15 +796,16 @@ async fn changing_continue_preserves_an_owed_sibling_resolution() {
 #[tokio::test]
 async fn repaired_team_uses_its_new_directory_during_partial_reload() {
     let mut s = Harness::new().await;
-    let general = "teams_dir: teams\nroute: {name: fallback, receiver: default, group_wait: 0s}\nreceivers: [{name: default}]";
-    let team = "route: {name: root, routes: [{name: main, selector: 'true', receiver: local}]}\nreceivers: [{name: local, webhook_configs: [{url_file: local.url}]}]";
+    let general =
+        "teams_dir: teams\nroute: {name: fallback, receivers: {slack: default}, group_wait: 0s}";
+    let team =
+        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: local}}]}";
     s.write_config(general);
     s.write_team("first", team);
-    s.write_team_file("first", "local.url", &format!("{}/old", s.webhook_url()));
     for id in ["second", "third"] {
         s.write_team(
             id,
-            "route: {name: root, routes: [{name: main, selector: 'false', receiver: shared/default}]}",
+            "route: {name: root, routes: [{name: main, selector: 'false', receivers: {slack: shared/default}}]}",
         );
     }
     s.start().await;
@@ -779,7 +815,7 @@ async fn repaired_team_uses_its_new_directory_during_partial_reload() {
         std::fs::write(
             new.join(id).join("alertmanager.yml"),
             if id == "third" {
-                "route: {name: root, routes: [{name: main, selector: 'false', receiver: shared/default}]}"
+                "route: {name: root, routes: [{name: main, selector: 'false', receivers: {slack: shared/default}}]}"
             } else {
                 "route: ["
             },
@@ -788,10 +824,9 @@ async fn repaired_team_uses_its_new_directory_during_partial_reload() {
     }
     s.write_config(&general.replace(": teams", ": new"));
     expect_status(s.post("/-/reload"), StatusCode::OK).await;
-    std::fs::write(new.join("first/alertmanager.yml"), team).unwrap();
     std::fs::write(
-        new.join("first/local.url"),
-        format!("{}/new", s.webhook_url()),
+        new.join("first/alertmanager.yml"),
+        team.replace("name: main", "name: repaired"),
     )
     .unwrap();
     let report = expect_status(s.post("/-/reload"), StatusCode::OK)
@@ -801,7 +836,10 @@ async fn repaired_team_uses_its_new_directory_during_partial_reload() {
         .unwrap();
     assert_eq!(report["retained"], json!(["second"]));
     s.ingest(&[alert("x")]).await;
-    assert_eq!(s.next_delivery().await.path, "/new");
+    let event = s.next_delivery().await.body;
+    assert_eq!(event["receivers"]["slack"], "local");
+    assert_eq!(event["node"], "repaired");
+    assert_eq!(event["team"], "first");
 }
 #[tokio::test]
 async fn restart_preserves_batched_resolutions() {
@@ -818,15 +856,20 @@ async fn restart_preserves_batched_resolutions() {
 }
 
 #[tokio::test]
-async fn equivalent_url_file_paths_share_notification_history() {
+async fn equivalent_team_directory_paths_preserve_notification_history() {
     let mut server = Harness::new().await;
-    let general = "teams_dir: teams\nroute: {name: fallback, receiver: fallback, group_wait: 50ms, group_interval: 200ms}\nreceivers: [{name: fallback}]";
+    let general = "teams_dir: teams\nroute: {name: fallback, receivers: {slack: fallback}, group_wait: 50ms, group_interval: 200ms}";
     server.write_config(general);
-    server.write_team("ops","route: {name: root, routes: [{name: main, selector: 'true', receiver: local}]}\nreceivers: [{name: local, webhook_configs: [{url_file: url}]}]");
-    server.write_team_file("ops", "url", &format!("{}/ops", server.webhook_url()));
+    server.write_team(
+        "ops",
+        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: local}}]}",
+    );
     server.start().await;
     server.ingest(&[alert("x")]).await;
-    assert_eq!(server.next_delivery().await.path, "/ops");
+    assert_eq!(
+        server.next_delivery().await.body["receivers"]["slack"],
+        "local"
+    );
     server.expect_quiet().await;
     server.write_config(&general.replace(": teams", ": ./teams"));
     expect_status(server.post("/-/reload"), StatusCode::OK).await;

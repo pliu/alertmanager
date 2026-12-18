@@ -3,4 +3,4 @@ route:
   routes:
     - name: critical
       selector: 'labels.severity == "critical"'
-      receiver: shared/incident-log
+      receivers: {slack: "#incidents"}

@@ -8,7 +8,7 @@ pub(super) enum Shape {
     Map(&'static [(&'static str, Shape)]),
     List(&'static Shape),
     Route,
-    Receiver,
+    ReceiverMap,
     InhibitRule,
     Text,
     Duration,
@@ -20,8 +20,7 @@ pub(super) enum Shape {
 use Shape::*;
 
 const ROUTING: (&str, Shape) = ("route", Route);
-const RECEIVERS: (&str, Shape) = ("receivers", List(&Receiver));
-pub(super) const TEAM: Shape = Map(&[ROUTING, RECEIVERS]);
+pub(super) const TEAM: Shape = Map(&[ROUTING]);
 pub(super) const GENERAL: Shape = Map(&[
     ("teams_dir", Text),
     (
@@ -30,11 +29,9 @@ pub(super) const GENERAL: Shape = Map(&[
             ("resolve_timeout", Duration),
             ("max_groups", Unsigned),
             ("max_reload_buffer_alerts", Unsigned),
-            ("max_concurrent_webhooks", Unsigned),
         ]),
     ),
     ROUTING,
-    RECEIVERS,
     ("inhibit_rules", List(&InhibitRule)),
     ("time_intervals", List(&INTERVAL)),
 ]);
@@ -42,7 +39,7 @@ const ROUTE_FIELDS: &[(&str, Shape)] = &[
     ("name", Text),
     ("selector", Text),
     ("continue", Bool),
-    ("receiver", Text),
+    ("receivers", ReceiverMap),
     ("group_by", List(&Text)),
     ("group_wait", Duration),
     ("group_interval", Duration),
@@ -51,41 +48,6 @@ const ROUTE_FIELDS: &[(&str, Shape)] = &[
     ("active_time_intervals", List(&Text)),
     ("routes", List(&Route)),
 ];
-const RECEIVER_FIELDS: &[(&str, Shape)] = &[("name", Text), ("webhook_configs", List(&WEBHOOK))];
-const WEBHOOK: Shape = Map(&[
-    ("url", Text),
-    ("url_file", Text),
-    ("send_resolved", Bool),
-    ("timeout", Duration),
-    ("http_config", HTTP),
-]);
-const HTTP: Shape = Map(&[
-    (
-        "authorization",
-        Map(&[
-            ("type", Text),
-            ("credentials", Text),
-            ("credentials_file", Text),
-        ]),
-    ),
-    (
-        "basic_auth",
-        Map(&[
-            ("username", Text),
-            ("password", Text),
-            ("password_file", Text),
-        ]),
-    ),
-    (
-        "tls_config",
-        Map(&[
-            ("ca_file", Text),
-            ("cert_file", Text),
-            ("key_file", Text),
-            ("insecure_skip_verify", Bool),
-        ]),
-    ),
-]);
 const INHIBIT_RULE_FIELDS: &[(&str, Shape)] = &[("name", Text), ("selector", Text)];
 const TIME_RANGE: Shape = Map(&[("start_time", Text), ("end_time", Text)]);
 const INTERVAL: Shape = Map(&[("name", Text), ("time_intervals", List(&ENTRY))]);
@@ -103,7 +65,6 @@ impl Shape {
         match self {
             Map(fields) => fields,
             Route => ROUTE_FIELDS,
-            Receiver => RECEIVER_FIELDS,
             InhibitRule => INHIBIT_RULE_FIELDS,
             _ => &[],
         }
@@ -209,7 +170,22 @@ fn check_value(node: &Node<'_>, shape: Shape, problems: &mut Vec<Problem>) -> bo
     };
     let mut valid = true;
     match shape {
-        Map(_) | Route | Receiver | InhibitRule => {
+        ReceiverMap => {
+            let Some(map) = node.value.as_mapping() else {
+                return invalid(problems, "a mapping of strings to strings");
+            };
+            for (key, value) in map {
+                let Some(key) = key.as_str().filter(|name| !name.trim().is_empty()) else {
+                    valid = invalid(problems, "nonempty string receiver keys");
+                    continue;
+                };
+                if !value.is_string() {
+                    problems.push(Problem::new(node.field(key), "expected a string"));
+                    valid = false;
+                }
+            }
+        }
+        Map(_) | Route | InhibitRule => {
             let Some(map) = node.value.as_mapping() else {
                 return invalid(problems, "a mapping");
             };
@@ -278,7 +254,7 @@ fn unknown_field(shape: Shape, root: bool, key: &str) -> &'static str {
     {
         return "legacy matchers are unsupported. Use a CEL selector such as source.labels.team == target.labels.team";
     }
-    if (root && key == "templates") || (matches!(shape, Receiver) && key.ends_with("_configs")) {
+    if root && key == "templates" {
         return "not supported";
     }
     "unknown key"

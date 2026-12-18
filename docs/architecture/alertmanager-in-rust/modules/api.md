@@ -22,7 +22,7 @@ pub fn router(app: Arc<App>) -> axum::Router;
 | `POST /api/v2/silences` | Create or change a silence | 200, `{"silenceID": "..."}` |
 | `GET /api/v2/silence/{id}` | Get a silence | 200, silence |
 | `DELETE /api/v2/silence/{id}` | End a silence | 200, empty |
-| `GET /api/v2/receivers` | List receivers | 200, `[{"name": "..."}]` |
+| `GET /api/v2/receivers` | List distinct receiver map keys across group-producing nodes | 200, `[{"name": "..."}]` |
 | `GET /api/v2/teams` | List active team IDs in sorted order, including retained teams | 200, array of strings |
 | `GET /api/v2/routes` | List qualified names of nodes that can deliver groups, including idle nodes | 200, e.g. `["shared/fallback", "payments/checkout"]` |
 | `GET /api/v2/status` | Version, start time and configuration | 200, status |
@@ -83,7 +83,7 @@ For example, with the bundled configuration this alert reaches the general fallb
         "node": "fallback",
         "groupKey": "shared/{}:{alertname=\"InstanceDown\", cluster=\"east\"}",
         "labels": {"alertname":"InstanceDown","cluster":"east"},
-        "receiver": {"name":"shared/unmatched"}
+        "receivers": {"slack":"#triage"}
       }
     ],
     "selectorErrors": []
@@ -92,10 +92,10 @@ For example, with the bundled configuration this alert reaches the general fallb
 ```
 
 - `fingerprint` identifies the complete normalized label set. Each group's `labels` contains just the effective grouping labels. Equal `groupKey` values identify the same route and group across alerts. The key is opaque to clients.
-- `groups` lists direct matches in team and tree traversal order. A team match includes `team`. Only the single fallback omits it. Multiple nodes can produce distinct groups for the same receiver. A predicted group can be new or already exist.
+- `groups` lists direct matches in team and tree traversal order. A team match includes `team`. Only the single fallback omits it. Each match carries its own `receivers` map, which defaults to `{}`. Multiple nodes can produce distinct groups with identical maps. A predicted group can be new or already exist.
 - A runtime selector error counts as a failed match. The response still returns HTTP 200 and includes an entry with `team`, `node` and `message` in `selectorErrors` for each failing selector visited. Skipped siblings do not run. Dry runs leave production selector counters and diagnostic rate limits untouched.
 - The [offline CLI](cli.md#configuration) returns this same array format for one label set with `--output json`. All entries in an HTTP request share one reference time and one snapshot of the incoming pipeline. During reload drain that is the validated replacement, including retained teams. A later submission can see a different configuration.
-- This operation evaluates routing only. It bypasses the live cache, admission limits, publication, suppression, timers, deduplication and receivers. Even an already ended alert gets a routing prediction. A match makes no promise of delivery.
+- This operation evaluates routing only. It bypasses the live cache, admission limits, publication, suppression, timers, deduplication and downstream delivery. Even an already ended alert gets a routing prediction. A match makes no promise of delivery.
 
 ### Returned alerts and groups
 
@@ -110,27 +110,27 @@ The server and CLI share the alert and silence types in `api::model`.
   "updatedAt": "2026-01-01T10:00:05.000Z",
   "generatorURL": "http://prometheus.internal/graph",
   "fingerprint": "a1b2c3d4e5f60718",
-  "receivers": [{ "name": "data/db" }],
+  "receivers": [{ "name": "slack" }],
   "status": { "state": "active", "silencedBy": [], "inhibitedBy": [], "mutedBy": [] }
 }
 ```
 
 `state` is `suppressed` if any of the three lists is not empty, otherwise `active`. `mutedBy` has names of time intervals. It is filled only in groups, because it depends on the route.
 
-Clients can track group expansion across refreshes using `groupKey`. A group is `{"groupKey": "...", "team": "data", "node": "database", "labels": {...}, "receiver": {"name": "data/db"}, "routeLabels": {}, "alerts": [...]}`. Fallback omits `team`. Alert receiver lists contain each qualified name once even if several teams use it. Groups are ordered by labels, then receiver, then group key. Alerts are ordered by fingerprint.
+Clients can track group expansion across refreshes using `groupKey`. A group is `{"groupKey": "...", "team": "data", "node": "database", "labels": {...}, "receivers": {"slack": "#database"}, "routeLabels": {}, "alerts": [...]}`. Fallback omits `team`. Each alert lists the distinct receiver map keys across all its matching nodes. Each group reports only its own node’s map. Groups are ordered by labels, then group key. Alerts are ordered by fingerprint.
 
 | Parameter | For | Meaning |
 |---|---|---|
 | `filter` | alerts, groups | CEL selector; repeated ones must all match |
 | `node` | groups | Exact node name or qualified `team/name`. Omit or leave empty for all nodes |
 | `team` | groups, routes, status | Exact routing team ID, `shared` for general fallback, omitted or empty for all teams. Repeating `team` returns HTTP 400 with the JSON string `"team: expected a single value"` |
-| `receiver` | alerts, groups | Regular expression for the whole receiver name |
+| `receiver` | alerts, groups | Regular expression for a whole receiver map key, such as `slack` |
 | `active`, `silenced`, `inhibited` | alerts, groups | `false` leaves out alerts in that condition; default `true` |
 | `muted` | groups | `false` leaves out groups whose alerts are all suppressed; default `true` |
 
-For `/alerts/groups`, `team` and `node` must both match when supplied. A bare name matches across teams. A qualified name such as `payments/checkout` selects one node, excluding descendants even if they inherit its receiver. The fallback uses `shared/<name>`. Team roots only provide defaults, so `/routes` omits them.
+For `/alerts/groups`, `team` and `node` must both match when supplied. A bare name matches across teams. A qualified name such as `payments/checkout` selects one node, excluding descendants. The fallback uses `shared/<name>`. Team roots only provide defaults, so `/routes` omits them.
 
-For `/alerts`, the `receiver` filter keeps an alert if any of its receivers matches. A group query evaluates label filters, silences and inhibition once per fingerprint. Each route then applies its own time windows before the status filters. Groups without remaining alerts are omitted.
+For `/alerts`, the `receiver` filter keeps an alert if any matching node has a key that matches the expression. For `/alerts/groups` the filter checks keys on the group’s own node. Groups with empty maps remain visible when the filter is absent. A group query evaluates label filters, silences and inhibition once per fingerprint. Each route then applies its own time windows before the status filters. Groups without remaining alerts are omitted.
 
 ### Silences
 
@@ -166,7 +166,7 @@ A returned silence has the same fields plus `updatedAt` and `"status": {"state":
 
 `uptime` is the start time, as in the original. `original` is the effective configuration with secrets redacted. This combined view cannot be loaded as an input file.
 
-`GET /status?team=payments` limits `config.original` to that team's effective route tree, its receivers and the shared receivers and time intervals referenced by the tree. `team=shared` returns the general configuration and all shared receivers. The reload report remains global. `config.teams` describes the configuration in use, including any retained, skipped or removed teams. If a later reload failed, `config.rejectedReloadErrors` contains that attempt’s diagnostics. These supersede `config.teams.errors` when displaying current failures and disappear after an accepted reload. An unknown team has no groups and returns HTTP 404 on the status endpoint. These filters do not restrict access to other teams.
+`GET /status?team=payments` limits `config.original` to that team's effective route tree, including the node maps and referenced time intervals. `team=shared` returns the general configuration including the fallback map. The reload report remains global. `config.teams` describes the configuration in use, including any retained, skipped or removed teams. If a later reload failed, `config.rejectedReloadErrors` contains that attempt’s diagnostics. These supersede `config.teams.errors` when displaying current failures and disappear after an accepted reload. An unknown team has no groups and returns HTTP 404 on the status endpoint. These filters do not restrict access to other teams.
 
 ## Interactions
 

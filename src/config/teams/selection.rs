@@ -1,4 +1,4 @@
-use super::{Config, ConfigError, ReloadReport, at, compile_team, rebind, unused, yaml};
+use super::{Config, ConfigError, ReloadReport, at, compile_team, rebind, yaml};
 use crate::config::{
     Problem, compile_general,
     source::{Discovery, Source, discover},
@@ -20,7 +20,7 @@ fn select(path: &Path, previous: Option<&Config>) -> Result<Config, ConfigError>
     let base = source.base().to_owned();
     let general = source.yaml?;
     let value = yaml::GENERAL.read(&general).map_err(|e| at(path, e))?;
-    let mut config = compile_general(&value, &base).map_err(|e| at(path, e))?;
+    let mut config = compile_general(&value).map_err(|e| at(path, e))?;
     let scan = discover(&base, &config.teams_dir).map_err(|e| at(path, e))?;
     let problems = select_teams(&mut config, scan, previous)?;
     config.version = candidate_version(&config, &general);
@@ -32,7 +32,6 @@ fn select(path: &Path, previous: Option<&Config>) -> Result<Config, ConfigError>
         return Err(ConfigError { problems });
     }
     config.report.errors = problems.iter().map(ToString::to_string).collect();
-    unused(&mut config);
     Ok(config)
 }
 
@@ -63,7 +62,7 @@ fn select_teams(
     let mut fatal = !config.report.removed.is_empty() && !problems.is_empty();
     for (id, source) in sources {
         let result = source.yaml.and_then(|yaml| {
-            compile_team(&id, &source.path, &yaml, config).map_err(|e| at(&source.path, e))
+            compile_team(&source.path, &yaml, config).map_err(|e| at(&source.path, e))
         });
         let (team, warnings) = match result {
             Ok(pair) => {
@@ -76,7 +75,7 @@ fn select_teams(
                     config.report.skipped.push(id);
                     continue;
                 };
-                match rebind(&id, old, config) {
+                match rebind(old, config) {
                     Ok(pair) => {
                         config.report.retained.push(id.clone());
                         pair
@@ -99,31 +98,16 @@ fn select_teams(
     if config.teams.is_empty() || fatal || (previous.is_none() && !problems.is_empty()) {
         return Err(ConfigError { problems });
     }
-    for team in config.teams.values() {
-        config.receivers.extend(team.receivers.clone());
-    }
     Ok(problems)
 }
 
 fn candidate_version(config: &Config, general: &str) -> [u8; 32] {
-    // Include startup-loaded TLS assets so rotating a certificate alone
-    // remains an applicable edit even with another team's broken YAML.
     let mut version = Sha256::new();
     version.update(Sha256::digest(general));
     for (id, team) in &config.teams {
         version.update(Sha256::digest(id.as_str()));
-        // Retained teams can still resolve files relative to their previous directory.
         version.update(Sha256::digest(team.path.as_os_str().as_encoded_bytes()));
         version.update(team.version);
-    }
-    for receiver in config.receivers.values() {
-        for hook in &receiver.webhooks {
-            let tls = &hook.http_config.tls_config;
-            version.update(tls.identity_digest);
-            for ca in &tls.ca_certificates {
-                version.update(Sha256::digest(ca.as_ref()));
-            }
-        }
     }
     version.finalize().into()
 }

@@ -49,24 +49,31 @@ impl Silence {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NotificationKey {
     pub group_key: String,
-    pub receiver: String,
-    pub integration: String,
+    // Keep the legacy disk key readable so old entries can expire normally.
+    receiver: String,
+    integration: String,
+}
+
+impl NotificationKey {
+    pub fn for_group(group_key: String) -> Self {
+        Self {
+            group_key,
+            receiver: String::new(),
+            integration: "queue/v1".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationEntry {
     pub key: NotificationKey,
-    /// SHA-256 of the URL that actually accepted the delivery. Older records
-    /// have no destination and are treated as unknown on the next firing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination: Option<[u8; 32]>,
-    /// Alerts that the receiver currently believes to be firing.
+    /// Firing alerts in the acknowledged notification history.
     pub firing: BTreeSet<Fingerprint>,
     /// Deadlines for unreplayed members of an incomplete group after restart.
     /// A subsequent delivery for another member must not extend these.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
-    /// Time of the last delivered notification.
+    /// Time of the last acknowledged publication.
     #[serde(with = "rfc3339_millis")]
     pub notified_at: DateTime<Utc>,
     #[serde(with = "rfc3339_millis")]

@@ -10,7 +10,7 @@ fn route_ids(routes: &[Arc<Route>]) -> Vec<&str> {
 }
 
 fn parse(general: &str, team: &str) -> Router {
-    let mut config = config::general_fixture(general, Path::new(".")).unwrap();
+    let mut config = config::general_fixture(general).unwrap();
     config::add_test_team(&mut config, team).unwrap();
     Router::from_config(&config)
 }
@@ -21,15 +21,14 @@ fn finds_deepest_matches_in_order_and_respects_continue_at_each_level() {
         r#"
 route:
   name: fallback
-  receiver: default
-receivers: [{name: default}]
+  receivers: {slack: default}
 "#,
         r#"route:
   name: root
   routes:
     - name: database
       selector: 'labels.team == "db"'
-      receiver: shared/default
+      receivers: {slack: shared/default}
       continue: true
       routes:
         - name: cluster-a
@@ -38,14 +37,14 @@ receivers: [{name: default}]
           selector: 'labels.cluster != ""'
     - name: starts-with-d
       selector: 'labels.team.startsWith("d")'
-      receiver: shared/default
+      receivers: {slack: shared/default}
       routes:
         - name: primary-cluster
           selector: 'labels.cluster == "a"'
           continue: true
     - name: ends-with-b
       selector: 'labels.team.endsWith("b")'
-      receiver: shared/default
+      receivers: {slack: shared/default}
 "#,
     );
 
@@ -72,15 +71,14 @@ fn numbers_duplicate_selectors_per_parent_and_preserves_configured_text() {
         r#"
 route:
   name: fallback
-  receiver: default
-receivers: [{name: default}]
+  receivers: {slack: default}
 "#,
         r#"route:
   name: root
   routes:
     - name: first
       selector: 'true'
-      receiver: shared/default
+      receivers: {slack: shared/default}
       continue: true
       routes:
         - name: child-one
@@ -90,18 +88,18 @@ receivers: [{name: default}]
           selector: 'true'
     - name: spaced
       selector: ' true '
-      receiver: shared/default
+      receivers: {slack: shared/default}
       continue: true
     - name: second
       selector: 'true'
-      receiver: shared/default
+      receivers: {slack: shared/default}
       continue: true
       routes:
         - name: nested
           selector: 'true'
     - name: third
       selector: 'true'
-      receiver: shared/default
+      receivers: {slack: shared/default}
 "#,
     );
 
@@ -123,18 +121,17 @@ fn reports_a_failing_selector_with_its_route_id_and_tries_later_siblings() {
         r#"
 route:
   name: fallback
-  receiver: default
-receivers: [{name: default}]
+  receivers: {slack: default}
 "#,
         r#"route:
   name: root
   routes:
     - name: high-port
       selector: 'int(labels.port) > 80'
-      receiver: shared/default
+      receivers: {slack: shared/default}
     - name: any-port
       selector: 'has(labels.port)'
-      receiver: shared/default
+      receivers: {slack: shared/default}
 "#,
     );
     let (log, _guard) = capture_logs();
@@ -155,12 +152,11 @@ fn uses_inherited_grouping_and_formats_the_design_keys() {
         r#"
 route:
   name: fallback
-  receiver: default
+  receivers: {slack: default}
   group_by: [cluster, missing, alertname]
   group_wait: 7s
   group_interval: 2m
   repeat_interval: 20m
-receivers: [{name: default}]
 time_intervals:
   - name: weekends
     time_intervals: [{weekdays: [saturday, sunday]}]
@@ -172,7 +168,7 @@ time_intervals:
   routes:
     - name: scheduled
       selector: 'labels.team == "db"'
-      receiver: shared/default
+      receivers: {slack: shared/default}
       mute_time_intervals: [weekends]
       active_time_intervals: [business-hours]
 "#,
@@ -181,7 +177,7 @@ time_intervals:
     let routes = router.find(&labels);
     let route = &routes[0];
     assert_eq!(route.id, r#"team/test/{}/{labels.team == "db"}"#);
-    assert_eq!(route.receiver, "shared/default");
+    assert_eq!(route.receivers["slack"], "shared/default");
     assert_eq!(route.group_wait, Duration::from_secs(7));
     assert_eq!(route.group_interval, Duration::from_secs(120));
     assert_eq!(route.repeat_interval, Duration::from_secs(1200));
@@ -221,16 +217,15 @@ fn groups_by_all_or_no_labels_and_quotes_values_as_json() {
         r#"
 route:
   name: fallback
-  receiver: default
+  receivers: {slack: default}
   group_by: ['...']
-receivers: [{name: default}]
 "#,
         r#"route:
   name: root
   routes:
     - name: ungrouped
       selector: 'has(labels.ungrouped)'
-      receiver: shared/default
+      receivers: {slack: shared/default}
       group_by: []
 "#,
     );
@@ -259,21 +254,20 @@ fn delimiters_in_labels_and_selector_comments_cannot_merge_groups() {
         r#"
 route:
   name: fallback
-  receiver: default
+  receivers: {slack: default}
   group_by: ['...']
-receivers: [{name: default}, {name: second}]
 "#,
         r#"route:
   name: root
   routes:
     - name: parent
       selector: 'true // parent'
-      receiver: shared/default
+      receivers: {slack: shared/default}
       continue: true
       routes: [{name: child, selector: 'true'}]
     - name: sibling
       selector: 'true // parent}/{true'
-      receiver: shared/second
+      receivers: {slack: shared/second}
 "#,
     );
     let first = labels(&[("a", "b"), ("c", "d")]);
@@ -315,12 +309,12 @@ fn nested_and_repeated_routes_have_distinct_group_keys() {
         assert_eq!(
             routes
                 .iter()
-                .map(|r| r.receiver.as_str())
+                .map(|r| r.receivers["slack"].as_str())
                 .collect::<Vec<_>>(),
             expected
         );
         let route = &routes[0];
-        assert_eq!(route.receiver, receiver);
+        assert_eq!(route.receivers["slack"], receiver);
         assert_eq!(
             route.group_key(&route.group_labels(&ls)),
             format!("{id}:{{alertname=\"Down\"}}")
@@ -384,21 +378,17 @@ fn every_team_gets_an_independent_tree_and_one_global_fallback() {
         (
             "checkout",
             "critical",
-            vec![
-                "payments/on-call",
-                "shared/incident-log",
-                "shared/incident-log",
-            ],
+            vec!["#payments-on-call", "#incidents", "#incidents"],
         ),
-        ("checkout", "warning", vec!["payments/on-call"]),
-        ("search", "critical", vec!["shared/incident-log"]),
-        ("search", "warning", vec!["shared/unmatched"]),
+        ("checkout", "warning", vec!["#payments-on-call"]),
+        ("search", "critical", vec!["#incidents"]),
+        ("search", "warning", vec!["#triage"]),
     ] {
         let routes = router.find(&labels(&[("service", service), ("severity", severity)]));
         assert_eq!(
             routes
                 .iter()
-                .map(|r| r.receiver.as_str())
+                .map(|r| r.receivers["slack"].as_str())
                 .collect::<Vec<_>>(),
             expected
         );
@@ -421,11 +411,11 @@ fn every_team_gets_an_independent_tree_and_one_global_fallback() {
     std::fs::rename(&renamed, &payments).unwrap();
     std::fs::write(
         tmp.path().join("teams/payments/alertmanager.yml"),
-        "route: {name: root, routes: [{name: main, selector: 'int(labels.port) > 80', receiver: shared/incident-log}]}",
+        "route: {name: root, routes: [{name: main, selector: 'int(labels.port) > 80', receivers: {slack: shared/incident-log}}]}",
     )
     .unwrap();
     std::fs::write(tmp.path().join("teams/platform/alertmanager.yml"),
-        "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/incident-log, mute_time_intervals: [all]}]}").unwrap();
+        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: shared/incident-log}, mute_time_intervals: [all]}]}").unwrap();
     let base = std::fs::read_to_string(&main).unwrap();
     std::fs::write(
         &main,
@@ -439,6 +429,6 @@ fn every_team_gets_an_independent_tree_and_one_global_fallback() {
             .contains("team/payments/{}/{int(labels.port) > 80}")
     );
     assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].receiver, "shared/incident-log");
+    assert_eq!(routes[0].receivers["slack"], "shared/incident-log");
     assert_eq!(routes[0].mute_time_intervals.len(), 1);
 }

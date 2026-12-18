@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::config;
 use crate::dispatch::{Flush, Flusher};
+use crate::queue::{Notification, NotificationQueue, PublishError};
 use crate::silences::SilenceInput;
 use crate::store::Store;
 use crate::time::Clock;
@@ -17,9 +18,7 @@ use crate::{pipeline::App, server};
 use axum::Router;
 use axum::body::to_bytes;
 use axum::http::{Method, StatusCode, header::CONTENT_TYPE};
-use axum::routing::post;
 use chrono::{DateTime, TimeDelta, Utc};
-use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
@@ -27,8 +26,8 @@ use common::{decode, empty_ok, now, request};
 
 const RETENTION: Duration = Duration::from_secs(3600);
 const DEADLINE: Duration = Duration::from_secs(5);
-const WEBHOOK: &str = r#"{integration="webhook",receiver="shared/test"}"#;
-const LATENCY_COUNT: &str = r#"notification_latency_seconds_count{integration="webhook"}"#;
+const QUEUE: &str = r#"{integration="queue",node="fallback",team="shared"}"#;
+const LATENCY_COUNT: &str = r#"notification_latency_seconds_count{integration="queue"}"#;
 
 #[derive(Default)]
 struct TestClock(AtomicI64);
@@ -77,8 +76,12 @@ impl Scrape {
 
     fn delivery_delta(&self, previous: &Self, failed: f64, attempts: f64) {
         for (series, expected) in [
-            (format!("notifications_total{WEBHOOK}"), 1.0),
-            (format!("notifications_failed_total{WEBHOOK}"), failed),
+            (format!("notifications_total{QUEUE}"), 1.0),
+            (format!("notifications_failed_total{QUEUE}"), failed),
+            (
+                format!("notifications_acknowledged_total{QUEUE}"),
+                1.0 - failed,
+            ),
             (LATENCY_COUNT.to_owned(), attempts),
         ] {
             assert_eq!(self.samples[&series] - previous.samples[&series], expected);
@@ -92,7 +95,12 @@ fn assert_initial_metrics(scrape: &Scrape) {
         env!("ALERTMANAGER_REVISION"),
         env!("CARGO_PKG_VERSION")
     );
-    let specs: [(&str, &str, &[&str]); 12] = [
+    let nodes = &[
+        QUEUE,
+        r#"{integration="queue",node="port",team="data"}"#,
+        r#"{integration="queue",node="scheduled",team="data"}"#,
+    ];
+    let specs: [(&str, &str, &[&str]); 13] = [
         (
             "alerts",
             "gauge",
@@ -114,8 +122,9 @@ fn assert_initial_metrics(scrape: &Scrape) {
             ],
         ),
         ("dispatcher_aggregation_groups", "gauge", &[""]),
-        ("notifications_total", "counter", &[WEBHOOK]),
-        ("notifications_failed_total", "counter", &[WEBHOOK]),
+        ("notifications_total", "counter", nodes),
+        ("notifications_failed_total", "counter", nodes),
+        ("notifications_acknowledged_total", "counter", nodes),
         ("notification_latency_seconds", "histogram", &[]),
         (
             "selector_errors_total",
@@ -159,7 +168,7 @@ fn assert_initial_metrics(scrape: &Scrape) {
         .iter()
         .filter_map(|(series, value)| {
             let bound = series
-                .strip_prefix(r#"notification_latency_seconds_bucket{integration="webhook",le=""#)?
+                .strip_prefix(r#"notification_latency_seconds_bucket{integration="queue",le=""#)?
                 .strip_suffix(r#""}"#)?;
             assert_eq!(*value, 0.0);
             Some(bound)
@@ -168,58 +177,49 @@ fn assert_initial_metrics(scrape: &Scrape) {
     assert!(buckets.contains(&"+Inf"));
     assert_eq!(scrape.samples[LATENCY_COUNT], 0.0);
     assert_eq!(
-        scrape.samples[r#"notification_latency_seconds_sum{integration="webhook"}"#],
+        scrape.samples[r#"notification_latency_seconds_sum{integration="queue"}"#],
         0.0
     );
 }
 
 #[tokio::test]
 async fn metrics_report_current_state_and_lifecycle_events() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let in_flight = Arc::new(Notify::new());
-    let webhook = {
-        let in_flight = in_flight.clone();
-        let attempts = attempts.clone();
-        Router::new().route(
-            "/",
-            post(move || async move {
-                match attempts.fetch_add(1, Ordering::Relaxed) {
-                    0 | 2 => StatusCode::NO_CONTENT,
-                    1 => StatusCode::SERVICE_UNAVAILABLE,
-                    3 => StatusCode::BAD_REQUEST,
-                    4 => {
-                        in_flight.notify_one();
-                        std::future::pending().await
-                    }
-                    attempt => panic!("unexpected attempt {attempt}"),
+    struct TestQueue {
+        attempts: AtomicUsize,
+        in_flight: Notify,
+    }
+    #[async_trait::async_trait]
+    impl NotificationQueue for TestQueue {
+        async fn publish(&self, _: Arc<Notification>) -> Result<(), PublishError> {
+            match self.attempts.fetch_add(1, Ordering::Relaxed) {
+                0 | 1 => Ok(()),
+                2 => Err(PublishError::Full),
+                3 => {
+                    self.in_flight.notify_one();
+                    std::future::pending().await
                 }
-            }),
-        )
-    };
-    let webhook = tokio::spawn(async move { axum::serve(listener, webhook).await.unwrap() });
-
-    let yaml = format!(
-        r#"
+                attempt => panic!("unexpected attempt {attempt}"),
+            }
+        }
+    }
+    let queue = Arc::new(TestQueue {
+        attempts: AtomicUsize::new(0),
+        in_flight: Notify::new(),
+    });
+    let yaml = r#"
 teams_dir: teams
-global: {{max_groups: 10}}
+global: {max_groups: 10}
 route:
   name: fallback
-  receiver: test
+  receivers: {}
   group_by: [alertname]
   group_wait: 1h
 inhibit_rules:
   - selector: 'source.labels.alertname == "source" && target.labels.alertname == "inhibited"'
 time_intervals:
   - name: always
-    time_intervals: [{{}}]
-receivers:
-  - name: test
-    webhook_configs:
-      - url: http://{address}/
-"#
-    );
+    time_intervals: [{}]
+"#;
     let dir = tempfile::tempdir().unwrap();
     let config_file = dir.path().join("alertmanager.yml");
     let team = dir.path().join("teams/data");
@@ -230,16 +230,16 @@ receivers:
   name: root
   routes:
     - name: port
-      receiver: shared/test
+      receivers: {}
       selector: 'has(labels.port) && int(labels.port) > 80'
     - name: scheduled
-      receiver: shared/test
+      receivers: {}
       selector: 'labels.alertname == "scheduled"'
       mute_time_intervals: [always]
 "#,
     )
     .unwrap();
-    fs::write(&config_file, &yaml).unwrap();
+    fs::write(&config_file, yaml).unwrap();
     let clock = Arc::new(TestClock::default());
     let external_url = "http://localhost:9093".parse::<url::Url>().unwrap();
     let app = Arc::new(
@@ -250,6 +250,7 @@ receivers:
             clock.clone(),
             external_url.clone(),
             RETENTION,
+            queue.clone(),
         )
         .unwrap(),
     );
@@ -341,11 +342,11 @@ receivers:
     for name in ["scheduled", "silenced", "inhibited"] {
         notifier.flush(flush(name)).await.unwrap();
     }
-    assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    assert_eq!(queue.attempts.load(Ordering::Relaxed), 0);
     let mut previous = ingested;
     for (name, failed, attempts) in [
         ("plain", 0.0, 1.0),
-        ("source", 0.0, 2.0),
+        ("source", 0.0, 1.0),
         ("failed", 1.0, 1.0),
     ] {
         let result = timeout(DEADLINE, notifier.flush(flush(name)))
@@ -366,7 +367,7 @@ receivers:
         timeout(DEADLINE, async {
             tokio::select! {
                 result = &mut delivery => panic!("delivery ended unexpectedly: {result:?}"),
-                _ = in_flight.notified() => {}
+                _ = queue.in_flight.notified() => {}
             }
         })
         .await
@@ -374,10 +375,10 @@ receivers:
     }
     let cancelled = Scrape::get(&router).await;
     cancelled.delivery_delta(&previous, 1.0, 1.0);
-    assert_eq!(attempts.load(Ordering::Relaxed), 5);
+    assert_eq!(queue.attempts.load(Ordering::Relaxed), 4);
 
     clock.0.store(10, Ordering::Relaxed);
-    fs::write(&config_file, "route: {name: fallback, receiver: missing}").unwrap();
+    fs::write(&config_file, "route: {name: fallback, receivers: {}}").unwrap();
     let reload = request(&router, Method::POST, "/-/reload", None, "").await;
     assert_eq!(reload.status(), StatusCode::BAD_REQUEST);
     let failed_reload = Scrape::get(&router).await;
@@ -403,7 +404,7 @@ receivers:
         );
     }
 
-    fs::write(&config_file, &yaml).unwrap();
+    fs::write(&config_file, yaml).unwrap();
     empty_ok(request(&router, Method::POST, "/-/reload", None, "").await).await;
     let successful_reload = Scrape::get(&router).await;
     assert_eq!(
@@ -423,15 +424,14 @@ receivers:
     for key in [success, timestamp] {
         assert_eq!(stopped.samples[key], successful_reload.samples[key]);
     }
-    webhook.abort();
 }
 
 #[tokio::test]
 async fn application_registries_do_not_share_alert_counters() {
     let build = || {
         common::app_and_router(
-            "route: {name: fallback, receiver: test}\nreceivers: [{name: test}]",
-            "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/test}]}",
+            "route: {name: fallback, receivers: {}}",
+            "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
             Arc::new(Store::in_memory()),
         )
     };
@@ -457,16 +457,20 @@ async fn application_registries_do_not_share_alert_counters() {
 async fn staged_multi_team_match_consumes_one_buffer_slot() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("alertmanager.yml");
-    fs::write(&path, "teams_dir: teams\nglobal: {max_reload_buffer_alerts: 1}\nroute: {name: fallback, receiver: local}\nreceivers: [{name: local}]\ninhibit_rules:\n- selector: 'int(source.labels.port) > 0 && target.labels.alertname == \"unused\"'").unwrap();
+    fs::write(&path, "teams_dir: teams\nglobal: {max_reload_buffer_alerts: 1}\nroute: {name: fallback, receivers: {}}\ninhibit_rules:\n- selector: 'int(source.labels.port) > 0 && target.labels.alertname == \"unused\"'").unwrap();
     for id in ["one", "two"] {
         let folder = dir.path().join("teams").join(id);
         fs::create_dir_all(&folder).unwrap();
         fs::write(
             folder.join("alertmanager.yml"),
-            "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/local}]}",
+            "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
         )
         .unwrap();
     }
+    let queue = Arc::new(alertmanager::queue::InMemoryQueue::new(
+        32.try_into().unwrap(),
+    ));
+    let _events = queue.subscribe();
     let app = Arc::new(
         App::new(
             path.clone(),
@@ -475,6 +479,7 @@ async fn staged_multi_team_match_consumes_one_buffer_slot() {
             Arc::new(TestClock::default()),
             "http://localhost".parse().unwrap(),
             RETENTION,
+            queue,
         )
         .unwrap(),
     );
@@ -525,8 +530,8 @@ async fn staged_multi_team_match_consumes_one_buffer_slot() {
 #[tokio::test]
 async fn concurrent_plans_publish_in_order_and_compete_for_the_last_group_slot() {
     let (app, router) = common::app_and_router(
-        "global: {max_groups: 1}\nroute: {name: fallback, receiver: test, group_by: [alertname], group_wait: 1h}\nreceivers: [{name: test}]",
-        "route: {name: root, routes: [{name: main, selector: 'int(labels.alertname) > 0', receiver: shared/test}]}",
+        "global: {max_groups: 1}\nroute: {name: fallback, receivers: {}, group_by: [alertname], group_wait: 1h}",
+        "route: {name: root, routes: [{name: main, selector: 'int(labels.alertname) > 0', receivers: {}}]}",
         Arc::new(Store::in_memory()),
     );
     let post = |name, version| {
@@ -584,8 +589,8 @@ async fn concurrent_plans_publish_in_order_and_compete_for_the_last_group_slot()
 #[tokio::test]
 async fn shutdown_rejects_a_planned_batch_before_publication() {
     let (app, router) = common::app_and_router(
-        "route: {name: fallback, receiver: test}\nreceivers: [{name: test}]",
-        "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/test}]}",
+        "route: {name: fallback, receivers: {}}",
+        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
         Arc::new(Store::in_memory()),
     );
     let gate = app.runtime.ingestion.pause_publication().await;
@@ -607,8 +612,8 @@ async fn shutdown_rejects_a_planned_batch_before_publication() {
 #[tokio::test(start_paused = true)]
 async fn queued_refresh_preserves_explicit_deadline() {
     let (app, router) = common::app_and_router(
-        "global: {resolve_timeout: 1s}\nroute: {name: fallback, receiver: test, group_wait: 1h}\nreceivers: [{name: test}]",
-        "route: {name: root, routes: [{name: main, selector: 'true', receiver: shared/test}]}",
+        "global: {resolve_timeout: 1s}\nroute: {name: fallback, receivers: {}, group_wait: 1h}",
+        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {}}]}",
         Arc::new(Store::in_memory()),
     );
     let post = |body| {

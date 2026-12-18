@@ -13,7 +13,7 @@ use crate::suppression::AlertState;
 
 const ALERT_STATES: [&str; 2] = [AlertState::Active.as_str(), AlertState::Suppressed.as_str()];
 const ALERT_STATUSES: [&str; 2] = ["firing", "resolved"];
-const WEBHOOK: &str = "webhook";
+const QUEUE: &str = "queue";
 
 pub(crate) struct Metrics {
     registry: prometheus::Registry,
@@ -25,7 +25,7 @@ pub(crate) struct Metrics {
     alerts_invalid: IntCounter,
     silences: IntGaugeVec,
     groups: IntGauge,
-    pub(crate) deliveries: DeliveryMetrics,
+    pub(crate) publications: PublishMetrics,
     pub(crate) reporter: crate::diagnostics::Reporter,
     reload_successful: IntGauge,
     reload_timestamp: Gauge,
@@ -67,46 +67,37 @@ impl Metrics {
             registry
         )
         .unwrap();
-        let lookup_errors = register_int_counter_vec_with_registry!(
-            "alertmanager_webhook_url_lookup_errors_total",
-            "Number of failed webhook URL lookups, including transient retries.",
-            &["receiver"],
-            registry
-        )
-        .unwrap();
         let notifications = register_int_counter_vec_with_registry!(
             "alertmanager_notifications_total",
-            "Number of notification deliveries started.",
-            &["integration", "receiver"],
+            "Number of queue publications started.",
+            &["integration", "team", "node"],
             registry
         )
         .unwrap();
         let notifications_failed = register_int_counter_vec_with_registry!(
             "alertmanager_notifications_failed_total",
-            "Number of notification deliveries that failed or were cancelled.",
-            &["integration", "receiver"],
+            "Number of queue publications that failed or were cancelled.",
+            &["integration", "team", "node"],
             registry
         )
         .unwrap();
-        let queue = register_histogram_vec_with_registry!(
-            HistogramOpts::new(
-                "alertmanager_notification_queue_seconds",
-                "Time waiting for a webhook attempt permit, including cancelled waits."
-            ),
-            &["receiver"],
+        let acknowledged = register_int_counter_vec_with_registry!(
+            "alertmanager_notifications_acknowledged_total",
+            "Number of notifications accepted by the queue.",
+            &["integration", "team", "node"],
             registry
         )
         .unwrap();
         let notification_latency = register_histogram_vec_with_registry!(
             HistogramOpts::new(
                 "alertmanager_notification_latency_seconds",
-                "Duration of an individual HTTP notification attempt."
+                "Duration of a queue publish attempt."
             ),
             &["integration"],
             registry
         )
         .unwrap()
-        .with_label_values(&[WEBHOOK]);
+        .with_label_values(&[QUEUE]);
         let selector_errors = register_int_counter_vec_with_registry!(
             "alertmanager_selector_errors_total",
             "Number of runtime selector errors by kind.",
@@ -157,12 +148,11 @@ impl Metrics {
             alerts_invalid,
             silences,
             groups,
-            deliveries: DeliveryMetrics {
+            publications: PublishMetrics {
                 notifications,
                 notifications_failed,
-                lookup_errors,
+                acknowledged,
                 notification_latency,
-                queue,
             },
             reporter: crate::diagnostics::Reporter::new(selector_errors),
             registry,
@@ -182,17 +172,15 @@ impl Metrics {
 
     pub(crate) fn config_loaded(&self, config: &Config, now: DateTime<Utc>) {
         let _snapshot = self.snapshot.lock().unwrap();
-        for (name, receiver) in &config.receivers {
-            if !receiver.webhooks.is_empty() {
-                self.deliveries
-                    .notifications
-                    .with_label_values(&[WEBHOOK, name]);
-                self.deliveries
-                    .notifications_failed
-                    .with_label_values(&[WEBHOOK, name]);
-            }
-        }
-        // A partial activation has new receivers, but preserves the last clean timestamp.
+        config.visit_routes(&crate::config::TeamFilter::All, |scope, route| {
+            let labels = &[QUEUE, scope.name(), &route.name];
+            self.publications.notifications.with_label_values(labels);
+            self.publications.acknowledged.with_label_values(labels);
+            self.publications
+                .notifications_failed
+                .with_label_values(labels);
+        });
+        // A partial activation has new routes, but preserves the last clean timestamp.
         if config.report.is_partial() {
             self.reload_successful.set(0);
             return;
@@ -209,47 +197,43 @@ impl Metrics {
 }
 
 #[derive(Clone)]
-pub(crate) struct DeliveryMetrics {
+pub(crate) struct PublishMetrics {
     notifications: IntCounterVec,
     notifications_failed: IntCounterVec,
-    pub(crate) lookup_errors: IntCounterVec,
+    acknowledged: IntCounterVec,
     notification_latency: Histogram,
-    queue: prometheus::HistogramVec,
 }
 
-impl DeliveryMetrics {
-    pub(crate) fn queue_timer(&self, receiver: &str) -> HistogramTimer {
-        self.queue.with_label_values(&[receiver]).start_timer()
-    }
-}
-
-/// Counts a started delivery as failed if its future returns an error or is dropped.
-pub(crate) struct Delivery {
+/// Counts a started publication as failed if its future returns an error or is dropped.
+pub(crate) struct Publication {
     failed: Option<IntCounter>,
-    latency: Histogram,
+    acknowledged: IntCounter,
+    _timer: HistogramTimer,
 }
 
-impl Delivery {
-    pub(crate) fn start(metrics: &DeliveryMetrics, receiver: &str) -> Self {
-        let labels = &[WEBHOOK, receiver];
+impl Publication {
+    pub(crate) fn start(metrics: &PublishMetrics, route: &crate::dispatch::Route) -> Self {
+        let labels = &[
+            QUEUE,
+            crate::config::Scope::for_team(route.team.as_ref()).name(),
+            &route.name,
+        ];
         let failed = metrics.notifications_failed.with_label_values(labels);
         metrics.notifications.with_label_values(labels).inc();
         Self {
             failed: Some(failed),
-            latency: metrics.notification_latency.clone(),
+            acknowledged: metrics.acknowledged.with_label_values(labels),
+            _timer: metrics.notification_latency.start_timer(),
         }
     }
 
-    pub(crate) fn time_http_attempt(&self) -> HistogramTimer {
-        self.latency.start_timer()
-    }
-
     pub(crate) fn succeed(mut self) {
+        self.acknowledged.inc();
         self.failed = None;
     }
 }
 
-impl Drop for Delivery {
+impl Drop for Publication {
     fn drop(&mut self) {
         if let Some(failed) = &self.failed {
             failed.inc();

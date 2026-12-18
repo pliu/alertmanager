@@ -73,7 +73,7 @@ pub struct GroupMatch {
     pub node: String,
     pub group_key: String,
     pub labels: BTreeMap<String, String>,
-    pub receiver: Receiver,
+    pub receivers: BTreeMap<String, String>,
 }
 
 impl GroupMatch {
@@ -87,9 +87,7 @@ impl GroupMatch {
             node: route.name.clone(),
             group_key,
             labels,
-            receiver: Receiver {
-                name: route.receiver.clone(),
-            },
+            receivers: route.receivers.clone(),
         }
     }
 }

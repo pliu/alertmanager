@@ -26,8 +26,9 @@ impl Matches {
         let mut seen = HashSet::new();
         let receivers = routes
             .iter()
-            .filter(|route| seen.insert(route.receiver.as_str()))
-            .map(|route| route.receiver.clone())
+            .flat_map(|route| route.receivers.keys())
+            .filter(|name| seen.insert(name.as_str()))
+            .cloned()
             .collect();
         let targets = routes
             .into_iter()

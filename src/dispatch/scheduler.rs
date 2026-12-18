@@ -1,11 +1,11 @@
 //! Group timers, flush deadlines and cancellation.
-use super::{DispatchMode, DispatchState, Dispatcher, Flush, Group, QueueWait};
+use super::{DispatchMode, DispatchState, Dispatcher, Flush, Group};
 use std::{collections::btree_map::Entry, future::pending, sync::Arc, time::Duration};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep_until};
 
 enum FlushResult {
-    Delivered,
+    Completed,
     Failed,
     Interrupted,
 }
@@ -79,7 +79,7 @@ impl DispatchState {
                 return;
             }
             group.next_flush = next_flush;
-            if matches!(result, FlushResult::Delivered) {
+            if matches!(result, FlushResult::Completed) {
                 for (fingerprint, revision) in resolved {
                     if let Entry::Occupied(entry) = group.alerts.entry(fingerprint)
                         && entry.get().revision == revision
@@ -103,19 +103,7 @@ impl DispatchState {
     ) -> FlushResult {
         let key = flush.group_key.clone();
         let notifier = Arc::clone(&self.notifier);
-        let queue = Arc::new(QueueWait::default());
-        let tracked = queue.clone();
-        let mut task = tokio::spawn(async move {
-            match notifier.flush_tracked(flush, &tracked).await {
-                Ok(()) => true,
-                Err(error) => {
-                    for (integration, reason) in error.failures {
-                        tracing::warn!(%integration, %reason, "notification flush failed");
-                    }
-                    false
-                }
-            }
-        });
+        let mut task = tokio::spawn(async move { notifier.flush(flush).await });
         let grace_over = async {
             if let Some(DispatchMode::Stopping { deadline }) = stopping(shutdown).await {
                 wait_until(deadline).await;
@@ -125,12 +113,7 @@ impl DispatchState {
             biased;
             result = &mut task => Ok(result),
             _ = grace_over => Err(FlushResult::Interrupted),
-            _ = async {
-                wait_until(deadline).await;
-                if let Some(end) = deadline.and_then(|t| t.checked_add(queue.allowance())) {
-                    wait_until(Some(end)).await;
-                }
-            } => Err(FlushResult::Failed),
+            _ = wait_until(deadline) => Err(FlushResult::Failed),
         };
         let result = match result {
             Ok(result) => result,
@@ -143,8 +126,11 @@ impl DispatchState {
             }
         };
         match result {
-            Ok(true) => FlushResult::Delivered,
-            Ok(false) => FlushResult::Failed,
+            Ok(Ok(())) => FlushResult::Completed,
+            Ok(Err(reason)) => {
+                tracing::warn!(%reason, "notification flush failed");
+                FlushResult::Failed
+            }
             Err(panic) => {
                 if panic.is_panic() {
                     tracing::error!(group_key = %key, error = %panic, "flusher panicked");

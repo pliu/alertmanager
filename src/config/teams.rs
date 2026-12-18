@@ -1,11 +1,7 @@
-use super::{Config, ConfigError, Receiver, RouteConfig, Scope, TeamId, Validation, route, yaml};
+use super::{Config, ConfigError, RouteConfig, TeamId, Validation, route, yaml};
 use serde_yaml_ng::Value;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub struct Team {
@@ -13,7 +9,6 @@ pub struct Team {
     pub path: PathBuf,
     declaration: Value,
     version: [u8; 32],
-    pub(super) receivers: BTreeMap<String, Arc<Receiver>>,
 }
 
 fn at(path: &Path, mut error: ConfigError) -> ConfigError {
@@ -28,7 +23,6 @@ fn at(path: &Path, mut error: ConfigError) -> ConfigError {
 }
 
 pub(super) fn compile_team(
-    id: &TeamId,
     path: &Path,
     yaml: &str,
     base: &Config,
@@ -39,19 +33,18 @@ pub(super) fn compile_team(
         warnings: Vec::new(),
     };
     let node = yaml::Node::root(&value);
-    let receivers = super::receivers(
-        &node,
-        path.parent().unwrap_or(Path::new("")),
-        Scope::Team(id),
-        &mut check,
-    );
     let Some(route) = check.required(&node, "route") else {
         return Err(ConfigError {
             problems: check.problems,
         });
     };
     let declaration = value["route"].clone();
-    let root = compile_root(id, &route, &receivers, base, &mut check);
+    let root = route::compile_team(
+        &route,
+        &base.route.options,
+        &base.time_intervals,
+        &mut check,
+    );
     if !check.problems.is_empty() {
         return Err(ConfigError {
             problems: check.problems,
@@ -63,49 +56,9 @@ pub(super) fn compile_team(
             path: path.to_owned(),
             version: Sha256::digest(yaml).into(),
             declaration,
-            receivers,
         },
         check.warnings,
     ))
-}
-
-fn compile_root(
-    id: &TeamId,
-    node: &yaml::Node<'_>,
-    receivers: &BTreeMap<String, Arc<Receiver>>,
-    base: &Config,
-    check: &mut Validation,
-) -> RouteConfig {
-    let available = base
-        .receivers
-        .keys()
-        .chain(receivers.keys())
-        .cloned()
-        .collect();
-    route::compile_team(
-        node,
-        id,
-        &available,
-        &base.route,
-        &base.time_intervals,
-        check,
-    )
-}
-
-pub(super) fn unused(config: &mut Config) {
-    let mut used = BTreeSet::new();
-    for root in std::iter::once(&config.route).chain(config.teams.values().map(|team| &team.root)) {
-        root.visit(&mut |route| {
-            used.insert(route.receiver.as_str());
-        });
-    }
-    for name in config
-        .receivers
-        .keys()
-        .filter(|n| !used.contains(n.as_str()))
-    {
-        config.warnings.push(format!("unused receiver {name:?}"));
-    }
 }
 
 #[derive(Debug, Default, Clone, serde::Serialize)]
@@ -123,15 +76,14 @@ impl ReloadReport {
     }
 }
 
-/// The old team owns its compiled receivers, including TLS material. Rebind
-/// only the route declaration against the candidate's shared dependencies.
-fn rebind(id: &TeamId, old: &Team, base: &Config) -> Result<(Team, Vec<String>), ConfigError> {
+/// Rebind the retained tree to the new timing defaults and time intervals.
+fn rebind(old: &Team, base: &Config) -> Result<(Team, Vec<String>), ConfigError> {
     let mut check = Validation {
         problems: vec![],
         warnings: vec![],
     };
     let node = yaml::Node::route(&old.declaration);
-    let root = compile_root(id, &node, &old.receivers, base, &mut check);
+    let root = route::compile_team(&node, &base.route.options, &base.time_intervals, &mut check);
     if !check.problems.is_empty() {
         return Err(at(
             &old.path,
@@ -145,7 +97,6 @@ fn rebind(id: &TeamId, old: &Team, base: &Config) -> Result<(Team, Vec<String>),
             root,
             path: old.path.clone(),
             declaration: old.declaration.clone(),
-            receivers: old.receivers.clone(),
             version: old.version,
         },
         check.warnings,
@@ -159,16 +110,14 @@ pub use selection::{load, reload};
 mod tests {
     use super::*;
     use std::fs;
-    const GENERAL: &str = "teams_dir: teams\nroute: {name: fallback, receiver: other, group_wait: 5s}\nreceivers: [{name: other}, {name: audit}]\n";
+    const GENERAL: &str =
+        "teams_dir: teams\nroute: {name: fallback, receivers: {slack: other}, group_wait: 5s}\n";
     const LOCAL: &str = r#"
 route:
   name: root
   routes:
-    - {name: primary, selector: 'true', receiver: page, continue: true}
-    - {name: audit, selector: 'true', receiver: shared/audit}
-receivers:
-  - name: page
-    webhook_configs: [{url_file: hook.url}]
+    - {name: primary, selector: 'true', receivers: {pagerduty: page}, continue: true}
+    - {name: audit, selector: 'true', receivers: {slack: audit}}
 "#;
     fn example() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -178,7 +127,6 @@ receivers:
             let dir = tmp.path().join("teams").join(id);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("alertmanager.yml"), LOCAL).unwrap();
-            fs::write(dir.join("hook.url"), format!("https://example.org/{id}")).unwrap();
         }
         (tmp, path)
     }
@@ -214,23 +162,16 @@ receivers:
     }
 
     #[test]
-    fn compiles_defaults_local_files_and_shared_refs() {
+    fn compiles_defaults_and_independent_maps() {
         let (_tmp, path) = example();
         let config = load(&path).unwrap();
         assert!(config.warnings.is_empty());
-        assert_eq!(config.route.receiver, "shared/other");
-        for (id, team) in &config.teams {
+        assert_eq!(config.route.receivers["slack"], "other");
+        for team in config.teams.values() {
             let branch = &team.root.routes[0];
             assert_eq!(branch.group_wait, std::time::Duration::from_secs(5));
-            assert_eq!(branch.receiver, format!("{id}/page"));
-            assert_eq!(team.root.routes[1].receiver, "shared/audit");
-            assert_eq!(
-                config.receivers[&branch.receiver].webhooks[0]
-                    .read_url()
-                    .unwrap()
-                    .expose(),
-                format!("https://example.org/{id}")
-            );
+            assert_eq!(branch.receivers["pagerduty"], "page");
+            assert_eq!(team.root.routes[1].receivers["slack"], "audit");
         }
     }
 
@@ -239,19 +180,19 @@ receivers:
         let (tmp, path) = example();
         fs::write(
             tmp.path().join("teams/payments/alertmanager.yml"),
-            LOCAL.replace("receiver: page", "receiver: platform/page"),
+            LOCAL.replace("receivers: {pagerduty: page}", "receivers: {pagerduty: []}"),
         )
         .unwrap();
         fs::write(
             tmp.path().join("teams/platform/alertmanager.yml"),
-            "global: {}\nroute: {name: fallback, receiver: page}",
+            "global: {}\nroute: {name: fallback, receivers: {pagerduty: page}}",
         )
         .unwrap();
         let err = load(&path).unwrap_err().to_string();
         for field in [
-            "payments/alertmanager.yml:route.routes[0].receiver",
+            "payments/alertmanager.yml:route.routes[0].receivers.pagerduty",
             "platform/alertmanager.yml:global",
-            "platform/alertmanager.yml:route.receiver",
+            "platform/alertmanager.yml:route.routes",
             "platform/alertmanager.yml:route.routes",
         ] {
             assert!(err.contains(field), "{err}");
@@ -261,7 +202,7 @@ receivers:
     }
 
     #[test]
-    fn team_credentials_tls_and_intervals_resolve_in_their_declaring_scope() {
+    fn teams_resolve_global_intervals_and_report_invalid_routes() {
         let (tmp, path) = example();
         fs::write(
             &path,
@@ -269,44 +210,33 @@ receivers:
         )
         .unwrap();
         let dir = tmp.path().join("teams/platform");
-        let ca = rcgen::generate_simple_self_signed(["localhost".into()]).unwrap();
-        fs::write(dir.join("ca.pem"), ca.cert.pem()).unwrap();
-        fs::write(dir.join("token"), "PRIVATE_TOKEN").unwrap();
         let team = dir.join("alertmanager.yml");
         let yaml = r#"
 route:
   name: root
   routes:
-    - {name: muted, selector: 'true', receiver: page, mute_time_intervals: [always]}
-receivers:
-  - name: page
-    webhook_configs:
-      - url: https://example.org/PRIVATE_URL
-        http_config:
-          authorization: {credentials_file: token}
-          tls_config: {ca_file: ca.pem}
+    - {name: muted, selector: 'true', receivers: {pagerduty: page}, mute_time_intervals: [always]}
 "#;
         fs::write(&team, yaml).unwrap();
         let cfg = load(&path).unwrap();
-        let hook = &cfg.receivers["platform/page"].webhooks[0];
+        let platform = &cfg.teams[&TeamId::parse("platform").unwrap()];
         assert_eq!(
-            hook.read_credentials().unwrap().unwrap().expose(),
-            "PRIVATE_TOKEN"
+            platform.root.routes[0].mute_time_intervals[0].name(),
+            "always"
         );
-        assert!(!cfg.to_redacted_yaml().contains("PRIVATE"));
         fs::write(
             &team,
-            yaml.replace("ca.pem", "missing.pem")
-                .replace("receiver: page", "receiver: shared/unknown")
-                .replace("'true'", "'bad('"),
+            yaml.replace(
+                "receivers: {pagerduty: page}",
+                "active_time_intervals: [unknown]",
+            )
+            .replace("'true'", "'bad('"),
         )
         .unwrap();
         let err = load(&path).unwrap_err().to_string();
-        assert!(!err.contains("PRIVATE"));
         for key in [
             "route.routes[0].selector",
-            "route.routes[0].receiver",
-            "receivers[0].webhook_configs[0].http_config.tls_config.ca_file",
+            "route.routes[0].active_time_intervals",
         ] {
             assert!(
                 err.contains(&format!("platform/alertmanager.yml:{key}")),
@@ -316,28 +246,8 @@ receivers:
     }
 
     #[test]
-    fn partial_reload_detects_rotated_ca_and_rejects_empty_discovery() {
+    fn partial_reload_rejects_empty_discovery() {
         let (tmp, path) = example();
-        let dir = tmp.path().join("teams/platform");
-        let rotate = || {
-            fs::write(
-                dir.join("ca.pem"),
-                rcgen::generate_simple_self_signed(["localhost".into()])
-                    .unwrap()
-                    .cert
-                    .pem(),
-            )
-            .unwrap()
-        };
-        rotate();
-        fs::write(
-            dir.join("alertmanager.yml"),
-            LOCAL.replace(
-                "url_file: hook.url",
-                "url_file: hook.url, http_config: {tls_config: {ca_file: ca.pem}}",
-            ),
-        )
-        .unwrap();
         let first = load(&path).unwrap();
         fs::write(
             tmp.path().join("teams/payments/alertmanager.yml"),
@@ -345,8 +255,6 @@ receivers:
         )
         .unwrap();
         assert!(reload(&path, &first).is_err());
-        rotate();
-        assert!(reload(&path, &first).unwrap().report.is_partial());
         fs::rename(tmp.path().join("teams"), tmp.path().join("backup")).unwrap();
         fs::create_dir(tmp.path().join("teams")).unwrap();
         assert!(
@@ -367,7 +275,7 @@ receivers:
         fs::create_dir(&new).unwrap();
         fs::write(&bad, "not a team").unwrap();
         assert!(reload(&path, &first).is_err());
-        fs::write(&other, LOCAL.replace("page", "pager")).unwrap();
+        fs::write(&other, LOCAL.replace(": page}", ": pager}")).unwrap();
         let second = reload(&path, &first).unwrap();
         assert!(second.report.is_partial());
         assert_eq!(second.report.applied, [TeamId::parse("platform").unwrap()]);
@@ -375,12 +283,12 @@ receivers:
         assert!(second.warnings.is_empty());
         assert_eq!(second.report.retained, [TeamId::parse("payments").unwrap()]);
         assert_eq!(second.report.skipped, [TeamId::parse("new").unwrap()]);
-        assert!(second.receivers.contains_key("platform/pager"));
-        assert!(first.receivers.contains_key("platform/page"));
-        assert!(Arc::ptr_eq(
-            &second.receivers["payments/page"],
-            &first.receivers["payments/page"]
-        ));
+        let destination = |cfg: &Config, id: &str| {
+            cfg.teams[&TeamId::parse(id).unwrap()].root.routes[0].receivers["pagerduty"].clone()
+        };
+        assert_eq!(destination(&second, "platform"), "pager");
+        assert_eq!(destination(&first, "platform"), "page");
+        assert_eq!(destination(&second, "payments"), "page");
         fs::remove_file(&bad).unwrap();
         fs::write(&path, GENERAL.replace("5s", "12s")).unwrap();
         let third = reload(&path, &second).unwrap();
@@ -398,14 +306,6 @@ receivers:
                 .group_wait,
             std::time::Duration::from_secs(12)
         );
-        fs::write(&path, GENERAL.replace(", {name: audit}", "")).unwrap();
-        fs::write(&other, LOCAL.replace("shared/audit", "shared/other")).unwrap();
-        assert!(
-            reload(&path, &third)
-                .unwrap_err()
-                .to_string()
-                .contains("undefined receiver")
-        );
         fs::write(&path, GENERAL).unwrap();
         fs::write(&bad, LOCAL).unwrap();
         fs::remove_dir(new).unwrap();
@@ -414,6 +314,6 @@ receivers:
         fs::rename(bad.parent().unwrap(), tmp.path().join("gone")).unwrap();
         let removed = reload(&path, &recovered).unwrap();
         assert_eq!(removed.report.removed, [TeamId::parse("payments").unwrap()]);
-        assert_eq!(removed.warnings, [r#"unused receiver "shared/audit""#]);
+        assert!(removed.warnings.is_empty());
     }
 }

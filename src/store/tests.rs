@@ -27,11 +27,10 @@ fn silence(id: u128, comment: &str, updated_at: DateTime<Utc>) -> Silence {
 fn notification(group_key: &str, notified_at: DateTime<Utc>) -> NotificationEntry {
     NotificationEntry {
         unseen_until_ms: Default::default(),
-        destination: None,
         key: NotificationKey {
             group_key: group_key.into(),
             receiver: "receiver".into(),
-            integration: "webhook".into(),
+            integration: "queue/v1".into(),
         },
         firing: BTreeSet::from([Fingerprint(u64::MAX), Fingerprint(1)]),
         notified_at,

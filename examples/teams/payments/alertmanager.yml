@@ -4,13 +4,8 @@ route:
   routes:
     - name: checkout
       selector: 'labels.service == "checkout"'
-      receiver: on-call
+      receivers: {slack: "#payments-on-call", pagerduty: payments}
       continue: true
     - name: critical-checkout
       selector: 'labels.service == "checkout" && labels.severity == "critical"'
-      receiver: shared/incident-log
-receivers:
-  - name: on-call
-    webhook_configs:
-      - url_file: on-call.url
-        send_resolved: true
+      receivers: {slack: "#incidents"}

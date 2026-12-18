@@ -89,7 +89,7 @@ async fn execute(args: Args, out: &mut impl Write) -> Result {
                                 "{}: {} route(s), {} receiver(s), {} inhibition rule(s)",
                                 file.display(),
                                 config.route_count(),
-                                config.receivers.len(),
+                                config.receiver_names().len(),
                                 config.inhibit_rules.len()
                             )
                         });
@@ -236,14 +236,19 @@ fn print_prediction(out: &mut impl Write, prediction: &Prediction) -> io::Result
     let labels = prediction
         .groups
         .iter()
-        .map(|group| serde_json::to_string(&group.labels))
+        .map(|group| {
+            Ok((
+                serde_json::to_string(&group.labels)?,
+                serde_json::to_string(&group.route.receivers)?,
+            ))
+        })
         .collect::<serde_json::Result<Vec<_>>>()
         .map_err(io::Error::from)?;
     table(
         out,
         [
             "Team",
-            "Receiver",
+            "Receivers",
             "Node",
             "Group labels",
             "Group key",
@@ -253,11 +258,11 @@ fn print_prediction(out: &mut impl Write, prediction: &Prediction) -> io::Result
             .groups
             .iter()
             .zip(&labels)
-            .map(|(group, labels)| {
+            .map(|(group, (labels, receivers))| {
                 let route = &group.route;
                 [
                     owner(&route.team),
-                    &route.receiver,
+                    receivers,
                     &route.name,
                     labels,
                     &group.key,

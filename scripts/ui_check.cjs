@@ -116,7 +116,7 @@ async function check(page, base, root) {
   await fs.writeFile(path.join(root, "teams/payments/alertmanager.yml"), "route: [");
   await fs.mkdir(path.join(root, "teams/broken"));
   await fs.mkdir(path.join(root, "teams/stray.bak"));
-  await fs.appendFile(path.join(root, "teams/platform/alertmanager.yml"), "receivers: [{name: alerts}]\n");
+  await fs.appendFile(path.join(root, "teams/platform/alertmanager.yml"), "\n# updated platform routes\n");
   const reload = await page.request.post(base + "/-/reload");
   assert.equal(reload.status(), 200);
   const report = await reload.json();
@@ -170,13 +170,13 @@ async function main() {
   await fs.access(binary, fs.constants.X_OK);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "alertmanager-browser-"));
   const config = path.join(root, "config.yml");
-  await fs.writeFile(config, "teams_dir: teams\nroute: {name: fallback, receiver: local, group_by: [alertname]}\nreceivers: [{name: local}]\n");
+  await fs.writeFile(config, "teams_dir: teams\nroute: {name: fallback, group_by: [alertname]}\n");
   for (const team of ["payments", "platform"]) {
     const dir = path.join(root, "teams", team);
     await fs.mkdir(dir, { recursive: true });
-    const branches = [{ name: "main", selector: 'labels.severity == "critical"', receiver: "shared/local" }];
+    const branches = [{ name: "main", selector: 'labels.severity == "critical"', receivers: {slack:"shared/local"} }];
     if (team === "payments") {
-      branches.push({ name: "archive", selector: 'labels.service == "archive"', receiver: "shared/local" });
+      branches.push({ name: "archive", selector: 'labels.service == "archive"', receivers: {slack:"shared/local"} });
     }
     await fs.writeFile(path.join(dir, "alertmanager.yml"),
       `route:\n  name: root\n  routes: ${JSON.stringify(branches)}\n`);

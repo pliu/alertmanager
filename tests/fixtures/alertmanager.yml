@@ -1,10 +1,7 @@
 teams_dir: teams
 route:
   name: fallback
-  receiver: fallback
+  receivers: {slack: shared/fallback}
   group_wait: 50ms
   group_interval: 200ms
   group_by: [alertname]
-receivers:
-  - name: fallback
-    webhook_configs: [{url: https://example.invalid/fallback}]

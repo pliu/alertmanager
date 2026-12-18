@@ -17,10 +17,8 @@ pub(crate) struct Schedule {
     next: Option<Instant>,
     first: bool,
     interval: Duration,
-    receiver: String,
     route_id: String,
     members: HashSet<Fingerprint>,
-    expedite: bool,
 }
 
 impl Group {
@@ -29,10 +27,8 @@ impl Group {
             first: self.first,
             next: self.next_flush,
             interval: self.route.group_interval,
-            receiver: self.route.receiver.clone(),
             route_id: self.route.id.clone(),
             members: self.alerts.keys().copied().collect(),
-            expedite: false,
         }
     }
 
@@ -58,9 +54,7 @@ impl Group {
                 self.next_flush = self.next_flush.into_iter().chain(d.next).min();
             }
         }
-        if saved.is_some_and(|d| d.expedite)
-            || (self.first && self.alerts.values().any(|a| self.overdue(a, now)))
-        {
+        if self.first && self.alerts.values().any(|a| self.overdue(a, now)) {
             self.wake.notify_one();
         }
         true
@@ -82,7 +76,7 @@ impl Dispatcher {
     }
 
     /// Route live alerts normally. For ended alerts, retain only the exact
-    /// routes with an outstanding delivery, even if a changed sibling now
+    /// routes with an outstanding publication, even if a changed sibling now
     /// prevents the selector from being visited. Removed routes stay removed.
     pub(crate) fn inherited(
         &self,
@@ -110,9 +104,6 @@ impl Dispatcher {
             let Some(route) = routes.get(schedule.route_id.as_str()) else {
                 continue;
             };
-            if route.receiver != schedule.receiver {
-                continue;
-            }
             for fp in &schedule.members {
                 let Some(alert) = ended.get(fp) else { continue };
                 let target = Target::new(Arc::clone(route), &alert.labels);
@@ -158,18 +149,13 @@ impl Dispatcher {
     }
 
     /// Final reconciliation only needs schedules. Avoid rebuilding the alert map.
-    pub(crate) async fn finish_drain(&self, new_targets: impl Fn(&str) -> bool) -> Deadlines {
+    pub(crate) async fn finish_drain(&self) -> Deadlines {
         self.mode.closed().await;
-        let mut deadlines: Deadlines = self
-            .state
+        self.state
             .groups()
             .iter()
             .map(|(key, group)| (key.clone(), group.schedule()))
-            .collect();
-        for schedule in deadlines.values_mut() {
-            schedule.expedite = !schedule.first && new_targets(&schedule.receiver);
-        }
-        deadlines
+            .collect()
     }
 
     #[cfg(test)]
@@ -191,9 +177,7 @@ impl Dispatcher {
             unreachable!("only staged dispatchers can be activated");
         };
         groups.retain(|key, group| {
-            let saved = deadlines
-                .get(key)
-                .filter(|d| d.receiver == group.route.receiver);
+            let saved = deadlines.get(key);
             if !group.reconcile(saved, inherited_through, now) {
                 return false;
             }

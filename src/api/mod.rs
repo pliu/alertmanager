@@ -73,9 +73,8 @@ async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {
     Json(
         pipeline
             .config
-            .receivers
-            .keys()
-            .cloned()
+            .receiver_names()
+            .into_iter()
             .map(|name| model::Receiver { name })
             .collect(),
     )

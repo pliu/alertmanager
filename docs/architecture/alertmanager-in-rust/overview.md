@@ -1,6 +1,6 @@
 # Alertmanager in Rust: Overview
 
-This project is a single-instance reimplementation of Prometheus Alertmanager. It receives alerts from Prometheus, groups them, suppresses those that are silenced, inhibited or outside their allowed time, and sends the rest to webhooks.
+This project is a single-instance reimplementation of Prometheus Alertmanager. It receives alerts from Prometheus, groups them, suppresses those that are silenced, inhibited or outside their allowed time, and publishes eligible snapshots to a [notification queue](modules/notify.md).
 
 Every team evaluates each alert using its own [routing tree](team-routing.md). Routes, silences, inhibition rules and API filters use [CEL](https://cel.dev). The general file sets defaults and a fallback for unmatched alerts.
 
@@ -9,16 +9,13 @@ Every team evaluates each alert using its own [routing tree](team-routing.md). R
 teams_dir: teams
 route:
   name: fallback
-  receiver: default
+  receivers: {slack: fallback}
   group_by: [alertname, cluster]
 inhibit_rules:
   - name: critical-hides-warning
     selector: >-
       source.labels.severity == "critical" && target.labels.severity == "warning"
       && source.labels.cluster == target.labels.cluster
-receivers:
-  - name: default
-    webhook_configs: [{ url: "http://hooks.internal/default" }]
 ```
 
 Add the following tree in `teams/data/alertmanager.yml`.
@@ -30,10 +27,7 @@ route:
   routes:
     - name: critical
       selector: labels.severity == "critical" && labels.team in ["db", "storage"]
-      receiver: db-oncall
-receivers:
-  - name: db-oncall
-    webhook_configs: [{ url: "http://hooks.internal/db" }]
+      receivers: {slack: data/db-oncall}
 ```
 
 ## Scope
@@ -41,8 +35,8 @@ receivers:
 | Included | Not included |
 |---|---|
 | Alert ingestion compatible with Prometheus (`POST /api/v2/alerts`) | Label matchers in any form; they are rejected with an explanation |
-| Routing tree, grouping, repeat and resolved notifications | Receivers other than webhook |
-| Silences, inhibition, mute and active time intervals | Custom templates; a webhook always gets the standard version 4 JSON |
+| Routing tree, grouping, repeat and resolved notifications | Direct delivery to integrations |
+| Silences, inhibition, mute and active time intervals | Custom templates and a durable broker |
 | Silences and notification log kept across restarts | Clustering, though the store is ready for it |
 | HTTP API, `amtool` command-line tool, web UI | Authentication and TLS on the server; use a reverse proxy |
 
@@ -61,7 +55,8 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 | [silences](modules/silences.md) | Silence lifecycle and matching |
 | [inhibition](modules/inhibition.md) | Decides whether one alert mutes another |
 | [dispatch](modules/dispatch.md) | Routing tree, alert groups and their timers |
-| [notify](modules/notify.md) | Muting, deduplication, webhook delivery and retries |
+| [notify](modules/notify.md) | Muting, deduplication, publication history and queue handoff |
+| [queue](modules/notify.md#publishing-interface) | Publisher interface, event schema and bounded in-memory subscriptions |
 | [api](modules/api.md) | HTTP API |
 | [ui](modules/ui.md) | Web UI, static files in `ui/` embedded in the server binary |
 | [cli](modules/cli.md) | The `amtool` binary, `src/bin/amtool/main.rs` |
@@ -98,7 +93,7 @@ flowchart LR
   M --> S
   N --> ST[store]
   S --> ST
-  N --> W[Webhooks]
+  N --> W[Notification queue]
 ```
 
 - `selector` is used by `config`, `silences`, `inhibition`, `dispatch` and `api`. Both `selector` and `alerts` use the CEL label map from `labels`.
@@ -114,15 +109,15 @@ sequenceDiagram
   participant A as api
   participant D as dispatch
   participant N as notify
-  participant W as Webhook
+  participant W as Queue
   P->>A: POST /api/v2/alerts
   A->>D: insert into matching groups
   A-->>P: 200
   Note over D: wait group_wait unless a firing member is already older
   D->>N: flush group
   N->>N: drop muted, compare with log
-  N->>W: POST JSON
-  W-->>N: 2xx
+  N->>W: publish snapshot
+  W-->>N: accepted
   N->>N: record notification
   N-->>D: ok, drop resolved alerts
   Note over D: repeat every group_interval
@@ -132,10 +127,10 @@ sequenceDiagram
 
 ### Principles
 
-1. **When in doubt, notify.** If a selector fails at runtime, it counts as "does not match". A failing silence silences nothing, a failing inhibition rule inhibits nothing, and a failing route passes the alert to its parent's receiver.
+1. **When in doubt, notify.** If a selector fails at runtime, it counts as "does not match". A failing silence silences nothing, a failing inhibition rule inhibits nothing, and a failing route leaves the alert eligible for later siblings or fallback.
 2. **Reject mistakes early.** Syntax errors, unknown names and functions, invalid regular expressions and non-boolean expressions are reported when a configuration is loaded or a silence is created.
 3. **A missing label equals an empty one**, as everywhere in Prometheus. `labels.team != "db"` is true for an alert without a `team` label. This also means that selectors never fail because a label is absent.
-4. **Receivers should tolerate duplicate deliveries.** A crash after webhook acceptance but before recording success may cause a repeat. Alerts and pending deliveries are in memory and need a sender refresh after restart.
+4. **Receivers should tolerate duplicate deliveries.** A crash after queue acceptance but before recording success may cause a repeat. Alerts and pending deliveries are in memory and need a sender refresh after restart.
 
 ### Labels never change
 
@@ -146,7 +141,8 @@ A selector sees only labels, and labels are an alert's identity. An alert's rout
 | State | Where | After a restart |
 |---|---|---|
 | Silences | Store | Kept |
-| Notification log | Store | Kept, so known alerts do not notify again |
+| Notification log | Store | Kept for deduplication until expiry |
+| Development queue | Memory | Unread events are lost |
 | Alerts | Memory | Sent again by Prometheus, usually within about a minute |
 | Groups and timers | Memory | Rebuilt as alerts arrive; older firing alerts can flush immediately |
 
@@ -160,13 +156,13 @@ Only the store would be shared between instances. Its records are whole values w
 - Durations in configuration, flags and `amtool` use the Prometheus format: one or more number and unit pairs from large to small, such as `1h30m`. The units are `y` (365d), `w`, `d`, `h`, `m`, `s` and `ms`, and a plain `0` is valid.
 - Code that needs the current time takes a `Clock` (`fn now(&self) -> DateTime<Utc>`), so tests can control it. Timers use Tokio time, which tests can pause.
 - Library modules return typed errors made with `thiserror`. They do not panic on input.
-- Logs never contain webhook URLs, credentials or full request bodies.
+- Logs omit alert bodies. The development notification stream on stdout contains full snapshots.
 
 ### Testing
 
 See [observability and delivery audits](observability.md) for live routing previews, the current metrics and the proposed lifecycle events and end-to-end checks.
 
-Each module has unit tests for the rules and edge cases in its document. End-to-end tests start the real server on a free port with a temporary data folder and a local webhook receiver, and cover:
+Each module has unit tests for the rules and edge cases in its document. End-to-end tests start the real server on a free port with a temporary data folder and a reader for the queue output, and cover:
 
 - firing, grouping, repeat and resolved notifications
 - silencing through the API, and inhibition
@@ -192,15 +188,12 @@ same-cluster inhibition, repeat timing, and resolution. It checks what happens
 when a source alert resolves and a previously inhibited alert starts notifying.
 Each binary receives five distinct alerts and four resolution updates, in
 three alert POSTs. The two configurations use their respective selector syntax.
-The harness checks webhook contents and timing windows and exits
+The harness checks shared notification fields and timing windows and exits
 nonzero on a mismatch. It checks that group keys remain stable within each
 server because their text can depend on the respective routing syntax.
 
 The benchmark defaults to 200 batches of 25 alerts with four concurrent
-clients. Each batch forms a unique group and must arrive at the local webhook
-receiver with every alert present. It uses a 100 ms group wait and reports alerts
-per second and p50, p95, and p99 latency for both the alert POST and webhook
-arrival. Webhook measurements include the group wait, local HTTP, and receiver overhead.
+clients. Each batch forms a unique group. The harness verifies every member and reports POST latency and time to observed output, including a 100 ms group wait. Rust output is a complete JSON line on stdout. Go output is an HTTP webhook arriving at the local receiver. These are different endpoints for timing and do not compare end-to-end delivery performance.
 The workload leaves `startsAt` unset so both servers timestamp alerts on receipt.
 On macOS and Linux, the benchmark reports the server's resident memory (RSS)
 at readiness and after delivery, plus its lifetime peak. These figures include

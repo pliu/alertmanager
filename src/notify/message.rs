@@ -1,55 +1,13 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use chrono::{DateTime, Utc};
-use serde::{Serialize, Serializer};
-
 use crate::{
-    alerts::{Alert, LabelSet},
+    alerts::Alert,
     dispatch::Flush,
-    time::rfc3339_millis,
+    queue::{Notification, NotificationAlert, Status},
 };
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebhookMessage<'a> {
-    version: &'static str,
-    group_key: &'a str,
-    truncated_alerts: usize,
-    status: Status,
-    receiver: &'a str,
-    group_labels: &'a BTreeMap<String, String>,
-    common_labels: BTreeMap<String, String>,
-    common_annotations: BTreeMap<String, String>,
-    #[serde(rename = "externalURL")]
-    external_url: &'a str,
-    alerts: Vec<WebhookAlert<'a>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Status {
-    Firing,
-    Resolved,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WebhookAlert<'a> {
-    status: Status,
-    labels: &'a LabelSet,
-    annotations: &'a BTreeMap<String, String>,
-    #[serde(serialize_with = "rfc3339_millis::serialize")]
-    starts_at: DateTime<Utc>,
-    #[serde(serialize_with = "serialize_end")]
-    ends_at: Option<DateTime<Utc>>,
-    #[serde(rename = "generatorURL")]
-    generator_url: &'a str,
-    fingerprint: String,
-}
-
-impl<'a> WebhookMessage<'a> {
-    /// Builds the version 4 payload from the alerts selected for this webhook.
-    pub fn new(flush: &'a Flush, alerts: &'a [Arc<Alert>], external_url: &'a str) -> Self {
+impl Notification {
+    pub(crate) fn snapshot(flush: &Flush, alerts: &[Arc<Alert>], external_url: &str) -> Self {
         let mut ordered: Vec<_> = alerts
             .iter()
             .map(|alert| {
@@ -80,38 +38,30 @@ impl<'a> WebhookMessage<'a> {
         }
 
         Self {
-            version: "4",
-            group_key: &flush.group_key,
-            // Keep the version 4 wire field even though all selected alerts are sent.
-            truncated_alerts: 0,
+            version: 1,
+            id: uuid::Uuid::new_v4(),
+            created_at: flush.now,
+            team: flush.route.team.as_ref().map(ToString::to_string),
+            node: flush.route.name.clone(),
+            group_key: flush.group_key.clone(),
             status,
-            receiver: &flush.route.receiver,
-            group_labels: &flush.group_labels,
+            receivers: flush.route.receivers.clone(),
+            group_labels: flush.group_labels.clone(),
             common_labels,
             common_annotations,
-            external_url,
+            external_url: external_url.to_owned(),
             alerts: ordered
                 .into_iter()
-                .map(|(status, alert)| WebhookAlert {
+                .map(|(status, alert)| NotificationAlert {
                     status,
-                    labels: &alert.labels,
-                    annotations: &alert.annotations,
+                    labels: alert.labels.as_map().clone(),
+                    annotations: alert.annotations.clone(),
                     starts_at: alert.starts_at,
-                    ends_at: (status == Status::Resolved).then_some(alert.ends_at),
-                    generator_url: &alert.generator_url,
+                    ends_at: alert.ends_at,
+                    generator_url: alert.generator_url.clone(),
                     fingerprint: alert.labels.fingerprint().to_string(),
                 })
                 .collect(),
         }
-    }
-}
-
-fn serialize_end<S: Serializer>(
-    end: &Option<DateTime<Utc>>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    match end {
-        Some(end) => rfc3339_millis::serialize(end, serializer),
-        None => serializer.serialize_str("0001-01-01T00:00:00Z"),
     }
 }

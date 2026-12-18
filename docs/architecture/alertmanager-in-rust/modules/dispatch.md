@@ -81,7 +81,7 @@ A selector that fails at runtime does not match.
 
 ### Routing plans and caching
 
-Each dispatcher keeps an in-memory map from the fingerprint of the complete label set to the matching routes, grouping labels, group keys and unique receiver names. Changing annotations or timestamps alone reuses the plan. Suppression and delivery decisions still use current state.
+Each dispatcher keeps an in-memory map from the fingerprint of the complete label set to the matching routes, grouping labels, group keys and unique receiver map keys. Changing annotations or timestamps alone reuses the plan. Suppression and delivery decisions still use current state.
 
 The dispatcher snapshots cached matches under a read lock and releases it before evaluating selectors. Each distinct missing fingerprint is evaluated once per batch. Large batches split those fingerprints across bounded workers. A worker traverses the trees in configuration order for each alert, so sibling stopping rules and the general fallback are unchanged. The dispatcher reassembles the results in input order, including repeated updates to one alert.
 
@@ -112,7 +112,7 @@ stateDiagram-v2
 - A group has at most one version of each alert. A version with a lower `revision` than the stored one is ignored, so concurrent requests cannot bring back an old state.
 - The first flush waits `group_wait` from group creation unless a firing member has already been firing longer. A later arrival can wake this initial wait. Subsequent intervals keep their cadence. An unchanged reload preserves a running interval. Pending first flushes keep the earlier deadline.
 - Further flushes happen every `group_interval`, measured between the starts of flushes. If a flush takes longer, the next one follows immediately. Flushes of one group never overlap.
-- A flush takes a copy of the alerts and fixes `now`. Its delivery budget is the longer of `group_interval` and 10 seconds. The first wait for a busy delivery slot can extend that budget by the elapsed queue time, up to 10 additional seconds. Retries share the same bound. Reload and shutdown grace still take precedence. A late firing uses the original snapshot and the next flush checks for resolution.
+- A flush takes a copy of the alerts and fixes `now`. Its flush budget is the longer of `group_interval` and 10 seconds. Reload and shutdown grace still take precedence. A late firing uses the original snapshot and the next flush checks for resolution.
 - If the flush succeeds, alerts that were resolved at `now` and have not been updated since are removed. If it fails, all alerts stay and are tried again at the next flush.
 - An empty group is removed. This is checked and done under the map lock, so that a simultaneous `insert` either reaches the group or creates a new one.
 
