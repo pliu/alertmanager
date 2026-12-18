@@ -5,7 +5,13 @@ use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::store::{NotificationKey, NotificationLog, StoreError};
+/// Admission needs only a settled view of outstanding group resolutions.
+#[async_trait::async_trait]
+pub(crate) trait ResolutionHistory: Sync {
+    type Error;
+    async fn settle(&self) -> Result<(), Self::Error>;
+    fn owes(&self, key: &str, member: Fingerprint, now: DateTime<Utc>) -> bool;
+}
 
 /// Publication requires a plan admitted against this dispatcher. Storing
 /// alerts and updating indexes happen together under the caller's write lock.
@@ -29,27 +35,22 @@ impl Dispatcher {
         self.planner.plan(alerts).await
     }
 
-    pub(crate) async fn admit(
+    pub(crate) async fn admit<H: ResolutionHistory + ?Sized>(
         &self,
         mut batch: Batch<Alert>,
         limit: usize,
         now: DateTime<Utc>,
         known: impl Fn(Fingerprint) -> bool,
-        history: &dyn NotificationLog,
-    ) -> Result<Option<Admitted<'_>>, StoreError> {
+        history: &H,
+    ) -> Result<Option<Admitted<'_>>, H::Error> {
+        // Even when the batch fits, a settled replay could take the last
+        // free slot and displace a firing in the next request.
+        if limit != 0 && batch.has_resolutions(now) {
+            history.settle().await?;
+            self.filter_replays(&mut batch, now, known, |key, fp| history.owes(key, fp, now));
+        }
         if !self.fits_group_limit(&batch, limit) {
-            if !batch.has_resolutions(now) {
-                return Ok(None);
-            }
-            history.settle_notifications().await?;
-            self.filter_replays(&mut batch, now, known, |key, fp| {
-                history
-                    .notification(&NotificationKey::for_group(key.into()))
-                    .is_some_and(|entry| entry.knows(fp, now))
-            });
-            if !self.fits_group_limit(&batch, limit) {
-                return Ok(None);
-            }
+            return Ok(None);
         }
         Ok(Some(Admitted {
             dispatcher: self,
@@ -58,7 +59,7 @@ impl Dispatcher {
         }))
     }
 
-    /// At capacity, retain just the branches that still owe a known resolution.
+    /// With a group limit, retain just the branches that still owe a known resolution.
     /// Unknown resolutions (including post-restart replays) and transitions
     /// in the same batch must reach the notifier. Never mutate the route cache.
     fn filter_replays(

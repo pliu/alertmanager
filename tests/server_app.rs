@@ -1194,3 +1194,26 @@ async fn history_survives_until_the_first_scheduled_resolution() {
     );
     app.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn settled_replay_leaves_the_last_slot_for_a_later_firing() {
+    let (app, mut events) = timed_app(3600, 30, 5, 100);
+    let mut old = firing_alert("old");
+    app.ingest(vec![old.clone()]).await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert!(events.try_recv().is_ok());
+    old.ends_at = app.now();
+    app.ingest(vec![old.clone()]).await.unwrap();
+    sleep(Duration::from_secs(6)).await;
+    assert!(events.try_recv().is_ok());
+    assert_eq!(app.pipeline().await.group_count(), 0);
+    app.ingest(vec![old.clone()]).await.unwrap();
+    assert_eq!(app.pipeline().await.group_count(), 0);
+    sleep(Duration::from_secs(20)).await;
+    app.ingest(vec![firing_alert("new")]).await.unwrap();
+    assert_eq!(
+        events.recv().await.unwrap().status,
+        alertmanager::queue::Status::Firing
+    );
+    app.shutdown().await;
+}

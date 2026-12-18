@@ -2,12 +2,27 @@
 use crate::{
     alerts::Fingerprint,
     dispatch::Flush,
-    store::{NotificationEntry, NotificationKey, next_updated_at},
+    dispatch::ResolutionHistory,
+    store::{NotificationEntry, NotificationKey, NotificationLog, StoreError, next_updated_at},
     time::rfc3339_millis,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+
+#[async_trait::async_trait]
+impl<T: NotificationLog + ?Sized> ResolutionHistory for T {
+    type Error = StoreError;
+
+    async fn settle(&self) -> Result<(), StoreError> {
+        self.settle_notifications().await
+    }
+
+    fn owes(&self, key: &str, member: Fingerprint, now: DateTime<Utc>) -> bool {
+        self.notification(&NotificationKey::for_group(key.to_owned()))
+            .is_some_and(|entry| entry.knows(member, now))
+    }
+}
 
 pub(super) struct Update {
     pub firing: BTreeSet<Fingerprint>,

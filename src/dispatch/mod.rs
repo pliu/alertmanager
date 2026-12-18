@@ -5,6 +5,7 @@ mod prediction;
 mod router;
 mod scheduler;
 
+pub(crate) use admission::ResolutionHistory;
 #[cfg(test)]
 use handoff::Deadlines;
 use planning::Batch;
