@@ -11,6 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 impl NotificationEntry {
+    pub(super) fn reported(&self, fp: Fingerprint, now: DateTime<Utc>) -> bool {
+        self.knows(fp, now) && !self.muted.contains(&fp)
+    }
+
     fn deadline_ms(&self, fp: Fingerprint) -> i64 {
         self.unseen_until_ms
             .get(&fp)

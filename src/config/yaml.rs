@@ -12,6 +12,7 @@ pub(super) enum Shape {
     InhibitRule,
     Text,
     Duration,
+    PositiveInteger,
     Bool,
     Range,
 }
@@ -22,7 +23,13 @@ const ROUTING: (&str, Shape) = ("route", Route);
 pub(super) const TEAM: Shape = Map(&[ROUTING]);
 pub(super) const GENERAL: Shape = Map(&[
     ("teams_dir", Text),
-    ("global", Map(&[("resolve_timeout", Duration)])),
+    (
+        "global",
+        Map(&[
+            ("resolve_timeout", Duration),
+            ("max_notification_bytes", PositiveInteger),
+        ]),
+    ),
     ROUTING,
     ("inhibit_rules", List(&InhibitRule)),
     ("time_intervals", List(&INTERVAL)),
@@ -217,6 +224,9 @@ fn check_value(node: &Node<'_>, shape: Shape, problems: &mut Vec<Problem>) -> bo
             }
         }
         Text if !node.value.is_string() => return invalid(problems, "a string"),
+        PositiveInteger if !node.value.as_u64().is_some_and(|n| n > 0) => {
+            return invalid(problems, "a positive integer");
+        }
         Duration if !node.value.is_string() && node.value.as_u64() != Some(0) => {
             return invalid(problems, "a duration string or 0");
         }

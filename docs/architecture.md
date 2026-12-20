@@ -185,7 +185,7 @@ Silences, notification history and outbox entries belong to one data directory. 
 - Durations in configuration, flags and `amtool` use the Prometheus format: one or more number and unit pairs from large to small, such as `1h30m`. The units are `y` (365d), `w`, `d`, `h`, `m`, `s` and `ms`, and a plain `0` is valid.
 - Code that needs the current time takes a `Clock` (`fn now(&self) -> DateTime<Utc>`), so tests can control it. Timers use Tokio time, which tests can pause.
 - Library modules return typed errors made with `thiserror`. They do not panic on input.
-- Logs omit alert bodies. The development notification stream on stdout contains full snapshots.
+- Logs omit alert bodies. The development stream on stdout contains the same byte-limited snapshots as Kafka.
 
 ### Testing
 

@@ -88,9 +88,19 @@ fn loads_both_approved_examples() {
 }
 
 #[test]
+fn notification_budget_is_a_positive_byte_count() {
+    let yaml = |value| format!("global: {{max_notification_bytes: {value}}}\n{BASIC}");
+    assert_eq!(config(&yaml("2048")).global.max_notification_bytes, 2048);
+    for value in ["0", "-1", "4.5", "1MB", "true"] {
+        check_paths(&errors(&yaml(value)), &["global.max_notification_bytes"]);
+    }
+}
+
+#[test]
 fn defaults_and_warnings() {
     let minimal = config(BASIC);
     assert_eq!(minimal.global.resolve_timeout, Duration::from_secs(300));
+    assert_eq!(minimal.global.max_notification_bytes, 15_000_000);
     assert_eq!(minimal.route.group_by, GroupBy::Labels(BTreeSet::new()));
     assert_eq!(minimal.route.group_wait, Duration::from_secs(30));
     assert_eq!(minimal.route.group_interval, Duration::from_secs(300));

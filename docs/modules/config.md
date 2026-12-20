@@ -14,6 +14,7 @@ pub fn reload(path: &Path, previous: &Config) -> Result<Config, ConfigError>;
 
 pub struct Global {
     pub resolve_timeout: Duration,
+    pub max_notification_bytes: usize,
 }
 pub struct Config {
     pub global: Global,
@@ -75,6 +76,7 @@ pub struct Problem { pub path: String, pub message: String }
 teams_dir: teams
 global:
   resolve_timeout: 5m          # for alerts sent without an end time
+  max_notification_bytes: 15000000  # compact JSON budget per event
 
 route:                         # required
   name: fallback
@@ -130,6 +132,7 @@ General and team files use separate schemas for field validation and YAML error 
 - an undefined time interval, a duplicate route, rule or interval name, or an empty name
 - a `receivers` value other than a map with nonblank string keys and string values
 - `group_by` with `...` together with other names, or with a duplicate
+- A `global.max_notification_bytes` value other than a positive integer
 - `group_interval`, `repeat_interval` or `resolve_timeout` of zero (`group_wait` may be zero)
 
 Route and inhibition rules use CEL selectors. Matcher keys such as `matchers` and `source_match` are unknown fields. See the [selector examples](selector.md).

@@ -31,6 +31,9 @@ Scrape `GET /metrics`. See the [metric definitions](modules/server.md#metrics) a
 | `alertmanager_notifications_total{team,node}` | Queue publish calls started, including retries |
 | `alertmanager_notifications_acknowledged_total{team,node}` | Accepted publications, including intentional repeats. The event may still be waiting in memory. |
 | `alertmanager_notifications_failed_total{team,node}` | Unsuccessful or cancelled queue attempts. The event stays pending. |
+| `alertmanager_notifications_truncated_total{team,node}` | Confirmed outbox commits that omitted member details to fit the byte budget. |
+| `alertmanager_notification_alerts_truncated_total{team,node}` | Total members omitted across those commits. |
+| `alertmanager_notifications_too_large_total{team,node}` | Subset of failed attempts rejected for record or batch size. Each failed retry counts again. |
 | `alertmanager_outbox_pending` | Committed events awaiting acknowledgement or local removal, including in-flight events |
 | `alertmanager_outbox_oldest_age_seconds` | Age of the oldest pending group head since its decision, zero when empty |
 | `alertmanager_outbox_retries_total` | Additional queue attempts in this process. The first attempt after restart counts as a fresh attempt. |
@@ -75,6 +78,20 @@ A useful first check in Prometheus is to look for nodes with recent publication 
 ```promql
 sum by (team, node) (increase(alertmanager_notifications_failed_total[10m])) > 0
 ```
+
+Check for truncated notifications even when all queue attempts succeed. The notifier increments truncation counters once after observing a successful outbox commit. Publication retries and replays do not increment them. Cancellation or a crash before the notifier observes the commit can leave a gap.
+
+```promql
+sum by (team, node) (increase(alertmanager_notifications_truncated_total[10m])) > 0
+```
+
+Find routes where a size limit blocked publication.
+
+```promql
+sum by (team, node) (increase(alertmanager_notifications_too_large_total[10m])) > 0
+```
+
+Check the `Kafka delivery failed` log entries for the affected team and node. Use `event_id` to identify retries of the same snapshot. Compare `payload_bytes` and `key_bytes` with the producer and topic limits, allowing for Kafka framing. An oversized event keeps its place at the head of its group. Later events for that group wait, even resolutions. Other groups can still publish.
 
 Inspect selector errors separately. The fallback uses `team="shared"`. Map values do not appear in metric labels. One submission can fan out to several groups, and one delivery can contain many alerts. There is no expected one-to-one ratio.
 

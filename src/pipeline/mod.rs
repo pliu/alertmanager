@@ -63,7 +63,8 @@ struct PipelineResources {
     silences: Arc<Silences>,
     store: Arc<dyn StateStore>,
     clock: Arc<dyn Clock>,
-    notifier: Arc<Notifier>,
+    external_url: Url,
+    retention: Duration,
 }
 
 impl App {
@@ -95,21 +96,14 @@ impl App {
             stop,
             SHUTDOWN_GRACE,
         ));
-        let notifier = Arc::new(Notifier::build(
-            silences.clone(),
-            store.clone(),
-            clock.clone(),
-            external_url,
-            retention,
-            metrics.flushes.clone(),
-        ));
         let resources = Arc::new(PipelineResources {
             alerts: AlertStore::new(),
             metrics,
             silences,
             store,
             clock,
-            notifier,
+            external_url,
+            retention,
         });
         let pipeline = resources.build(config);
         pipeline.dispatcher.activate(&Default::default());
@@ -179,13 +173,29 @@ impl Pipeline {
 }
 
 impl PipelineResources {
+    fn notifier(&self, config: &Config) -> Notifier {
+        Notifier::build(
+            self.silences.clone(),
+            self.store.clone(),
+            self.clock.clone(),
+            self.external_url.clone(),
+            self.retention,
+            self.metrics.flushes.clone(),
+            config.global.max_notification_bytes,
+        )
+    }
+
     fn build(&self, config: Config) -> Arc<Pipeline> {
         let config = Arc::new(config);
         let router = Arc::new(Router::configured(&config, self.metrics.reporter.clone()));
         let inhibitor =
             Inhibitor::with_reporter(config.inhibit_rules.clone(), self.metrics.reporter.clone());
-        let dispatcher =
-            Dispatcher::staged(router, self.notifier.clone(), self.clock.clone(), inhibitor);
+        let dispatcher = Dispatcher::staged(
+            router,
+            Arc::new(self.notifier(&config)),
+            self.clock.clone(),
+            inhibitor,
+        );
         Arc::new(Pipeline { config, dispatcher })
     }
 }

@@ -1,6 +1,7 @@
 teams_dir: teams
 global:
   resolve_timeout: 5m
+  max_notification_bytes: 15000000
 route:
   name: fallback
   receivers: {slack: "#triage"}

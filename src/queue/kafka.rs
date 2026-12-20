@@ -94,16 +94,22 @@ async fn deliver(
     event: &Notification,
 ) -> Result<(), PublishError> {
     let payload = serde_json::to_vec(event).map_err(|_| PublishError::Rejected)?;
+    let payload_bytes = payload.len();
     let record = ProducerRecord::with_key(
         topic.to_owned(),
         Some(event.group_key.clone()),
         Some(payload),
     );
     let failed = |error: Error| {
-        tracing::warn!(%error, event_id = %event.id, "Kafka delivery failed");
+        tracing::warn!(
+            %error, event_id = %event.id,
+            team = event.team.as_deref().unwrap_or(crate::team::Scope::Shared.name()),
+            node = %event.node, payload_bytes, key_bytes = event.group_key.len(),
+            "Kafka delivery failed"
+        );
         match error {
             Error::ProducerBufferExhausted(_) => PublishError::Full,
-            Error::RecordTooLarge(_) | Error::RecordBatchTooLarge(_) => PublishError::Rejected,
+            Error::RecordTooLarge(_) | Error::RecordBatchTooLarge(_) => PublishError::TooLarge,
             _ => PublishError::Unknown,
         }
     };
@@ -117,13 +123,19 @@ async fn deliver(
 mod tests {
     use super::*;
     use crate::queue::Status;
-    use confluent_kafka::{common::errors::RecordTooLargeError, producer::MockProducer};
+    use confluent_kafka::{
+        common::errors::{RecordBatchTooLargeError, RecordTooLargeError},
+        producer::MockProducer,
+    };
 
     #[tokio::test]
     async fn delivery_requires_broker_ack_and_retries_the_identical_record() {
         let producer = MockProducer::with_auto_complete(false);
         let event = Notification {
             version: Notification::VERSION,
+            firing_count: 0,
+            resolved_count: 0,
+            truncated_alerts: 0,
             id: uuid::Uuid::new_v4(),
             created_at: chrono::Utc::now(),
             group_key: "team/payments/checkout:{}".into(),
@@ -137,16 +149,21 @@ mod tests {
             external_url: "http://localhost".into(),
             alerts: vec![],
         };
-        let mut first = std::pin::pin!(deliver(&producer, "notifications", &event));
-        assert!(futures_util::poll!(&mut first).is_pending());
-        assert!(producer.error_next(Error::RecordTooLarge(RecordTooLargeError::new("too large"))));
-        assert_eq!(first.await, Err(PublishError::Rejected));
+        for error in [
+            Error::RecordTooLarge(RecordTooLargeError::new("record too large")),
+            Error::RecordBatchTooLarge(RecordBatchTooLargeError::new("batch too large")),
+        ] {
+            let mut attempt = std::pin::pin!(deliver(&producer, "notifications", &event));
+            assert!(futures_util::poll!(&mut attempt).is_pending());
+            assert!(producer.error_next(error));
+            assert_eq!(attempt.await, Err(PublishError::TooLarge));
+        }
         let mut retry = std::pin::pin!(deliver(&producer, "notifications", &event));
         assert!(futures_util::poll!(&mut retry).is_pending());
         assert!(producer.complete_next());
         retry.await.unwrap();
         let records = producer.history();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 3);
         for record in records {
             assert_eq!(record.topic(), "notifications");
             assert_eq!(record.key(), Some(&event.group_key));

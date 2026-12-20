@@ -24,6 +24,8 @@ pub enum PublishError {
     Full,
     #[error("notification queue unavailable")]
     Unavailable,
+    #[error("notification exceeds the queue size limit")]
+    TooLarge,
     #[error("notification rejected by queue")]
     Rejected,
     #[error("queue acknowledgement unknown")]

@@ -66,6 +66,7 @@ pub(crate) struct Metrics {
 impl Metrics {
     pub(crate) fn new() -> Self {
         let registry = prometheus::Registry::new();
+        let publications = PublishMetrics::new(&registry);
         let alerts = register_int_gauge_vec_with_registry!(
             "alertmanager_alerts",
             "Number of firing alerts by state.",
@@ -186,6 +187,7 @@ impl Metrics {
             groups,
             rejected,
             flushes: FlushMetrics {
+                routes: publications.routes.clone(),
                 outcomes: flushes,
                 size: register_histogram_with_registry!(
                     HistogramOpts::new("alertmanager_group_size", "Members per group at flush start, before suppression.")
@@ -210,7 +212,7 @@ impl Metrics {
                 registry
             )
             .unwrap(),
-            publications: PublishMetrics::new(&registry),
+            publications,
             reporter: crate::selector_diagnostics::Reporter::new(selector_errors),
             registry,
             reload_successful,
@@ -228,7 +230,7 @@ impl Metrics {
 
     pub(crate) fn config_loaded(&self, config: &Config, now: DateTime<Utc>) {
         let _snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-        self.publications.configure(config);
+        self.publications.routes.configure(config);
         // A partial activation has new routes, but preserves the last clean timestamp.
         if config.report.is_partial() {
             self.reload_successful.set(0);
@@ -295,7 +297,7 @@ impl Metrics {
                 (now - old).num_milliseconds().max(0) as f64 / 1000.0
             }));
             let mut families = self.registry.gather();
-            self.publications.collect(&mut families);
+            self.publications.routes.collect(&mut families);
             families
         };
         let encoder = TextEncoder::new();
@@ -307,11 +309,16 @@ impl Metrics {
 
 #[derive(Clone)]
 pub(crate) struct FlushMetrics {
+    routes: publication::RouteMetrics,
     outcomes: IntCounterVec,
     size: Histogram,
 }
 
 impl FlushMetrics {
+    pub(crate) fn truncated(&self, route: &crate::config::RouteConfig, omitted: usize) {
+        self.routes.truncated(route, omitted);
+    }
+
     pub(crate) fn start(&self, members: usize) -> FlushObservation<'_> {
         self.size.observe(members as f64);
         FlushObservation {

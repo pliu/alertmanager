@@ -284,9 +284,9 @@ fn flush(alerts: Vec<Arc<Alert>>, now: DateTime<Utc>) -> Flush {
 #[test]
 fn snapshot_round_trips_with_frozen_status() {
     let flush = flush(vec![alert("n1", 0, 100)], at(0));
-    let event = Notification::snapshot(&flush, &flush.alerts, URL);
+    let event = Notification::snapshot(&flush, &flush.alerts, URL, None, usize::MAX).unwrap();
     let json = serde_json::to_value(&event).unwrap();
-    assert_eq!(json["version"], 2);
+    assert_eq!(json["version"], 3);
     assert_eq!(json["team"], serde_json::Value::Null);
     assert_eq!(json["node"], "fallback");
     assert_eq!(json["receivers"]["slack"], "db");
@@ -326,7 +326,7 @@ fn message_includes_all_selected_alerts_and_computes_status_across_the_group() {
         at(20),
     );
 
-    let event = Notification::snapshot(&flush, &flush.alerts, URL);
+    let event = Notification::snapshot(&flush, &flush.alerts, URL, None, usize::MAX).unwrap();
     let message = serde_json::to_value(&event).unwrap();
     assert_eq!(message["status"], "firing");
     assert_eq!(
@@ -355,7 +355,10 @@ fn message_includes_all_selected_alerts_and_computes_status_across_the_group() {
 
     // An alert ending exactly at flush time is resolved, even with only resolved alerts selected.
     let selected = [resolved];
-    let message = serde_json::to_value(Notification::snapshot(&flush, &selected, URL)).unwrap();
+    let message = serde_json::to_value(
+        Notification::snapshot(&flush, &selected, URL, None, usize::MAX).unwrap(),
+    )
+    .unwrap();
     assert_eq!(message["status"], "resolved");
     assert_eq!(message["alerts"][0]["status"], "resolved");
     assert_eq!(message["alerts"][0]["endsAt"], "2026-01-01T10:00:20.000Z");
@@ -511,4 +514,59 @@ fn shorter_intervals_preserve_unseen_member_deadline() {
     assert!(!persisted.knows(fp, at(3600)));
     assert!(persisted.knows(observed, at(69)));
     assert!(!persisted.knows(observed, at(70)));
+}
+
+#[test]
+fn byte_budget_prioritizes_changes_and_counts_exact_json_bytes() {
+    let repeat = alert("repeat", -10, 100);
+    let resolved = alert("ended", -5, 2);
+    let new = alert("new-東京\"\n", 0, 100);
+    let previous = entry(fingerprints(&[repeat.clone(), resolved.clone()]), at(0));
+    let group = flush(vec![repeat, resolved, new], at(3));
+    let snapshot =
+        |limit| Notification::snapshot(&group, &group.alerts, URL, Some(&previous), limit).unwrap();
+    let full = snapshot(usize::MAX);
+    let len = |event: &Notification| serde_json::to_vec(event).unwrap().len();
+    assert_eq!(
+        (
+            full.firing_count,
+            full.resolved_count,
+            full.truncated_alerts
+        ),
+        (2, 1, 0)
+    );
+    for omitted in 0..=3 {
+        // The oldest is a repeat, followed by a resolution, then a new firing.
+        let mut expected = full.clone();
+        expected.alerts.drain(..omitted);
+        expected.truncated_alerts = omitted;
+        let limit = len(&expected);
+        let actual = snapshot(limit);
+        assert_eq!(len(&actual), limit);
+        assert_eq!(actual.alerts, expected.alerts);
+        assert_eq!(actual.truncated_alerts, omitted);
+        assert_eq!(actual.common_labels, full.common_labels);
+        assert_eq!(actual.common_annotations, full.common_annotations);
+        assert_eq!(actual.status, crate::queue::Status::Firing);
+        assert!(len(&snapshot(limit - 1)) < limit);
+    }
+}
+
+#[test]
+fn omits_large_members_and_accounts_for_changes_in_truncation_digits() {
+    let mut huge = alert("large", -1, 100);
+    Arc::make_mut(&mut huge).generator_url = "x".repeat(5000);
+    let mut members = vec![huge];
+    members.extend((0..10).map(|index| alert(&format!("n{index}"), index, 100)));
+    let group = flush(members, at(10));
+    let snapshot = |limit| Notification::snapshot(&group, &group.alerts, URL, None, limit).unwrap();
+    let mut expected = snapshot(usize::MAX);
+    expected.alerts = expected.alerts[1..3].to_vec();
+    expected.truncated_alerts = 9;
+    let limit = serde_json::to_vec(&expected).unwrap().len();
+    let actual = snapshot(limit);
+    assert_eq!(actual.alerts, expected.alerts);
+    assert_eq!(actual.truncated_alerts, 9);
+    assert_eq!(actual.firing_count, 11);
+    assert_eq!(snapshot(limit - 1).truncated_alerts, 10);
 }

@@ -30,6 +30,7 @@ use yaml::Node;
 pub struct Global {
     #[serde(serialize_with = "serialize_duration")]
     pub resolve_timeout: Duration,
+    pub max_notification_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -134,6 +135,11 @@ fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> 
     let resolve_timeout = root.get("global").map_or(DEFAULT_RESOLVE, |global| {
         validation.duration(&global, "resolve_timeout", DEFAULT_RESOLVE, false)
     });
+    let max_notification_bytes = root
+        .get("global")
+        .and_then(|global| global.get("max_notification_bytes"))
+        .and_then(|limit| limit.decode(&mut validation))
+        .unwrap_or(15_000_000);
 
     let mut time_intervals = BTreeMap::new();
     let mut interval_names = BTreeSet::new();
@@ -180,7 +186,10 @@ fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> 
         });
     }
     Ok(Config {
-        global: Global { resolve_timeout },
+        global: Global {
+            resolve_timeout,
+            max_notification_bytes,
+        },
         route: route
             .expect("validated configuration has a root route")
             .into_fallback(),

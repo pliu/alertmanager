@@ -545,6 +545,9 @@ fn decision() -> (NotificationEntry, Notification) {
     let history = notification("group", NOW);
     let event = Notification {
         version: Notification::VERSION,
+        firing_count: 0,
+        resolved_count: 0,
+        truncated_alerts: 0,
         id: Uuid::new_v4(),
         created_at: NOW,
         team: Some("ops".into()),

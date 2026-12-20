@@ -153,7 +153,7 @@ fn assert_initial_metrics(scrape: &Scrape) {
         r#"{node="port",team="data"}"#,
         r#"{node="scheduled",team="data"}"#,
     ];
-    let specs: [(&str, &str, &[&str]); 22] = [
+    let specs: &[(&str, &str, &[&str])] = &[
         (
             "alerts",
             "gauge",
@@ -217,6 +217,9 @@ fn assert_initial_metrics(scrape: &Scrape) {
         ("outbox_storage_failures_total", "counter", &[""]),
         ("notifications_total", "counter", nodes),
         ("notifications_failed_total", "counter", nodes),
+        ("notifications_too_large_total", "counter", nodes),
+        ("notifications_truncated_total", "counter", nodes),
+        ("notification_alerts_truncated_total", "counter", nodes),
         ("notifications_acknowledged_total", "counter", nodes),
         ("notification_latency_seconds", "histogram", &[]),
         ("group_size", "histogram", &[]),
@@ -238,7 +241,7 @@ fn assert_initial_metrics(scrape: &Scrape) {
         ("build_info", "gauge", &[&build]),
     ];
     assert_eq!(scrape.types.len(), specs.len());
-    for (name, kind, labels) in specs {
+    for &(name, kind, labels) in specs {
         assert_eq!(scrape.types[name], kind, "{name}");
         let expected = labels.iter().map(|suffix| format!("{name}{suffix}"));
         let actual = scrape.samples.keys().filter(|series| {
@@ -284,7 +287,7 @@ async fn metrics_report_current_state_and_lifecycle_events() {
         async fn publish(&self, _: Arc<Notification>) -> Result<(), PublishError> {
             match self.attempts.fetch_add(1, Ordering::Relaxed) {
                 0 | 1 | 3 | 5 => Ok(()),
-                2 => Err(PublishError::Full),
+                2 => Err(PublishError::TooLarge),
                 4 => {
                     self.in_flight.notify_one();
                     Err(PublishError::Unavailable)
@@ -420,7 +423,7 @@ time_intervals:
     }
 
     let pipeline = app.active_pipeline().await;
-    let notifier = &app.runtime.resources.notifier;
+    let notifier = app.runtime.resources.notifier(&pipeline.config);
     let flush = |name: &str| {
         let group = pipeline
             .groups()
@@ -492,6 +495,8 @@ time_intervals:
     }
 
     assert_eq!(previous.samples["outbox_pending"], 1.0);
+    let too_large = format!("notifications_too_large_total{QUEUE}");
+    assert_eq!(previous.samples[&too_large], 1.0);
     timeout(DEADLINE, async {
         while app.outbox_stats().pending > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -507,6 +512,7 @@ time_intervals:
     timeout(DEADLINE, queue.in_flight.notified()).await.unwrap();
     let cancelled = Scrape::get(&router).await;
     cancelled.delivery_delta(&recovered, 1.0, 1.0);
+    assert_eq!(cancelled.samples[&too_large], 1.0);
     assert_eq!(queue.attempts.load(Ordering::Relaxed), 5);
 
     clock.0.store(10, Ordering::Relaxed);

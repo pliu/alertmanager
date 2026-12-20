@@ -19,6 +19,7 @@ fn notifier(store: Arc<Store>) -> Notifier {
         URL.parse().unwrap(),
         REPEAT,
         Metrics::new().flushes,
+        15_000_000,
     )
 }
 
@@ -74,7 +75,7 @@ async fn memory_queue_preserves_fifo_and_reports_full_and_closed() {
     let (queue, mut events) = queue::in_memory(2.try_into().unwrap());
     let event = |time| {
         let group = flush(vec![alert("n", -1, 1)], at(time));
-        Arc::new(Notification::snapshot(&group, &group.alerts, URL))
+        Arc::new(Notification::snapshot(&group, &group.alerts, URL, None, usize::MAX).unwrap())
     };
     let first = event(0);
     let second = event(2);
@@ -379,16 +380,19 @@ fn retired_routes_do_not_reappear_on_completion_or_retry() {
     };
     load("fallback");
     let group = flush(vec![alert("a", -1, 1)], at(0));
-    let event = Notification::snapshot(&group, &group.alerts, URL);
+    let event = Notification::snapshot(&group, &group.alerts, URL, None, usize::MAX).unwrap();
     let pending = Publication::start(&metrics.publications, &event);
     assert!(
         scrape().contains(r#"alertmanager_notifications_total{node="fallback",team="shared"} 1"#)
     );
     load("renamed");
-    pending.succeed();
+    pending.finish(Ok(()));
     drop(Publication::start(&metrics.publications, &event));
     let after = scrape();
     assert!(!after.contains(r#"node="fallback""#));
+    assert!(after.contains(
+        r#"alertmanager_notifications_too_large_total{node="_retired",team="_retired"} 0"#
+    ));
     for counter in [
         "notifications_total",
         "notifications_acknowledged_total",
@@ -462,4 +466,80 @@ async fn a_flush_deadline_is_distinct_from_cancellation() {
     assert_eq!(n.flushes.count("timeout"), 1);
     assert_eq!(n.flushes.count("interrupted"), 0);
     assert_eq!(n.flushes.count("failed"), 0);
+}
+
+#[tokio::test]
+async fn truncated_summary_tracks_every_firing_and_resolves_the_whole_group() {
+    let store = Arc::new(Store::in_memory());
+    let mut publisher = notifier(store.clone());
+    let metrics = Metrics::new();
+    metrics.config_loaded(
+        &config::general_fixture("route: {name: fallback}").unwrap(),
+        at(0),
+    );
+    publisher.flushes = metrics.flushes.clone();
+    let members: Vec<_> = ["one", "two"]
+        .map(|node| {
+            let mut member = alert(node, -1, 1);
+            Arc::make_mut(&mut member)
+                .annotations
+                .insert("large".into(), "x".repeat(4096));
+            member
+        })
+        .into();
+    let group = || flush(members.clone(), at(0));
+    let key = group().group_key;
+    publisher.max_notification_bytes = 1;
+    let error = publisher.flush(group()).await.unwrap_err();
+    assert!(error.to_string().contains("max_notification_bytes"));
+    assert_eq!(store.stats().pending, 0);
+    assert!(store.notification(&key).is_none());
+
+    publisher.max_notification_bytes = 600;
+    publisher.flush(group()).await.unwrap();
+    assert_eq!(
+        store.notification(&key).unwrap().firing,
+        fingerprints(&members)
+    );
+    publisher.flush(group()).await.unwrap();
+    publisher.flush(flush(members, at(2))).await.unwrap();
+    assert_eq!(store.stats().pending, 2);
+    for (status, firing, resolved) in [(Status::Firing, 2, 0), (Status::Resolved, 0, 2)] {
+        let event = store
+            .heads(&Default::default(), 1)
+            .await
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+        assert_eq!(event.group_key, key);
+        assert_eq!(event.receivers["slack"], "db");
+        assert_eq!(event.status, status);
+        assert_eq!(
+            (
+                event.firing_count,
+                event.resolved_count,
+                event.truncated_alerts
+            ),
+            (firing, resolved, 2)
+        );
+        assert!(event.alerts.is_empty() && event.common_annotations.is_empty());
+        assert!(serde_json::to_vec(&event).unwrap().len() <= 600);
+        store.acknowledge(&event).await.unwrap();
+    }
+    let scrape = String::from_utf8(
+        metrics
+            .encode(crate::metrics::MetricsSnapshot {
+                now: at(2),
+                ..Default::default()
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(scrape.contains(
+        r#"alertmanager_notifications_truncated_total{node="fallback",team="shared"} 2"#
+    ));
+    assert!(scrape.contains(
+        r#"alertmanager_notification_alerts_truncated_total{node="fallback",team="shared"} 4"#
+    ));
 }

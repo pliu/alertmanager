@@ -33,7 +33,7 @@ async fn expect_delivery(
     let delivery = server.next_delivery().await;
     let body = &delivery.body;
     assert_eq!(body["receivers"]["slack"], format!("shared/{receiver}"));
-    assert_eq!(body["version"], 2);
+    assert_eq!(body["version"], 3);
     assert_eq!(body["status"], status);
     assert_eq!(body["groupLabels"], json!({"alertname": "InstanceDown"}));
     let alerts = body["alerts"].as_array().unwrap();
@@ -80,6 +80,36 @@ async fn silence(server: &Harness) -> String {
 fn resolved(mut alert: Value, end: DateTime<Utc>) -> Value {
     alert["endsAt"] = json!(end.to_rfc3339_opts(SecondsFormat::Millis, true));
     alert
+}
+
+#[tokio::test]
+async fn notification_budget_limits_details_but_preserves_live_groups_and_resolutions() {
+    let mut server = start().await;
+    server.configure(PRIMARY, NO_REPEAT, "global: {max_notification_bytes: 1200}");
+    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    let mut large = alert("large");
+    large["annotations"] = json!({"summary": "東京".repeat(500)});
+    let members = [large, alert("small")];
+    server.ingest(&members).await;
+    let firing = expect_delivery(&mut server, PRIMARY, "firing", &["small"]).await;
+    assert_eq!(firing.body["firingCount"], 2);
+    assert_eq!(firing.body["resolvedCount"], 0);
+    assert_eq!(firing.body["truncatedAlerts"], 1);
+    assert!(serde_json::to_vec(&firing.body).unwrap().len() <= 1200);
+
+    let live = get_json(&server, "/api/v2/alerts/groups?team=test&node=main").await;
+    assert_eq!(live[0]["groupKey"], firing.body["groupKey"]);
+    assert_eq!(live[0]["alerts"].as_array().unwrap().len(), 2);
+
+    server.configure(PRIMARY, NO_REPEAT, "global: {max_notification_bytes: 8000}");
+    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    let end = Utc::now();
+    server.ingest(&members.map(|a| resolved(a, end))).await;
+    let resolved = expect_delivery(&mut server, PRIMARY, "resolved", &["large", "small"]).await;
+    assert_eq!(resolved.body["groupKey"], firing.body["groupKey"]);
+    assert_eq!(resolved.body["firingCount"], 0);
+    assert_eq!(resolved.body["resolvedCount"], 2);
+    assert_eq!(resolved.body["truncatedAlerts"], 0);
 }
 
 #[tokio::test]

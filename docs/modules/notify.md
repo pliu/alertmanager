@@ -6,7 +6,7 @@ Alertmanager publishes one event per due group. It copies the matching node’s 
 
 At flush time the notifier evaluates node time intervals, the owning team’s silences and global inhibition. It compares the remaining alerts with the latest locally committed firing set for the `groupKey`.
 
-- Publish when an eligible firing fingerprint is new, a previously committed member resolves, or an unchanged firing set reaches `repeat_interval`. Every publication includes all currently eligible firing members and only the eligible resolutions for members whose firing was committed for this group.
+- Publish when an eligible firing fingerprint is new, a previously committed member resolves, or an unchanged firing set reaches `repeat_interval`. Count all currently eligible firing members and only the eligible resolutions for members whose firing was committed for this group. The byte budget limits which details go into the event.
 - Skip empty and unchanged sets between repeats. A muted resolution retires the firing fingerprint without publishing it or resetting the last notification time.
 - Classification separates firing and resolved members by suppression. History uses the muted firing fingerprints directly. A sibling publication preserves the obligation to resolve previously published members that are muted but still firing. If they become eligible while still firing, publish them again. Before skipping an eligible firing or a resolution, wait for selected writes and recheck any changed history. A cancelled flush can still finish its disk transaction. A history conflict triggers one fresh decision with the same classified members. An I/O error leaves the retry to the group timer.
 - Preserve unreplayed members of a partially rebuilt group after restart until their original expiry. A publication for a sibling does not extend their deadline.
@@ -35,7 +35,7 @@ This is at-least-once publication after commit, assuming storage survives and th
 
 Alert ingestion and group timers remain in memory. A crash before commit can lose a decision. If a local transaction fails, the group retains its members and evaluates current state on its next flush. A subsequent change can supersede an uncommitted firing. Disk exhaustion can prevent new commits or removal of acknowledged events. There is no age or size eviction policy for pending records. Monitor [outbox metrics and disk capacity](../observability.md).
 
-## Event version 2
+## Event version 3
 
 The public `Notification` and `NotificationAlert` structs serialize to JSON. All times use UTC RFC 3339 with milliseconds.
 
@@ -45,10 +45,12 @@ The public `Notification` and `NotificationAlert` structs serialize to JSON. All
 | `team`, `node` | Owning team (null for the general fallback) and named node |
 | `receivers` | The node’s own string map, for example `{"slack":"#payments-on-call","pagerduty":"payments"}`. An omitted map becomes `{}`. |
 | `groupKey`, `groupLabels` | Stable group identity and grouping labels |
-| `status`, `commonLabels`, `commonAnnotations`, `externalURL` | Status is `firing` if any included alert is firing. Each common map contains only entries with the same key and value on every included member. |
+| `status`, `commonLabels`, `commonAnnotations`, `externalURL` | Status is `firing` if any eligible alert is firing, including omitted ones. Each common map contains only entries with the same key and value on every eligible member. |
+| `firingCount`, `resolvedCount` | Number of eligible firing and resolved members before truncation |
+| `truncatedAlerts` | Number of omitted members. Equals `firingCount + resolvedCount - alerts.length`. |
 | `alerts` | Members ordered by start time and fingerprint, with `fingerprint`, `status`, member-specific `labels` and `annotations`, `startsAt`, `endsAt` and `generatorURL` |
 
-Version 2 stores shared labels and annotations once per notification. A key missing from even one member stays on the members that have it. A single-alert event has empty member maps. The fingerprint still identifies the complete label set. The common maps can change between notifications for the same group.
+The event stores shared labels and annotations once per notification. A key missing from even one member stays on the members that have it. A single-alert event has empty member maps. The fingerprint still identifies the complete label set. The common maps can change between notifications for the same group.
 
 To reconstruct a member, merge this event's `commonLabels` with its `labels` and `commonAnnotations` with its `annotations`. Rust consumers can call `event.full_labels(member)` and `event.full_annotations(member)`. For JSON lines, this jq filter expands all members while preserving the rest of the event.
 
@@ -60,6 +62,18 @@ jq -c '.commonLabels as $labels | .commonAnnotations as $annotations |
 The snapshot is compact before the outbox transaction, so redb, Kafka and stdout use the same representation. Pending snapshots keep their original version on retry. Alert ingestion and the alerts API still use complete maps.
 
 Use the recorded status even if a firing member's `endsAt` passes while waiting. The event preserves its actual or defaulted expiry. Each consumer reads its key from the event and can skip events that omit it. Keep credentials in the consumer.
+
+### Notification byte budget
+
+`global.max_notification_bytes` is a positive integer in the general file. It defaults to 15,000,000 bytes per compact UTF-8 JSON value, including the envelope, escaping, counts and separators. Leave room for the Kafka key and framing below the producer and broker limits. The stdout line terminator is outside this budget. Reload changes the budget for new snapshots only.
+
+Before the redb transaction, the notifier computes group status, counts and common fields across all eligible members. It then considers newly firing or newly unmuted alerts first, followed by eligible resolutions and then repeat firings. Within each category, earlier starts take precedence, with fingerprints breaking ties. If one member is too large, the notifier skips it and continues with the next. The retained array stays sorted by start and fingerprint.
+
+If the envelope alone exceeds the limit, the notifier emits a summary with no members, empty common maps and an empty external URL. It can also clear `groupLabels` to fit. The summary preserves the group key, team, node, receivers, status and counts. If those essentials exceed the limit, the flush fails before commit, history stays unchanged and the group timer can try again. Check `alertmanager_group_flushes_total{outcome="failed"}` and the server log.
+
+Use the top-level `status` to open or close incidents keyed by `groupKey`. A missing member does not imply resolution. Even an omitted firing enters deduplication history, so the member may resolve before any event shows its firing details. A later resolution can include that member or omit it again. Suppression rules still apply to resolutions. The [group API](api.md#querying-firing-groups) shows current firing members, not historical membership.
+
+Version 3 requires the count fields. Drain pending events before upgrading from an earlier event schema. Verify `alertmanager_outbox_pending == 0` after quiescing new publications.
 
 ## Development queue
 
@@ -89,6 +103,8 @@ The [queue adapter](../../src/queue/kafka.rs) uses [Confluent’s native Rust cl
 
 A successful `send().await` returns a delivery future. Only a successful `get().await` on that future lets the publisher remove the event. The outer 30-second deadline covers the entire attempt, including initialization. A timeout leaves the original JSON snapshot in redb for retry. After the publisher’s shutdown grace period the server closes the producer without a second drain.
 
-The kind broker disables automatic topic creation and raises `message.max.bytes` to 16 MiB. The [Kafka default](https://kafka.apache.org/41/configuration/broker-configs/#message.max.bytes) is about 1 MiB per batch. The producer cannot raise that limit. For another cluster, check the topic’s `max.message.bytes` and broker settings before publishing large groups. An oversized snapshot stays pending and blocks later events for that group. Monitor outbox age and publish failures.
+The kind broker disables automatic topic creation and raises `message.max.bytes` to 16 MiB. The [Kafka default](https://kafka.apache.org/41/configuration/broker-configs/#message.max.bytes) is about 1 MiB per batch. The producer cannot raise that limit. For another cluster, check the topic’s `max.message.bytes` and broker settings before publishing large groups.
+
+The adapter maps `RecordTooLarge` and `RecordBatchTooLarge` to `PublishError::TooLarge` at enqueue or acknowledgement. Each rejected attempt increments both `alertmanager_notifications_too_large_total` and `alertmanager_notifications_failed_total`. The outbox retries the same complete event with the usual backoff. It blocks later events for that group until publication succeeds. See [operator checks](../observability.md#checks-for-operators) for diagnosis.
 
 Delivery remains at least once. A crash after broker acknowledgement and before outbox deletion can replay the same ID. Consumers should deduplicate by `id`, preserve per-group ordering and keep the partition count stable. Use one consumer group per integration that needs a copy. See [Kafka partitions and consumer groups](https://kafka.apache.org/41/getting-started/introduction/) and [producer configuration](https://kafka.apache.org/41/configuration/producer-configs/).

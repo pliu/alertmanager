@@ -18,6 +18,10 @@ pub struct Notification {
     pub group_labels: BTreeMap<String, String>,
     pub receivers: BTreeMap<String, String>,
     pub status: Status,
+    /// Eligible members before applying the notification byte budget.
+    pub firing_count: usize,
+    pub resolved_count: usize,
+    pub truncated_alerts: usize,
     pub common_labels: BTreeMap<String, String>,
     pub common_annotations: BTreeMap<String, String>,
     #[serde(rename = "externalURL")]
@@ -26,7 +30,7 @@ pub struct Notification {
 }
 
 impl Notification {
-    pub const VERSION: u8 = 2;
+    pub const VERSION: u8 = 3;
 
     /// Reconstruct the original labels of a member of this notification.
     pub fn full_labels(&self, alert: &NotificationAlert) -> BTreeMap<String, String> {

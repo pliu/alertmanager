@@ -133,13 +133,13 @@ async fn send(
             .ok()
             .and_then(Result::ok)
             .unwrap_or(Err(PublishError::Unknown));
+    publication.finish(result);
     if let Err(err) = result {
         let delay = previous.map_or(FIRST_RETRY, |prev| (prev * 2).min(MAX_RETRY));
         tracing::warn!(%err, event_id = %event.id, ?delay, "queue publish failed, retaining event");
         outbox.defer(&event, Instant::now() + delay);
         return (event.id, Some(delay));
     }
-    publication.succeed();
     // Retry a failed local delete without resending an acknowledged record.
     loop {
         let ack = std::panic::AssertUnwindSafe(async { outbox.acknowledge(&event).await });

@@ -134,6 +134,17 @@ For `/alerts`, the `team` and `receiver` filters select matching destinations. A
 
 For `/alerts/groups`, receiver filtering checks the group’s node. Each group uses its team’s silences and its node’s time windows. Groups with empty receiver maps remain visible without a receiver filter. Groups without remaining alerts are omitted.
 
+### Querying firing groups
+
+List current firing groups for the payments team in kind. Omit `team` to include all teams and the fallback. Add `&node=checkout` to select one node.
+
+```sh
+curl -fsS 'http://127.0.0.1:8081/alertmanager/api/v2/alerts/groups?team=payments' |
+  jq '.[] | {groupKey, node, firing: (.alerts | length)}'
+```
+
+Remove the jq filter for complete alert details. The API includes suppressed firing alerts by default. Add `&silenced=false&inhibited=false&muted=false` for eligible firing alerts only. A route is time-muted while a mute interval matches or while none of its configured active intervals match. The API reflects live state even when the last notification was truncated or still awaits publication. It does not recover past membership.
+
 ### Silences
 
 Request:

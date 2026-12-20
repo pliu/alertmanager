@@ -147,6 +147,9 @@ Each `App` owns its registry and selector diagnostics. Reloads reuse both. See [
 | `alertmanager_notifications_total` | Counter | `team`, `node` |
 | `alertmanager_notifications_acknowledged_total` | Counter | `team`, `node` |
 | `alertmanager_notifications_failed_total` | Counter | `team`, `node` |
+| `alertmanager_notifications_truncated_total` | Counter | `team`, `node` |
+| `alertmanager_notification_alerts_truncated_total` | Counter | `team`, `node` |
+| `alertmanager_notifications_too_large_total` | Counter | `team`, `node` |
 | `alertmanager_notification_latency_seconds` | Histogram | |
 | `alertmanager_outbox_pending` | Gauge | |
 | `alertmanager_outbox_oldest_age_seconds` | Gauge | |
@@ -158,4 +161,4 @@ Each `App` owns its registry and selector diagnostics. Reloads reuse both. See [
 | `alertmanager_config_last_reload_success_timestamp_seconds` | Gauge | |
 | `alertmanager_build_info` | Gauge, always 1 | `version`, `revision` |
 
-Gauges for alerts, silences and groups are computed when metrics are requested. `notifications_total` counts publish calls. `notifications_acknowledged_total` counts successful queue handoffs. `notifications_failed_total` counts errors and cancellations. Latency measures the publish call. External delivery and local history writes are separate from queue acknowledgement.
+Gauges for alerts, silences and groups are computed when metrics are requested. `notifications_total` counts publish calls. `notifications_acknowledged_total` counts successful queue handoffs. `notifications_failed_total` counts errors and cancellations. Its subset `notifications_too_large_total` counts each attempt rejected for size, including retries. Latency measures the publish call. External delivery and local history writes are separate from queue acknowledgement.

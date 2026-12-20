@@ -1,5 +1,6 @@
 //! Keep live queue attribution bounded by the current routing configuration.
 use crate::config::Config;
+use crate::queue::PublishError;
 use prometheus::{
     Histogram, HistogramOpts, HistogramTimer, IntCounter, Registry,
     proto::{Counter, LabelPair, Metric, MetricFamily, MetricType},
@@ -16,6 +17,9 @@ type Route = [String; 2];
 struct Counts {
     started: u64,
     failed: u64,
+    too_large: u64,
+    truncated: u64,
+    omitted: u64,
     acknowledged: u64,
 }
 
@@ -25,10 +29,29 @@ struct Routes {
     retired: Counts,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct RouteMetrics(Arc<Mutex<Routes>>);
+
+impl RouteMetrics {
+    fn record(&self, route: &Route, increment: impl FnOnce(&mut Counts)) {
+        let mut routes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Routes { active, retired } = &mut *routes;
+        increment(active.get_mut(route).unwrap_or(retired));
+    }
+
+    pub(super) fn truncated(&self, route: &crate::config::RouteConfig, omitted: usize) {
+        let key = [route.scope().name().to_owned(), route.name.clone()];
+        self.record(&key, |c| {
+            c.truncated += 1;
+            c.omitted += omitted as u64;
+        });
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PublishMetrics {
     pub(crate) retries: IntCounter,
-    routes: Arc<Mutex<Routes>>,
+    pub(super) routes: RouteMetrics,
     pub(crate) storage_failed: IntCounter,
     notification_latency: Histogram,
 }
@@ -50,7 +73,7 @@ impl PublishMetrics {
                 registry
             )
             .unwrap(),
-            routes: Arc::default(),
+            routes: RouteMetrics::default(),
             storage_failed: register_int_counter_with_registry!(
                 "alertmanager_outbox_storage_failures_total",
                 "Failed publisher reads or removals.",
@@ -60,9 +83,11 @@ impl PublishMetrics {
             notification_latency,
         }
     }
+}
 
+impl RouteMetrics {
     pub(super) fn configure(&self, config: &Config) {
-        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut routes = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = BTreeMap::new();
         config.visit_routes(&crate::team::TeamFilter::All, |scope, route| {
             let key = [scope.name().to_owned(), route.name.clone()];
@@ -72,18 +97,11 @@ impl PublishMetrics {
         routes.active = next;
     }
 
-    // Recheck on completion. A publication can outlive its route.
-    fn record(&self, route: &Route, increment: impl FnOnce(&mut Counts)) {
-        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-        let Routes { active, retired } = &mut *routes;
-        increment(active.get_mut(route).unwrap_or(retired));
-    }
-
     // prometheus 0.14 hashes consecutive label values without a separator.
     // Keep tuple keys all the way to the exposition boundary.
     pub(super) fn collect(&self, families: &mut Vec<MetricFamily>) {
         let counts = {
-            let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            let routes = self.0.lock().unwrap_or_else(|e| e.into_inner());
             let mut counts = routes.active.clone();
             counts.insert(["_retired".into(), "_retired".into()], routes.retired);
             counts
@@ -114,6 +132,21 @@ impl PublishMetrics {
             |c| c.failed,
         );
         append(
+            "alertmanager_notifications_too_large_total",
+            "Queue publish attempts rejected for exceeding a record or batch size limit.",
+            |c| c.too_large,
+        );
+        append(
+            "alertmanager_notifications_truncated_total",
+            "Committed notifications with alert details omitted by the byte budget.",
+            |c| c.truncated,
+        );
+        append(
+            "alertmanager_notification_alerts_truncated_total",
+            "Alert details omitted from committed notifications by the byte budget.",
+            |c| c.omitted,
+        );
+        append(
             "alertmanager_notifications_acknowledged_total",
             "Number of notifications accepted by the queue.",
             |c| c.acknowledged,
@@ -132,7 +165,7 @@ fn label(name: &str, value: &str) -> LabelPair {
 pub(crate) struct Publication<'a> {
     metrics: &'a PublishMetrics,
     route: [String; 2],
-    succeeded: bool,
+    result: Result<(), PublishError>,
     _timer: HistogramTimer,
 }
 
@@ -148,27 +181,30 @@ impl<'a> Publication<'a> {
                 .unwrap_or_else(|| crate::team::Scope::Shared.name().into()),
             event.node.clone(),
         ];
-        metrics.record(&route, |c| c.started += 1);
+        metrics.routes.record(&route, |c| c.started += 1);
         Self {
             metrics,
             route,
-            succeeded: false,
+            result: Err(PublishError::Unknown),
             _timer: metrics.notification_latency.start_timer(),
         }
     }
 
-    pub(crate) fn succeed(mut self) {
-        self.succeeded = true;
+    pub(crate) fn finish(mut self, result: Result<(), PublishError>) {
+        self.result = result;
     }
 }
 
 impl Drop for Publication<'_> {
     fn drop(&mut self) {
-        self.metrics.record(&self.route, |c| {
-            if self.succeeded {
-                c.acknowledged += 1;
-            } else {
+        self.metrics.routes.record(&self.route, |c| {
+            if let Err(error) = self.result {
                 c.failed += 1;
+                if error == PublishError::TooLarge {
+                    c.too_large += 1;
+                }
+            } else {
+                c.acknowledged += 1;
             }
         });
     }

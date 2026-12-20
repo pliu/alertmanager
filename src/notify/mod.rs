@@ -25,6 +25,15 @@ pub(crate) struct Notifier {
     clock: Arc<dyn Clock>,
     external_url: String,
     retention: Duration,
+    max_notification_bytes: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum CommitError {
+    #[error("notification transaction failed: {0}")]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Snapshot(#[from] snapshot::SnapshotError),
 }
 
 #[derive(Default)]
@@ -53,6 +62,7 @@ impl Notifier {
         external_url: Url,
         retention: Duration,
         flushes: crate::metrics::FlushMetrics,
+        max_notification_bytes: usize,
     ) -> Self {
         Self {
             flushes,
@@ -61,6 +71,7 @@ impl Notifier {
             clock,
             external_url: normalize_external_url(&external_url),
             retention,
+            max_notification_bytes,
         }
     }
     async fn classify(&self, flush: &Flush) -> FlushAlerts {
@@ -96,17 +107,19 @@ impl Notifier {
         // A previously cancelled write can win between the read and commit.
         // Re-evaluate once with the same pinned members and suppression state.
         match self.attempt(flush, &alerts).await {
-            Err(StoreError::StaleNotification) => self.attempt(flush, &alerts).await,
+            Err(CommitError::Store(StoreError::StaleNotification)) => {
+                self.attempt(flush, &alerts).await
+            }
             result => result,
         }
-        .map_err(|err| format!("notification transaction failed: {err}"))
+        .map_err(|err| err.to_string())
     }
 
     async fn attempt(
         &self,
         flush: &Flush,
         alerts: &FlushAlerts,
-    ) -> Result<&'static str, StoreError> {
+    ) -> Result<&'static str, CommitError> {
         let skipped = if alerts.firing.is_empty() && alerts.resolved.is_empty() {
             "suppressed"
         } else {
@@ -142,7 +155,13 @@ impl Notifier {
                 published,
             } => (
                 Update::sent(flush, entry.as_deref(), published, &alerts.muted_firing),
-                Some(Notification::snapshot(flush, &outgoing, &self.external_url)),
+                Some(Notification::snapshot(
+                    flush,
+                    &outgoing,
+                    &self.external_url,
+                    entry.as_deref(),
+                    self.max_notification_bytes,
+                )?),
             ),
         };
         let next = update.entry(
@@ -157,7 +176,11 @@ impl Notifier {
             Some(crate::notification_event::Status::Resolved) => "resolved",
             None => "history_only",
         };
+        let omitted = event.as_ref().map_or(0, |event| event.truncated_alerts);
         self.store.commit_notification(entry, next, event).await?;
+        if omitted > 0 {
+            self.flushes.truncated(&flush.route, omitted);
+        }
         Ok(outcome)
     }
 }
