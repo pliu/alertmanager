@@ -25,12 +25,32 @@ pub struct Notification {
     pub alerts: Vec<NotificationAlert>,
 }
 
+impl Notification {
+    pub const VERSION: u8 = 2;
+
+    /// Reconstruct the original labels of a member of this notification.
+    pub fn full_labels(&self, alert: &NotificationAlert) -> BTreeMap<String, String> {
+        let mut labels = self.common_labels.clone();
+        labels.extend(alert.labels.clone());
+        labels
+    }
+
+    /// Reconstruct the original annotations of a member of this notification.
+    pub fn full_annotations(&self, alert: &NotificationAlert) -> BTreeMap<String, String> {
+        let mut annotations = self.common_annotations.clone();
+        annotations.extend(alert.annotations.clone());
+        annotations
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationAlert {
     pub fingerprint: String,
     pub status: Status,
+    /// Labels outside the notification's `commonLabels`.
     pub labels: BTreeMap<String, String>,
+    /// Annotations outside the notification's `commonAnnotations`.
     pub annotations: BTreeMap<String, String>,
     #[serde(with = "crate::time::rfc3339_millis")]
     pub starts_at: DateTime<Utc>,

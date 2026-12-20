@@ -123,7 +123,7 @@ mod tests {
     async fn delivery_requires_broker_ack_and_retries_the_identical_record() {
         let producer = MockProducer::with_auto_complete(false);
         let event = Notification {
-            version: 1,
+            version: Notification::VERSION,
             id: uuid::Uuid::new_v4(),
             created_at: chrono::Utc::now(),
             group_key: "team/payments/checkout:{}".into(),

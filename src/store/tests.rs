@@ -544,7 +544,7 @@ async fn edits_and_expiry_recover_ambiguous_extensions_before_checking_the_end_t
 fn decision() -> (NotificationEntry, Notification) {
     let history = notification("group", NOW);
     let event = Notification {
-        version: 1,
+        version: Notification::VERSION,
         id: Uuid::new_v4(),
         created_at: NOW,
         team: Some("ops".into()),

@@ -35,7 +35,7 @@ This is at-least-once publication after commit, assuming storage survives and th
 
 Alert ingestion and group timers remain in memory. A crash before commit can lose a decision. If a local transaction fails, the group retains its members and evaluates current state on its next flush. A subsequent change can supersede an uncommitted firing. Disk exhaustion can prevent new commits or removal of acknowledged events. There is no age or size eviction policy for pending records. Monitor [outbox metrics and disk capacity](../observability.md).
 
-## Event version 1
+## Event version 2
 
 The public `Notification` and `NotificationAlert` structs serialize to JSON. All times use UTC RFC 3339 with milliseconds.
 
@@ -45,8 +45,19 @@ The public `Notification` and `NotificationAlert` structs serialize to JSON. All
 | `team`, `node` | Owning team (null for the general fallback) and named node |
 | `receivers` | The node’s own string map, for example `{"slack":"#payments-on-call","pagerduty":"payments"}`. An omitted map becomes `{}`. |
 | `groupKey`, `groupLabels` | Stable group identity and grouping labels |
-| `status`, `commonLabels`, `commonAnnotations`, `externalURL` | Status is `firing` if any included alert is firing. Common fields cover all selected members. |
-| `alerts` | Members ordered by start time and fingerprint, with `fingerprint`, `status`, `labels`, `annotations`, `startsAt`, `endsAt` and `generatorURL` |
+| `status`, `commonLabels`, `commonAnnotations`, `externalURL` | Status is `firing` if any included alert is firing. Each common map contains only entries with the same key and value on every included member. |
+| `alerts` | Members ordered by start time and fingerprint, with `fingerprint`, `status`, member-specific `labels` and `annotations`, `startsAt`, `endsAt` and `generatorURL` |
+
+Version 2 stores shared labels and annotations once per notification. A key missing from even one member stays on the members that have it. A single-alert event has empty member maps. The fingerprint still identifies the complete label set. The common maps can change between notifications for the same group.
+
+To reconstruct a member, merge this event's `commonLabels` with its `labels` and `commonAnnotations` with its `annotations`. Rust consumers can call `event.full_labels(member)` and `event.full_annotations(member)`. For JSON lines, this jq filter expands all members while preserving the rest of the event.
+
+```sh
+jq -c '.commonLabels as $labels | .commonAnnotations as $annotations |
+  .alerts[] |= (.labels = ($labels + .labels) | .annotations = ($annotations + .annotations))'
+```
+
+The snapshot is compact before the outbox transaction, so redb, Kafka and stdout use the same representation. Pending snapshots keep their original version on retry. Alert ingestion and the alerts API still use complete maps.
 
 Use the recorded status even if a firing member's `endsAt` passes while waiting. The event preserves its actual or defaulted expiry. Each consumer reads its key from the event and can skip events that omit it. Keep credentials in the consumer.
 

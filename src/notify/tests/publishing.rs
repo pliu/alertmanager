@@ -276,7 +276,7 @@ async fn flush_uses_the_sources_pinned_with_its_members() {
     n.flush(old_group).await.unwrap();
     let events = store.heads(&Default::default(), 10).await.unwrap().0;
     assert_eq!(events[0].alerts.len(), 1);
-    assert_eq!(events[0].alerts[0].labels["node"], "critical");
+    assert_eq!(events[0].common_labels["node"], "critical");
 }
 
 #[tokio::test]

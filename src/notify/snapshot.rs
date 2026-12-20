@@ -38,7 +38,7 @@ impl Notification {
         }
 
         Self {
-            version: 1,
+            version: Self::VERSION,
             id: uuid::Uuid::new_v4(),
             created_at: flush.now,
             team: flush.route.team.as_ref().map(ToString::to_string),
@@ -47,21 +47,32 @@ impl Notification {
             status,
             receivers: flush.route.receivers.clone(),
             group_labels: flush.group_labels.clone(),
-            common_labels,
-            common_annotations,
             external_url: external_url.to_owned(),
             alerts: ordered
                 .into_iter()
                 .map(|(status, alert)| NotificationAlert {
                     status,
-                    labels: alert.labels.as_map().clone(),
-                    annotations: alert.annotations.clone(),
+                    labels: member_fields(alert.labels.as_map(), &common_labels),
+                    annotations: member_fields(&alert.annotations, &common_annotations),
                     starts_at: alert.starts_at,
                     ends_at: alert.ends_at,
                     generator_url: alert.generator_url.clone(),
                     fingerprint: alert.labels.fingerprint().to_string(),
                 })
                 .collect(),
+            common_labels,
+            common_annotations,
         }
     }
+}
+
+fn member_fields(
+    fields: &BTreeMap<String, String>,
+    common: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    fields
+        .iter()
+        .filter(|(name, _)| !common.contains_key(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
 }

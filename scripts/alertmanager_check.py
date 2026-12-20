@@ -163,6 +163,10 @@ def read_queue(stream, deliveries):
     for line in stream:
         received = monotonic()
         body = json.loads(line)
+        # Expand the compact queue snapshot for comparison with Go webhooks.
+        for member in body["alerts"]:
+            member["labels"] = {**body["commonLabels"], **member["labels"]}
+            member["annotations"] = {**body["commonAnnotations"], **member["annotations"]}
         receiver = destination(body)
         deliveries.put((received, f"/{receiver}", body))
 

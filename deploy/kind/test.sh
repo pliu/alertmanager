@@ -47,9 +47,10 @@ for attempt in {1..10}; do
             --offset "$offset" --max-messages "$count" --timeout-ms 10000 |
             jq -Rne --arg name "$name" '
                 [inputs | capture("^(?<key>[^\\t]+)\\t(?<json>.*)$") | .key as $key | .json | fromjson |
-                select(.groupKey == $key and .team == "payments" and .node == "checkout" and
+                .commonLabels as $common |
+                select(.version == 2 and .groupKey == $key and .team == "payments" and .node == "checkout" and
                        .status == "firing" and .receivers.pagerduty == "payments" and
-                       any(.alerts[]; .labels.configmap == $name)) |
+                       any(.alerts[]; ($common + .labels).configmap == $name)) |
                 {id, groupKey, status, team, node, receivers}] | .[0] // empty
             '; then
             exit 0

@@ -286,11 +286,15 @@ fn snapshot_round_trips_with_frozen_status() {
     let flush = flush(vec![alert("n1", 0, 100)], at(0));
     let event = Notification::snapshot(&flush, &flush.alerts, URL);
     let json = serde_json::to_value(&event).unwrap();
-    assert_eq!(json["version"], 1);
+    assert_eq!(json["version"], 2);
     assert_eq!(json["team"], serde_json::Value::Null);
     assert_eq!(json["node"], "fallback");
     assert_eq!(json["receivers"]["slack"], "db");
     assert_eq!(json["alerts"][0]["endsAt"], "2026-01-01T10:01:40.000Z");
+    assert_eq!(json["alerts"][0]["labels"], serde_json::json!({}));
+    assert_eq!(json["alerts"][0]["annotations"], serde_json::json!({}));
+    assert_eq!(&event.common_labels, flush.alerts[0].labels.as_map());
+    assert_eq!(event.common_annotations, flush.alerts[0].annotations);
     assert_eq!(serde_json::from_value::<Notification>(json).unwrap(), event);
 }
 
@@ -305,7 +309,10 @@ fn message_includes_all_selected_alerts_and_computes_status_across_the_group() {
     };
     let a = annotated("n1", 0, 60);
     let b = annotated("n2", 0, 60);
-    let later = annotated("n3", 5, 60);
+    let mut later = annotated("n3", 5, 60);
+    Arc::make_mut(&mut later)
+        .annotations
+        .insert("detail".into(), "only on n3".into());
     let resolved = annotated("n4", -5, 20);
     let mut tied = [&a, &b];
     tied.sort_by_key(|a| a.labels.fingerprint());
@@ -319,7 +326,8 @@ fn message_includes_all_selected_alerts_and_computes_status_across_the_group() {
         at(20),
     );
 
-    let message = serde_json::to_value(Notification::snapshot(&flush, &flush.alerts, URL)).unwrap();
+    let event = Notification::snapshot(&flush, &flush.alerts, URL);
+    let message = serde_json::to_value(&event).unwrap();
     assert_eq!(message["status"], "firing");
     assert_eq!(
         message["commonLabels"],
@@ -334,11 +342,15 @@ fn message_includes_all_selected_alerts_and_computes_status_across_the_group() {
     assert_eq!(alerts.len(), expected.len());
     assert_eq!(alerts[0]["status"], "resolved");
     assert_eq!(alerts[1]["status"], "firing");
-    for (actual, expected) in alerts.iter().zip(expected) {
+    for (member, expected) in event.alerts.iter().zip(expected) {
         assert_eq!(
-            actual["fingerprint"],
+            member.fingerprint,
             expected.labels.fingerprint().to_string()
         );
+        assert_eq!(member.labels.len(), 1);
+        assert!(!member.annotations.contains_key("runbook"));
+        assert_eq!(&event.full_labels(member), expected.labels.as_map());
+        assert_eq!(event.full_annotations(member), expected.annotations);
     }
 
     // An alert ending exactly at flush time is resolved, even with only resolved alerts selected.

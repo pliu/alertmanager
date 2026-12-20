@@ -284,7 +284,7 @@ async fn reload_keeps_pending_resolved_notification() {
     assert_eq!(body["status"], "firing");
     assert_eq!(body["receivers"]["slack"], "shared/db");
     assert_eq!(body["externalURL"], EXTERNAL_URL);
-    assert_eq!(body["alerts"][0]["labels"]["alertname"], "DatabaseDown");
+    assert_eq!(body["commonLabels"]["alertname"], "DatabaseDown");
     assert!(server.records.notification(history_key(&body)).is_some());
 
     alert.ends_at = Utc::now() - TimeDelta::seconds(1);
@@ -294,7 +294,7 @@ async fn reload_keeps_pending_resolved_notification() {
 
     let body = server.deliver().await;
     assert_eq!(body["status"], "resolved");
-    assert_eq!(body["alerts"][0]["labels"]["alertname"], "DatabaseDown");
+    assert_eq!(body["commonLabels"]["alertname"], "DatabaseDown");
     server.app.shutdown().await;
     assert!(
         server
@@ -376,7 +376,7 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
         .await
         .unwrap();
     assert_eq!(
-        server.deliver().await["alerts"][0]["labels"]["alertname"],
+        server.deliver().await["commonLabels"]["alertname"],
         "SecondDatabaseDown"
     );
     server.app.shutdown().await;
@@ -433,10 +433,7 @@ async fn ingestion_during_drain_merges_into_replacement_groups() {
     let http = HttpServer::start(server::routes(server.app.clone())).await;
     let original = server.app.active_pipeline().await;
     server.app.ingest(vec![firing_alert("A")]).await.unwrap();
-    assert_eq!(
-        server.deliver().await["alerts"][0]["labels"]["alertname"],
-        "A"
-    );
+    assert_eq!(server.deliver().await["commonLabels"]["alertname"], "A");
 
     std::fs::write(
         &server.config_file,
@@ -547,7 +544,7 @@ async fn ingestion_during_drain_merges_into_replacement_groups() {
     gate.notify_one();
     reload.await.unwrap().unwrap();
     let body = server.deliver().await;
-    assert_eq!(body["alerts"][0]["labels"]["alertname"], "B");
+    assert_eq!(body["commonLabels"]["alertname"], "B");
     let mut values: Vec<_> = body["alerts"]
         .as_array()
         .unwrap()
@@ -1200,7 +1197,7 @@ async fn old_resolution_after_newer_resolution() {
     sleep(Duration::from_secs(11)).await;
     let event = events.try_recv().unwrap();
     assert_eq!(event.status, alertmanager::queue::Status::Resolved);
-    assert_eq!(event.alerts[0].annotations["which"], "latest");
+    assert_eq!(event.common_annotations["which"], "latest");
     app.shutdown().await;
 }
 
@@ -1222,7 +1219,7 @@ async fn corrected_resolution_after_cleanup_retains_the_group_start() {
     a.annotations.insert("info".into(), "corrected".into());
     app.ingest(vec![a]).await.unwrap();
     let resolution = events.recv().await.unwrap();
-    assert_eq!(resolution.alerts[0].annotations["info"], "corrected");
+    assert_eq!(resolution.common_annotations["info"], "corrected");
     assert_eq!(
         resolution.alerts[0].starts_at.timestamp_millis(),
         start.timestamp_millis()

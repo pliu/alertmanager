@@ -33,7 +33,7 @@ async fn expect_delivery(
     let delivery = server.next_delivery().await;
     let body = &delivery.body;
     assert_eq!(body["receivers"]["slack"], format!("shared/{receiver}"));
-    assert_eq!(body["version"], 1);
+    assert_eq!(body["version"], 2);
     assert_eq!(body["status"], status);
     assert_eq!(body["groupLabels"], json!({"alertname": "InstanceDown"}));
     let alerts = body["alerts"].as_array().unwrap();
@@ -41,7 +41,10 @@ async fn expect_delivery(
         .iter()
         .map(|alert| {
             assert_eq!(alert["status"], status);
-            alert["labels"]["instance"].as_str().unwrap()
+            alert["labels"]["instance"]
+                .as_str()
+                .or_else(|| body["commonLabels"]["instance"].as_str())
+                .unwrap()
         })
         .collect();
     actual_instances.sort_unstable();
@@ -120,7 +123,14 @@ async fn repeats_a_firing_notification_without_resubmission() {
         "notification repeated too soon"
     );
     assert_ne!(repeat.body["id"], first.body["id"]);
-    for field in ["alerts", "receivers", "groupKey", "status"] {
+    for field in [
+        "alerts",
+        "commonLabels",
+        "commonAnnotations",
+        "receivers",
+        "groupKey",
+        "status",
+    ] {
         assert_eq!(repeat.body[field], first.body[field]);
     }
 }
@@ -506,9 +516,9 @@ async fn accepts_a_prometheus_v2_alert_payload() {
 
     let delivery = expect_delivery(&mut server, PRIMARY, "firing", &["localhost:9100"]).await;
     let alert = &delivery.body["alerts"][0];
-    assert_eq!(alert["labels"]["job"], "node");
+    assert_eq!(delivery.body["commonLabels"]["job"], "node");
     assert_eq!(
-        alert["annotations"],
+        delivery.body["commonAnnotations"],
         json!({"summary": "Node exporter is down"})
     );
     assert_eq!(
@@ -549,7 +559,7 @@ async fn nested_routes_and_receivers_deduplicate_after_restart() {
         let d = server.next_delivery().await;
         assert_eq!(d.body["alerts"].as_array().unwrap().len(), 1);
         assert_eq!(
-            d.body["alerts"][0]["labels"]["team"],
+            d.body["commonLabels"]["team"],
             if d.body["receivers"]["slack"] == "shared/fallback" {
                 "other"
             } else {
