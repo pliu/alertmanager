@@ -1,7 +1,7 @@
 mod batch;
 mod disk;
 mod outbox;
-use crate::notification_event::Notification;
+use crate::notification_event::{Notification, NotificationId};
 pub use outbox::{Outbox, OutboxStats};
 
 #[cfg(test)]
@@ -139,7 +139,8 @@ pub trait NotificationLog: Send + Sync {
     async fn settle_notifications(&self) -> Result<(), StoreError>;
     /// Commit a decision only if it still describes the history we read.
     /// updated_at must advance at millisecond precision.
-    /// History and the optional immutable event must become visible together.
+    /// The writer assigns the event's epoch and sequence. The updated
+    /// producer cursor, event and history must become visible together.
     async fn commit_notification(
         &self,
         previous: Option<Arc<NotificationEntry>>,
@@ -306,8 +307,37 @@ impl StateStore for Store {
     }
 }
 
+#[derive(Debug)]
+struct Producer {
+    epoch: Uuid,
+    last: u64,
+}
+
+impl Default for Producer {
+    fn default() -> Self {
+        Self {
+            epoch: Uuid::new_v4(),
+            last: 0,
+        }
+    }
+}
+
+impl Producer {
+    fn next(&self, offset: usize) -> Result<NotificationId, StoreError> {
+        let sequence = self
+            .last
+            .checked_add(1 + offset as u64)
+            .ok_or_else(|| StoreError::Corrupt("notification sequence exhausted".into()))?;
+        Ok(NotificationId {
+            epoch: self.epoch,
+            sequence,
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
+    producer: Producer,
     outbox: outbox::Index,
     silences: BTreeMap<Uuid, Arc<Silence>>,
     notifications: BTreeMap<String, Arc<NotificationEntry>>,

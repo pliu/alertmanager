@@ -102,7 +102,7 @@ async fn deliver(
     );
     let failed = |error: Error| {
         tracing::warn!(
-            %error, event_id = %event.id,
+            %error, epoch = %event.id.epoch, sequence = event.id.sequence,
             team = event.team.as_deref().unwrap_or(crate::team::Scope::Shared.name()),
             node = %event.node, payload_bytes, key_bytes = event.group_key.len(),
             "Kafka delivery failed"
@@ -136,7 +136,10 @@ mod tests {
             firing_count: 0,
             resolved_count: 0,
             truncated_alerts: 0,
-            id: uuid::Uuid::new_v4(),
+            id: crate::queue::NotificationId {
+                epoch: uuid::Uuid::new_v4(),
+                sequence: 1,
+            },
             created_at: chrono::Utc::now(),
             group_key: "team/payments/checkout:{}".into(),
             team: Some("payments".into()),

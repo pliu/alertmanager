@@ -4,12 +4,29 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+/// Stable notification identity. Sequences are comparable within one epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NotificationId {
+    pub epoch: Uuid,
+    pub sequence: u64,
+}
+
+impl NotificationId {
+    // The store stamps the real identity under the writer lock. Reserve the
+    // full width of a u64 when sizing a snapshot before that point.
+    pub(crate) const UNASSIGNED: Self = Self {
+        epoch: Uuid::nil(),
+        sequence: u64::MAX,
+    };
+}
+
 /// A self-contained snapshot. Never look up current alert state when consuming it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notification {
     pub version: u8,
-    pub id: Uuid,
+    #[serde(flatten)]
+    pub id: NotificationId,
     #[serde(with = "crate::time::rfc3339_millis")]
     pub created_at: DateTime<Utc>,
     pub team: Option<String>,
@@ -30,7 +47,7 @@ pub struct Notification {
 }
 
 impl Notification {
-    pub const VERSION: u8 = 3;
+    pub const VERSION: u8 = 4;
 
     /// Reconstruct the original labels of a member of this notification.
     pub fn full_labels(&self, alert: &NotificationAlert) -> BTreeMap<String, String> {

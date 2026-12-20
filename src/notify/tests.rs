@@ -286,7 +286,7 @@ fn snapshot_round_trips_with_frozen_status() {
     let flush = flush(vec![alert("n1", 0, 100)], at(0));
     let event = Notification::snapshot(&flush, &flush.alerts, URL, None, usize::MAX).unwrap();
     let json = serde_json::to_value(&event).unwrap();
-    assert_eq!(json["version"], 3);
+    assert_eq!(json["version"], 4);
     assert_eq!(json["team"], serde_json::Value::Null);
     assert_eq!(json["node"], "fallback");
     assert_eq!(json["receivers"]["slack"], "db");

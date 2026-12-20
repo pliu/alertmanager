@@ -9,7 +9,7 @@ Start with an alert's labels, the approximate arrival time and the deployment th
 | Which routes would match now? | [Dry run](modules/api.md#previewing-alerts) against the server, or `amtool config routes test` against files | The files on disk can differ from the running configuration. Neither tool reconstructs an earlier decision. |
 | Which groups currently contain this alert? | `GET /api/v2/alerts/groups`, optionally filtered by `team` and `node` | The API shows firing members. Ended alerts can remain in dispatcher state while awaiting a flush. |
 | Why is it suppressed now? | The member's `status.silencedBy`, `inhibitedBy` and `mutedBy` in each group | A status snapshot can change before the next flush. Time windows depend on the route. |
-| Did the queue accept a publication? | Check the acknowledgement counter and match the queue event by `id`, `groupKey` and fingerprints | A counter alone cannot identify a particular group. |
+| Did the queue accept a publication? | Check the acknowledgement counter and match the queue event by `epoch`, `sequence`, `groupKey` and fingerprints | A counter alone cannot identify a particular group. |
 | Did the destination receive the event? | Correlate the event ID with consumer logs and final receipt | Alertmanager stops at queue acknowledgement. External modules must report delivery. |
 
 Use `GET /api/v2/status` to check `config.teams` and `config.rejectedReloadErrors`. For each result in the dry-run response, compare its `fingerprint` and each `groupKey` with the live members. Check `selectorErrors` even if the fallback matched. For example, two critical checkout alerts with different instances and the same alert name and cluster should appear together on three routes in the [example configuration](../examples/alertmanager.yml). Changing the cluster should split each of those groups. Two routes specify `#incidents` and produce independent queue events.
@@ -91,7 +91,7 @@ Find routes where a size limit blocked publication.
 sum by (team, node) (increase(alertmanager_notifications_too_large_total[10m])) > 0
 ```
 
-Check the `Kafka delivery failed` log entries for the affected team and node. Use `event_id` to identify retries of the same snapshot. Compare `payload_bytes` and `key_bytes` with the producer and topic limits, allowing for Kafka framing. An oversized event keeps its place at the head of its group. Later events for that group wait, even resolutions. Other groups can still publish.
+Check the `Kafka delivery failed` log entries for the affected team and node. Use `epoch` and `sequence` to identify retries of the same snapshot. Compare `payload_bytes` and `key_bytes` with the producer and topic limits, allowing for Kafka framing. An oversized event keeps its place at the head of its group. Later events for that group wait, even resolutions. Other groups can still publish.
 
 Inspect selector errors separately. The fallback uses `team="shared"`. Map values do not appear in metric labels. One submission can fan out to several groups, and one delivery can contain many alerts. There is no expected one-to-one ratio.
 

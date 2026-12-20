@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Waker};
 
 use chrono::TimeDelta;
@@ -324,6 +324,7 @@ fn cancel_pending(future: impl Future) {
 #[derive(Debug)]
 struct FailOnSync {
     data: FileBackend,
+    grew: AtomicBool,
     fail_on_sync: Arc<AtomicUsize>,
 }
 
@@ -337,10 +338,18 @@ impl StorageBackend for FailOnSync {
     }
 
     fn set_len(&self, len: u64) -> Result<(), BackendError> {
-        self.data.set_len(len)
+        let grew = len > self.data.len()?;
+        self.data.set_len(len)?;
+        self.grew.store(grew, Ordering::Relaxed);
+        Ok(())
     }
 
     fn sync_data(&self) -> Result<(), BackendError> {
+        // redb syncs file growth before writing either commit slot. Let that
+        // sync finish so fault injection targets the two commit phases.
+        if self.grew.swap(false, Ordering::Relaxed) {
+            return self.data.sync_data();
+        }
         let countdown =
             self.fail_on_sync
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
@@ -369,11 +378,13 @@ fn store_with_sync_fault(data_dir: &Path) -> (Store, Arc<AtomicUsize>) {
     let database = Database::builder()
         .create_with_backend(FailOnSync {
             data: FileBackend::new(file),
+            grew: AtomicBool::new(false),
             fail_on_sync: fail_on_sync.clone(),
         })
         .unwrap();
     let store = Store {
         inner: Arc::new(StoreInner {
+            state: RwLock::new(disk::load(&database).unwrap()),
             disk: Some(RwLock::new(disk::Disk::new(path, database))),
             ..StoreInner::default()
         }),
@@ -541,6 +552,15 @@ async fn edits_and_expiry_recover_ambiguous_extensions_before_checking_the_end_t
         );
     }
 }
+
+fn stamped(store: &Store, mut draft: Notification, sequence: u64) -> Notification {
+    draft.id = NotificationId {
+        epoch: store.inner.state.read().unwrap().producer.epoch,
+        sequence,
+    };
+    draft
+}
+
 fn decision() -> (NotificationEntry, Notification) {
     let history = notification("group", NOW);
     let event = Notification {
@@ -548,7 +568,7 @@ fn decision() -> (NotificationEntry, Notification) {
         firing_count: 0,
         resolved_count: 0,
         truncated_alerts: 0,
-        id: Uuid::new_v4(),
+        id: NotificationId::UNASSIGNED,
         created_at: NOW,
         team: Some("ops".into()),
         node: "page".into(),
@@ -599,6 +619,7 @@ async fn sync_failure_cannot_split_history_from_its_outbox_event() {
             .commit_notification(None, history.clone(), Some(event.clone()))
             .await;
         assert!(matches!(result, Err(StoreError::Io(_))));
+        let expected = stamped(&store, event.clone(), 1);
         // Reading the outbox also recovers ambiguous writes, even if no
         // later alert ever causes another transaction.
         let events = store.heads(&Default::default(), 10).await.unwrap().0;
@@ -610,7 +631,7 @@ async fn sync_failure_cannot_split_history_from_its_outbox_event() {
                 .await
                 .unwrap();
         } else {
-            assert_eq!(*events[0], event);
+            assert_eq!(*events[0], expected);
             assert_eq!(
                 store.notification(&history.group_key).as_deref(),
                 Some(&history)
@@ -627,7 +648,7 @@ async fn sync_failure_cannot_split_history_from_its_outbox_event() {
         assert_eq!(store.stats().pending, 1);
         assert_eq!(
             *store.heads(&Default::default(), 1).await.unwrap().0[0],
-            event
+            expected
         );
     }
 }
@@ -641,9 +662,15 @@ async fn an_old_ack_cannot_remove_a_newer_event_even_after_restart() {
         .commit_notification(None, history.clone(), Some(first.clone()))
         .await
         .unwrap();
+    let first = stamped(&store, first, 1);
     store.acknowledge(&first).await.unwrap();
+    assert!(store.is_empty());
     drop(store);
     let store = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        store.inner.state.read().unwrap().producer.epoch,
+        first.id.epoch
+    );
     let (mut next, second) = decision();
     next.updated_at += TimeDelta::seconds(1);
     store
@@ -653,7 +680,7 @@ async fn an_old_ack_cannot_remove_a_newer_event_even_after_restart() {
     store.acknowledge(&first).await.unwrap();
     assert_eq!(
         *store.heads(&Default::default(), 1).await.unwrap().0[0],
-        second
+        stamped(&store, second, 2)
     );
 }
 
@@ -673,6 +700,7 @@ async fn delete_sync_failure_retries_only_the_acknowledged_event() {
             .commit_notification(Some(Arc::new(history)), next, Some(second.clone()))
             .await
             .unwrap();
+        let first = stamped(&store, first, 1);
         fault.store(fail_at, Ordering::Relaxed);
         assert!(matches!(
             store.acknowledge(&first).await,
@@ -684,7 +712,7 @@ async fn delete_sync_failure_retries_only_the_acknowledged_event() {
         assert_eq!(store.stats().pending, 1);
         assert_eq!(
             *store.heads(&Default::default(), 1).await.unwrap().0[0],
-            second
+            stamped(&store, second, 2)
         );
     }
 }
@@ -733,6 +761,9 @@ async fn concurrent_outbox_updates_share_syncs_and_reject_only_stale_decisions()
         store.notification(&other.group_key).as_deref(),
         Some(&other)
     );
+    let event = stamped(&store, event, 1);
+    let next_event = stamped(&store, next_event, 2);
+    let other_event = stamped(&store, other_event, 3);
     let heads = store.heads(&Default::default(), 10).await.unwrap().0;
     assert_eq!(
         heads,
@@ -773,6 +804,7 @@ async fn ambiguous_mixed_batch_recovers_all_changes_or_none() {
         let (retired, _) = decision_for("retired");
         let guard = store.inner.writer.lock().await;
         fault.store(fail_at, Ordering::Relaxed);
+        let old = stamped(&store, old, 1);
         let mut ack = store.acknowledge(&old);
         let mut append = store.commit_notification(None, entry.clone(), Some(new.clone()));
         let mut history = store.commit_notification(None, retired.clone(), None);
@@ -786,7 +818,16 @@ async fn ambiguous_mixed_batch_recovers_all_changes_or_none() {
         assert_eq!(a, c);
         let heads = store.heads(&Default::default(), 10).await.unwrap().0;
         let committed = fail_at == 2;
-        assert_eq!(heads, [Arc::new(if committed { new } else { old })]);
+        let expected = if committed {
+            stamped(&store, new, 2)
+        } else {
+            old
+        };
+        assert_eq!(heads, [Arc::new(expected)]);
+        assert_eq!(
+            store.inner.state.read().unwrap().producer.last,
+            if committed { 2 } else { 1 }
+        );
         for change in [entry, retired] {
             assert_eq!(
                 store.notification(&change.group_key).as_deref(),
@@ -866,6 +907,7 @@ async fn recovery_preserves_backoff_for_the_same_head_only() {
         .await
         .unwrap();
     let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let first = stamped(&store, first, 1);
     store.defer(&first, until);
     fault.store(1, Ordering::Relaxed);
     assert!(store.acknowledge(&first).await.is_err());
@@ -882,7 +924,7 @@ async fn recovery_preserves_backoff_for_the_same_head_only() {
         disk.needs_reopen = true;
     }
     let (events, wake) = store.heads(&Default::default(), 5).await.unwrap();
-    assert_eq!(*events[0], second);
+    assert_eq!(*events[0], stamped(&store, second, 2));
     assert_eq!(wake, None);
 }
 
@@ -929,5 +971,72 @@ async fn committed_heads_are_readable_while_a_writer_is_busy() {
     .unwrap()
     .unwrap()
     .0;
-    assert_eq!(*heads[0], event);
+    assert_eq!(*heads[0], stamped(&store, event, 1));
+}
+
+#[tokio::test]
+async fn new_database_starts_a_distinct_epoch_and_ignores_old_acknowledgements() {
+    let dir = tempfile::tempdir().unwrap();
+    let commit_first = |store: Store| async move {
+        let (history, draft) = decision();
+        store
+            .commit_notification(None, history, Some(draft))
+            .await
+            .unwrap();
+        let event = store
+            .heads(&Default::default(), 1)
+            .await
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+        assert!(!event.id.epoch.is_nil());
+        assert_eq!(event.id.sequence, 1);
+        event
+    };
+    let first = commit_first(Store::open(dir.path()).unwrap()).await;
+    std::fs::rename(
+        dir.path().join("state.redb"),
+        dir.path().join("previous.redb"),
+    )
+    .unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let fresh = commit_first(store.clone()).await;
+    assert_ne!(first.id.epoch, fresh.id.epoch);
+    store.acknowledge(&first).await.unwrap();
+    assert_eq!(
+        store.heads(&Default::default(), 1).await.unwrap().0,
+        [fresh]
+    );
+}
+
+#[tokio::test]
+async fn restart_does_not_reuse_a_drained_groups_higher_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    for key in ["pending", "delivered"] {
+        let (history, draft) = decision_for(key);
+        store
+            .commit_notification(None, history, Some(draft))
+            .await
+            .unwrap();
+    }
+    let events = store.heads(&Default::default(), 2).await.unwrap().0;
+    let last = events.iter().find(|e| e.id.sequence == 2).unwrap();
+    store.acknowledge(last).await.unwrap();
+    store.purge(NOW + TimeDelta::days(1)).await.unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    let (history, draft) = decision_for("delivered");
+    store
+        .commit_notification(None, history, Some(draft))
+        .await
+        .unwrap();
+    let mut events = store.heads(&Default::default(), 2).await.unwrap().0;
+    events.sort_by_key(|e| e.id.sequence);
+    assert_eq!(
+        events.iter().map(|e| e.id.sequence).collect::<Vec<_>>(),
+        [1, 3]
+    );
+    assert!(events.iter().all(|event| event.id.epoch == last.id.epoch));
 }

@@ -48,10 +48,12 @@ for attempt in {1..10}; do
             jq -Rne --arg name "$name" '
                 [inputs | capture("^(?<key>[^\\t]+)\\t(?<json>.*)$") | .key as $key | .json | fromjson |
                 .commonLabels as $common |
-                select(.version == 3 and .firingCount >= 1 and .truncatedAlerts == 0 and .groupKey == $key and .team == "payments" and .node == "checkout" and
+                select(.version == 4 and (.epoch | type == "string") and
+                       (.sequence | type == "number" and . > 0) and (has("id") | not) and
+                       .firingCount >= 1 and .truncatedAlerts == 0 and .groupKey == $key and .team == "payments" and .node == "checkout" and
                        .status == "firing" and .receivers.pagerduty == "payments" and
                        any(.alerts[]; ($common + .labels).configmap == $name)) |
-                {id, groupKey, status, team, node, receivers}] | .[0] // empty
+                {epoch, sequence, groupKey, status, team, node, receivers}] | .[0] // empty
             '; then
             exit 0
         fi

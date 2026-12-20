@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::metrics::{Publication, PublishMetrics};
-use crate::notification_event::Notification;
+use crate::notification_event::{Notification, NotificationId};
 use crate::queue::{NotificationQueue, PublishError};
 use crate::store::Outbox;
 
@@ -27,7 +27,7 @@ pub(crate) async fn run(
     let worker = async {
         loop {
             // A failed worker drops its outstanding tasks. The durable
-            // outbox supplies any unacknowledged UUIDs on restart.
+            // outbox supplies any unacknowledged events on restart.
             let result = std::panic::AssertUnwindSafe(publish_ready(&outbox, &queue, &metrics))
                 .catch_unwind()
                 .await;
@@ -123,9 +123,9 @@ async fn send(
     metrics: &PublishMetrics,
     event: Arc<Notification>,
     previous: Option<Duration>,
-) -> (uuid::Uuid, Option<Duration>) {
+) -> (NotificationId, Option<Duration>) {
     let publication = Publication::start(metrics, &event);
-    // A backend panic or timeout is ambiguous. Keep this UUID pending.
+    // A backend panic or timeout is ambiguous. Keep this event pending.
     let result =
         std::panic::AssertUnwindSafe(timeout(ATTEMPT_TIMEOUT, queue.publish(event.clone())))
             .catch_unwind()
@@ -136,7 +136,7 @@ async fn send(
     publication.finish(result);
     if let Err(err) = result {
         let delay = previous.map_or(FIRST_RETRY, |prev| (prev * 2).min(MAX_RETRY));
-        tracing::warn!(%err, event_id = %event.id, ?delay, "queue publish failed, retaining event");
+        tracing::warn!(%err, epoch = %event.id.epoch, sequence = event.id.sequence, ?delay, "queue publish failed, retaining event");
         outbox.defer(&event, Instant::now() + delay);
         return (event.id, Some(delay));
     }
@@ -146,9 +146,11 @@ async fn send(
         match ack.catch_unwind().await {
             Ok(Ok(())) => break,
             Ok(Err(err)) => {
-                tracing::error!(%err, event_id = %event.id, "outbox acknowledgement write failed")
+                tracing::error!(%err, epoch = %event.id.epoch, sequence = event.id.sequence, "outbox acknowledgement write failed")
             }
-            Err(_) => tracing::error!(event_id = %event.id, "outbox acknowledgement panicked"),
+            Err(_) => {
+                tracing::error!(epoch = %event.id.epoch, sequence = event.id.sequence, "outbox acknowledgement panicked")
+            }
         }
         metrics.storage_failed.inc();
         sleep(FIRST_RETRY).await;

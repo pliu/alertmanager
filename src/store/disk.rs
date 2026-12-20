@@ -11,11 +11,12 @@ use redb::{
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use super::{NotificationEntry, Silence, State, StoreError};
+use super::{NotificationEntry, Producer, Silence, State, StoreError};
 
-use crate::notification_event::Notification;
+use crate::notification_event::{Notification, NotificationId};
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
+const PRODUCER: TableDefinition<&str, (u128, u64)> = TableDefinition::new("producer");
 const OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("outbox");
 pub(super) const META: TableDefinition<&str, u32> = TableDefinition::new("meta");
 pub(super) const SILENCES: TableDefinition<&str, &[u8]> = TableDefinition::new("silences");
@@ -195,13 +196,22 @@ fn initialize(database: &Database) -> Result<(), StoreError> {
         .map_err(io_error)?
         .insert("version", VERSION)
         .map_err(io_error)?;
+    write_producer(&tx, Uuid::new_v4(), 0)?;
     tx.open_table(SILENCES).map_err(io_error)?;
     tx.open_table(NOTIFICATIONS).map_err(io_error)?;
     tx.open_table(OUTBOX).map_err(io_error)?;
     tx.commit().map_err(io_error)
 }
 
-fn load(database: &Database) -> Result<State, StoreError> {
+fn write_producer(tx: &WriteTransaction, epoch: Uuid, last: u64) -> Result<(), StoreError> {
+    tx.open_table(PRODUCER)
+        .map_err(io_error)?
+        .insert("cursor", (epoch.as_u128(), last))
+        .map_err(io_error)?;
+    Ok(())
+}
+
+pub(super) fn load(database: &Database) -> Result<State, StoreError> {
     let tx = database.begin_read().map_err(read_error)?;
     let meta = tx.open_table(META).map_err(read_error)?;
     let version = meta
@@ -213,7 +223,23 @@ fn load(database: &Database) -> Result<State, StoreError> {
         return Err(StoreError::UnsupportedVersion(version));
     }
 
-    let mut state = State::default();
+    let (epoch, last) = tx
+        .open_table(PRODUCER)
+        .map_err(read_error)?
+        .get("cursor")
+        .map_err(read_error)?
+        .ok_or_else(|| corrupt("missing notification producer cursor"))?
+        .value();
+    if epoch == 0 {
+        return Err(corrupt("invalid notification epoch"));
+    }
+    let mut state = State {
+        producer: Producer {
+            epoch: Uuid::from_u128(epoch),
+            last,
+        },
+        ..State::default()
+    };
     let silences = tx.open_table(SILENCES).map_err(read_error)?;
     for entry in silences.iter().map_err(read_error)? {
         let (key, value) = entry.map_err(read_error)?;
@@ -238,22 +264,30 @@ fn load(database: &Database) -> Result<State, StoreError> {
     let events = tx.open_table(OUTBOX).map_err(read_error)?;
     for row in events.iter().map_err(read_error)? {
         let (sequence, value) = row.map_err(read_error)?;
-        state
-            .outbox
-            .push(sequence.value(), decode(value.value(), "outbox")?, false);
+        let event: Notification = decode(value.value(), "outbox")?;
+        if event.id.sequence != sequence.value()
+            || event.id.epoch != state.producer.epoch
+            || sequence.value() == 0
+            || sequence.value() > last
+        {
+            return Err(corrupt(
+                "outbox identity inconsistent with sequence or producer cursor",
+            ));
+        }
+        state.outbox.push(event, false);
     }
     Ok(state)
 }
 
 pub(super) fn read_events(
     database: &Database,
-    keys: impl Iterator<Item = (u64, Uuid)>,
+    keys: impl Iterator<Item = NotificationId>,
 ) -> Result<Vec<Arc<Notification>>, StoreError> {
     let tx = database.begin_read().map_err(read_error)?;
     let table = tx.open_table(OUTBOX).map_err(read_error)?;
-    keys.map(|(sequence, id)| {
+    keys.map(|id| {
         let value = table
-            .get(sequence)
+            .get(id.sequence)
             .map_err(read_error)?
             .ok_or_else(|| corrupt("missing outbox event"))?;
         let event: Notification = decode(value.value(), "outbox")?;
@@ -278,7 +312,7 @@ pub(super) fn write_silence(database: &Database, silence: &Silence) -> Result<()
 pub(super) fn write<'a>(
     database: &Database,
     writes: impl IntoIterator<Item = &'a NotificationEntry>,
-    pending: &[(u64, Notification)],
+    pending: &[Notification],
     acknowledged: impl ExactSizeIterator<Item = u64>,
 ) -> Result<(), StoreError> {
     let tx = begin_write(database)?;
@@ -294,10 +328,13 @@ pub(super) fn write<'a>(
         for sequence in acknowledged {
             outbox.remove(sequence).map_err(io_error)?;
         }
-        for (sequence, event) in pending {
+        if let Some(event) = pending.last() {
+            write_producer(&tx, event.id.epoch, event.id.sequence)?;
+        }
+        for event in pending {
             let bytes = encode(event)?;
             if outbox
-                .insert(*sequence, bytes.as_slice())
+                .insert(event.id.sequence, bytes.as_slice())
                 .map_err(io_error)?
                 .is_some()
             {

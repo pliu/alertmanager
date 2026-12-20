@@ -33,7 +33,7 @@ async fn expect_delivery(
     let delivery = server.next_delivery().await;
     let body = &delivery.body;
     assert_eq!(body["receivers"]["slack"], format!("shared/{receiver}"));
-    assert_eq!(body["version"], 3);
+    assert_eq!(body["version"], 4);
     assert_eq!(body["status"], status);
     assert_eq!(body["groupLabels"], json!({"alertname": "InstanceDown"}));
     let alerts = body["alerts"].as_array().unwrap();
@@ -152,7 +152,12 @@ async fn repeats_a_firing_notification_without_resubmission() {
         submitted.elapsed() >= repeat_interval,
         "notification repeated too soon"
     );
-    assert_ne!(repeat.body["id"], first.body["id"]);
+    assert!(first.body.get("id").is_none());
+    let epoch = first.body["epoch"].as_str().unwrap();
+    assert!(!uuid::Uuid::parse_str(epoch).unwrap().is_nil());
+    assert_eq!(repeat.body["epoch"], epoch);
+    assert_eq!(first.body["sequence"], 1);
+    assert_eq!(repeat.body["sequence"], 2);
     for field in [
         "alerts",
         "commonLabels",
@@ -362,7 +367,7 @@ async fn restart_keeps_notification_deduplication_and_silences() {
     let id = silence(&server).await;
     let alerts = [alert("node-1"), alert("muted")];
     server.ingest(&alerts).await;
-    expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
+    let first = expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
 
     server.stop().await;
     server.start().await;
@@ -375,7 +380,10 @@ async fn restart_keeps_notification_deduplication_and_silences() {
     server.ingest(&alerts).await;
     server.expect_quiet().await;
     server.ingest(&[alert("node-2")]).await;
-    expect_delivery(&mut server, PRIMARY, "firing", &["node-1", "node-2"]).await;
+    let next = expect_delivery(&mut server, PRIMARY, "firing", &["node-1", "node-2"]).await;
+    assert_eq!(next.body["epoch"], first.body["epoch"]);
+    assert_eq!(first.body["sequence"], 1);
+    assert_eq!(next.body["sequence"], 2);
 }
 
 #[cfg(unix)]

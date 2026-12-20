@@ -89,15 +89,18 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | `"version"` | Format version, currently 4 |
+| `meta` | `"version"` | Format version, currently 5 |
+| `producer` | `"cursor"` | Database epoch (UUID stored as `u128`) and last issued `u64` sequence |
 | `silences` | ID as text | Record as JSON |
 | `notifications` | Group key as text | Record as JSON |
-| `outbox` | Unsigned 64-bit sequence ordering pending events | Immutable notification JSON including the stable event ID |
+| `outbox` | Unsigned 64-bit sequence ordering pending events | Immutable notification JSON including `epoch` and `sequence` |
 
-- Only format 4 is supported. Opening another version fails without migrating or overwriting it.
+- Only format 5 is supported. Opening another version fails without migrating or overwriting it.
+- A new database gets a random epoch and a cursor of zero. Reopening the same file loads that cursor even after all events have been acknowledged and history has expired. Startup rejects a missing cursor or a pending event with the wrong epoch, a mismatched row key or a sequence outside the issued range.
+- Restoring an older file also restores its epoch and cursor. The store cannot detect that rollback or distinguish it from an ordinary restart.
 - Startup reads each pending event to rebuild the ordered index. Only metadata stays in memory between publication attempts. The publisher reads and decodes group heads without taking the writer lock. If a concurrent acknowledgement removed a selected row or the handle needs recovery, the read repeats under the writer lock. Recovery replaces the handle and memory index together. The in-memory test store holds complete events.
 - Before skipping an eligible firing or resolution, the notifier calls `settle_notifications` and rereads history. The call waits on the writer lock for selected transactions, including those whose callers were cancelled, and recovers ambiguous commits. The normal check requires no additional disk write.
-- `commit_notification` compares the previous history against recovered state before committing. A stale decision fails without appending an event. Notification history and any new event are committed in one transaction. The publisher removes a row only after a matching acknowledgement. Group history expiry, silence expiry and configuration reload never delete pending events.
+- `commit_notification` compares the previous history against recovered state before committing. A stale decision fails without appending an event. Each accepted event takes the next global sequence in batch order. The last issued sequence, history and events commit in one transaction. Acknowledgements and history-only changes leave the cursor alone. The publisher removes a row only after a matching acknowledgement. Group history expiry, silence expiry and configuration reload never delete pending events.
 - An idle writer starts a notification transaction immediately. Under load it takes up to 128 waiting decisions and acknowledgements together. It checks each decision against recovered history and earlier accepted changes in the batch. A stale decision fails independently. Duplicate acknowledgements remove the matching group head at most once.
 - The writer uses immediate durability and two-phase commit for the entire batch. It publishes all accepted history and outbox changes under one cache write lock after commit. Cancelling a waiting request removes it from the queue. Once selected, the blocking worker finishes the transaction even if callers cancel.
 - `silence_for_update` settles uncertain writes before edit validation. `commit_silence` compares the previously read silence with the recovered version under the writer lock. A changed or expired version rejects the edit before writing the update.

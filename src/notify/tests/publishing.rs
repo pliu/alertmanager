@@ -62,7 +62,8 @@ async fn outbox_survives_restart_and_history_expiry_without_an_alert_replay() {
     let second = events.recv().await.unwrap();
     assert_eq!(second.status, Status::Resolved);
     assert_eq!(first.group_key, second.group_key);
-    assert_ne!(first.id, second.id);
+    assert_eq!(first.id.epoch, second.id.epoch);
+    assert_eq!((first.id.sequence, second.id.sequence), (1, 2));
     stop.send(()).unwrap();
     task.await.unwrap();
     drop(reopened);
@@ -220,7 +221,8 @@ async fn ambiguous_publications_retry_the_same_snapshot_before_the_resolution() 
         .unwrap()
         .unwrap();
     assert_eq!(resolution.status, Status::Resolved);
-    assert_ne!(resolution.id, first.id);
+    assert_eq!(resolution.id.epoch, first.id.epoch);
+    assert_eq!(resolution.id.sequence, first.id.sequence + 1);
     stop.send(()).unwrap();
     task.await.unwrap();
     assert_eq!(store.stats().pending, 0);
@@ -305,11 +307,11 @@ async fn refire_waits_for_cancelled_resolution_commit() {
 
 #[tokio::test(start_paused = true)]
 async fn acknowledgement_panic_retries_only_the_delete() {
+    use crate::queue::NotificationId;
     use crate::store::{OutboxStats, StoreError};
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::time::Instant;
-    use uuid::Uuid;
     struct BrokenAck(Arc<Store>, AtomicBool);
     #[async_trait::async_trait]
     impl Outbox for BrokenAck {
@@ -324,7 +326,7 @@ async fn acknowledgement_panic_retries_only_the_delete() {
         }
         async fn heads(
             &self,
-            skip: &HashSet<Uuid>,
+            skip: &HashSet<NotificationId>,
             limit: usize,
         ) -> Result<(Vec<Arc<Notification>>, Option<Instant>), StoreError> {
             self.0.heads(skip, limit).await

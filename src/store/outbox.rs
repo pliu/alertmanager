@@ -6,10 +6,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use tokio::{sync::Notify, time::Instant};
-use uuid::Uuid;
 
 use super::{Store, StoreError, disk};
-use crate::notification_event::Notification;
+use crate::notification_event::{Notification, NotificationId};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OutboxStats {
@@ -29,7 +28,7 @@ pub trait Outbox: Send + Sync {
     /// Fetch at most one ready event per group and the next retry time.
     async fn heads(
         &self,
-        skip: &HashSet<Uuid>,
+        skip: &HashSet<NotificationId>,
         limit: usize,
     ) -> Result<(Vec<Arc<Notification>>, Option<Instant>), StoreError>;
     /// Remove only the acknowledged head. Repeated acknowledgements are harmless.
@@ -38,9 +37,8 @@ pub trait Outbox: Send + Sync {
 
 #[derive(Debug)]
 struct Item {
-    sequence: u64,
     ready: Instant,
-    id: Uuid,
+    id: NotificationId,
     created_at: DateTime<Utc>,
     memory: Option<Arc<Notification>>,
 }
@@ -51,41 +49,32 @@ pub(super) struct Index {
     // Scheduling by time avoids rescanning the entire delayed backlog
     // on every failed delivery during a broker outage.
     heads: BTreeMap<(Instant, u64), Arc<str>>,
-    last: u64,
     count: usize,
 }
 
 impl Index {
-    pub(super) fn next(&self, offset: usize) -> Result<u64, StoreError> {
-        self.last
-            .checked_add(1 + offset as u64)
-            .ok_or_else(|| StoreError::Corrupt("outbox sequence exhausted".into()))
-    }
-
-    pub(super) fn push(&mut self, sequence: u64, event: Notification, memory: bool) {
+    pub(super) fn push(&mut self, event: Notification, memory: bool) {
         let key: Arc<str> = event.group_key.as_str().into();
         let group = self.groups.entry(key.clone()).or_default();
         let ready = Instant::now();
         if group.is_empty() {
-            self.heads.insert((ready, sequence), key);
+            self.heads.insert((ready, event.id.sequence), key);
         }
         group.push_back(Item {
-            sequence,
             ready,
             id: event.id,
             created_at: event.created_at,
             memory: memory.then(|| Arc::new(event)),
         });
-        self.last = sequence;
         self.count += 1;
     }
 
     pub(super) fn pop(&mut self, key: &str) {
         let group = self.groups.get_mut(key).unwrap();
         let item = group.pop_front().unwrap();
-        let group_key = self.heads.remove(&(item.ready, item.sequence)).unwrap();
+        let group_key = self.heads.remove(&(item.ready, item.id.sequence)).unwrap();
         if let Some(next) = group.front() {
-            self.heads.insert((next.ready, next.sequence), group_key);
+            self.heads.insert((next.ready, next.id.sequence), group_key);
         } else {
             self.groups.remove(key);
         }
@@ -102,7 +91,7 @@ impl Index {
         }
     }
 
-    fn defer(&mut self, group_key: &str, id: Uuid, until: Instant) {
+    fn defer(&mut self, group_key: &str, id: NotificationId, until: Instant) {
         let Some(head) = self
             .groups
             .get_mut(group_key)
@@ -111,17 +100,17 @@ impl Index {
         else {
             return;
         };
-        let key = self.heads.remove(&(head.ready, head.sequence)).unwrap();
+        let key = self.heads.remove(&(head.ready, head.id.sequence)).unwrap();
         head.ready = until;
-        self.heads.insert((until, head.sequence), key);
+        self.heads.insert((until, head.id.sequence), key);
     }
 
-    pub(super) fn head_sequence(&self, key: &str, id: Uuid) -> Option<u64> {
+    pub(super) fn head_sequence(&self, key: &str, id: NotificationId) -> Option<u64> {
         self.groups
             .get(key)?
             .front()
             .filter(|item| item.id == id)
-            .map(|item| item.sequence)
+            .map(|item| item.id.sequence)
     }
 }
 
@@ -155,7 +144,7 @@ impl Outbox for Store {
 
     async fn heads(
         &self,
-        skip: &HashSet<Uuid>,
+        skip: &HashSet<NotificationId>,
         limit: usize,
     ) -> Result<(Vec<Arc<Notification>>, Option<Instant>), StoreError> {
         if self.inner.disk.is_none() {
@@ -201,7 +190,7 @@ impl super::StoreInner {
     fn read_heads(
         &self,
         db: Option<&redb::Database>,
-        skip: &HashSet<Uuid>,
+        skip: &HashSet<NotificationId>,
         limit: usize,
     ) -> Result<Heads, StoreError> {
         let state = self.state.read().unwrap();
@@ -223,7 +212,7 @@ impl super::StoreInner {
             .take(limit);
         let events = match db {
             Some(db) => {
-                let keys: Vec<_> = selected.map(|item| (item.sequence, item.id)).collect();
+                let keys: Vec<_> = selected.map(|item| item.id).collect();
                 drop(state);
                 disk::read_events(db, keys.into_iter())?
             }

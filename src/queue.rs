@@ -1,6 +1,6 @@
 //! Notification publishing boundary. Success transfers responsibility to the queue.
 mod kafka;
-pub use crate::notification_event::{Notification, NotificationAlert, Status};
+pub use crate::notification_event::{Notification, NotificationAlert, NotificationId, Status};
 pub use kafka::KafkaQueue;
 
 use std::num::NonZeroUsize;

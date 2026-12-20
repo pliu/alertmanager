@@ -15,6 +15,8 @@ Open [Alertmanager](http://127.0.0.1:8081/alertmanager/) and [Prometheus](http:/
 
 ## Working with the cluster
 
+The Rust image requires `state.redb` format 5. A volume from an earlier format prevents startup. Drain pending events with the old image and preserve the volume before switching to fresh storage. See the [storage notes](../../README.md) for the impact on silences and history.
+
 - Run `make kind_install` after changing Rust, the embedded UI, [general configuration](../../examples/alertmanager.yml) or [team files](../../examples/teams/). The example directory is projected from a ConfigMap. Changes roll the single Rust pod, so keep secrets out of these files. Pending events and notification history survive the rollout. In-memory alerts depend on Prometheus resending them.
 - Run `make kind_test` with the example routing. It creates a temporary ConfigMap, waits for Prometheus to fire `AlertmanagerKindTest` through kube-state-metrics, verifies the Rust API and reads the new Kafka record. It checks that the key matches `groupKey` and the payload selects `payments/checkout`. Cleanup removes the ConfigMap. Normal resolution and group timers still apply. These are real events on the development topic.
 - Check [the active Prometheus target](http://127.0.0.1:8081/prometheus/api/v1/alertmanagers) and [notification metrics](http://127.0.0.1:8081/alertmanager/metrics). A growing `alertmanager_outbox_pending` means delivery to the queue is falling behind.

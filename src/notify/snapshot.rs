@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, io, sync::Arc};
 use crate::{
     alerts::Alert,
     dispatch::Flush,
-    notification_event::{Notification, NotificationAlert, Status},
+    notification_event::{Notification, NotificationAlert, NotificationId, Status},
     store::NotificationEntry,
 };
 
@@ -63,7 +63,7 @@ impl Notification {
 
         let mut event = Self {
             version: Self::VERSION,
-            id: uuid::Uuid::new_v4(),
+            id: NotificationId::UNASSIGNED,
             created_at: flush.now,
             team: flush.route.team.as_ref().map(ToString::to_string),
             node: flush.route.name.clone(),

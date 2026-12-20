@@ -26,22 +26,24 @@ async fn publish(&self, event: Arc<Notification>) -> Result<(), PublishError>;
 
 ## Transactional outbox
 
-1. The notifier freezes the event, including its UUID, labels, receiver map and firing or resolved status. The store compares the firing history used by the decision with the current record under the writer lock. A single durable transaction stores the snapshot and advances the history. A muted retirement can update history alone. A check that still observes a known firing can also extend history if the next check would reach its expiry. This preserves the original notification time for repeat scheduling.
+1. The notifier freezes the labels, receiver map and firing or resolved status. The store compares the firing history used by the decision with the current record under the writer lock. The writer assigns the database epoch and next global sequence. A single durable transaction stores the snapshot and advances both the sequence and the history. A muted retirement can update history alone. A check that still observes a known firing can also extend history if the next check would reach its expiry. This preserves the original notification time for repeat scheduling.
 2. Successful commit completes the group flush. The group can forget resolved members. Later changes to routing, silences or alert state cannot rewrite the snapshot. A new repeat or resolution gets its own ID, even while an earlier event awaits publication.
 3. The publisher reads up to 16 groups concurrently, with one unacknowledged head per group. A failed, rejected or ambiguous attempt retains the event. A 30-second timeout also counts as ambiguous. Retries start after one second and double to a maximum of one minute. Backoff is process-local. Other groups can proceed while a group waits.
-4. An acknowledgement removes only that group’s matching head. If deletion fails or panics, the running process retries deletion alone. Unexpected publisher worker failures increment the storage failure counter and restart the worker after one second. Pending events may replay with the same UUID. On restart the publisher resumes every outstanding event without waiting for Prometheus or looking up the original route.
+4. An acknowledgement removes only that group’s matching head. If deletion fails or panics, the running process retries deletion alone. Unexpected publisher worker failures increment the storage failure counter and restart the worker after one second. Pending events retain their original `(epoch, sequence)` pair. On restart the publisher resumes every outstanding event without waiting for Prometheus or looking up the original route.
 
-This is at-least-once publication after commit, assuming storage survives and the queue eventually accepts the event. A crash after broker acceptance and before local deletion can replay the same UUID. Consumers should deduplicate by `id`. Use `groupKey` for ordering. Distinct event IDs in the same group can represent intentional repeats.
+This is at-least-once publication after commit, assuming storage survives and the queue eventually accepts the event. A crash after broker acceptance and before local deletion can replay the same `(epoch, sequence)` pair. Intentional repeats get a new sequence.
 
 Alert ingestion and group timers remain in memory. A crash before commit can lose a decision. If a local transaction fails, the group retains its members and evaluates current state on its next flush. A subsequent change can supersede an uncommitted firing. Disk exhaustion can prevent new commits or removal of acknowledged events. There is no age or size eviction policy for pending records. Monitor [outbox metrics and disk capacity](../observability.md).
 
-## Event version 3
+## Event version 4
 
 The public `Notification` and `NotificationAlert` structs serialize to JSON. All times use UTC RFC 3339 with milliseconds.
 
 | Fields | Meaning |
 |---|---|
-| `version`, `id`, `createdAt` | Numeric schema version, random UUIDv4 and flush snapshot time |
+| `version`, `createdAt` | Numeric schema version and flush snapshot time |
+| `epoch` | UUIDv4 string generated once when the database is created |
+| `sequence` | Positive unsigned 64-bit JSON integer assigned across all groups in commit order, starting at 1 |
 | `team`, `node` | Owning team (null for the general fallback) and named node |
 | `receivers` | The node’s own string map, for example `{"slack":"#payments-on-call","pagerduty":"payments"}`. An omitted map becomes `{}`. |
 | `groupKey`, `groupLabels` | Stable group identity and grouping labels |
@@ -63,9 +65,21 @@ The snapshot is compact before the outbox transaction, so redb, Kafka and stdout
 
 Use the recorded status even if a firing member's `endsAt` passes while waiting. The event preserves its actual or defaulted expiry. Each consumer reads its key from the event and can skip events that omit it. Keep credentials in the consumer.
 
+### Consumer deduplication
+
+The top-level fields `epoch` and `sequence` replace `id`. Parse `sequence` as an exact integer. JavaScript's `Number` loses precision above 2⁵³ − 1.
+
+1. Process records serially for each `groupKey`. Look up the highest successfully processed sequence for `(epoch, groupKey)`, defaulting to zero.
+2. Skip sequences less than or equal to that value. Gaps are normal because other groups share the counter. A single global maximum could discard valid records from a slower group.
+3. After successful processing, persist the new maximum before acknowledging the record. Where supported, pass `(epoch, sequence)` as an idempotency key to the destination. A crash between the external side effect and saving progress can otherwise duplicate delivery.
+
+Restarting with the current `state.redb` preserves the epoch and counter even after the outbox drains. A fresh database starts a separate epoch. Epochs have no chronological order. Keep progress for retired groups and epochs for as long as their records can replay. Restoring an older copy of the same file can reuse sequences within the original epoch. Coordinate that case with consumers before resuming publication.
+
 ### Notification byte budget
 
 `global.max_notification_bytes` is a positive integer in the general file. It defaults to 15,000,000 bytes per compact UTF-8 JSON value, including the envelope, escaping, counts and separators. Leave room for the Kafka key and framing below the producer and broker limits. The stdout line terminator is outside this budget. Reload changes the budget for new snapshots only.
+
+Sizing reserves 20 digits for the sequence because the writer assigns it at commit. A shorter sequence leaves up to 19 bytes unused.
 
 Before the redb transaction, the notifier computes group status, counts and common fields across all eligible members. It then considers newly firing or newly unmuted alerts first, followed by eligible resolutions and then repeat firings. Within each category, earlier starts take precedence, with fingerprints breaking ties. If one member is too large, the notifier skips it and continues with the next. The retained array stays sorted by start and fingerprint.
 
@@ -73,7 +87,7 @@ If the envelope alone exceeds the limit, the notifier emits a summary with no me
 
 Use the top-level `status` to open or close incidents keyed by `groupKey`. A missing member does not imply resolution. Even an omitted firing enters deduplication history, so the member may resolve before any event shows its firing details. A later resolution can include that member or omit it again. Suppression rules still apply to resolutions. The [group API](api.md#querying-firing-groups) shows current firing members, not historical membership.
 
-Version 3 requires the count fields. Drain pending events before upgrading from an earlier event schema. Verify `alertmanager_outbox_pending == 0` after quiescing new publications.
+Version 4 requires `state.redb` format 5. Drain pending events before upgrading from an earlier event schema. Verify `alertmanager_outbox_pending == 0` after quiescing new publications.
 
 ## Development queue
 
@@ -107,4 +121,4 @@ The kind broker disables automatic topic creation and raises `message.max.bytes`
 
 The adapter maps `RecordTooLarge` and `RecordBatchTooLarge` to `PublishError::TooLarge` at enqueue or acknowledgement. Each rejected attempt increments both `alertmanager_notifications_too_large_total` and `alertmanager_notifications_failed_total`. The outbox retries the same complete event with the usual backoff. It blocks later events for that group until publication succeeds. See [operator checks](../observability.md#checks-for-operators) for diagnosis.
 
-Delivery remains at least once. A crash after broker acknowledgement and before outbox deletion can replay the same ID. Consumers should deduplicate by `id`, preserve per-group ordering and keep the partition count stable. Use one consumer group per integration that needs a copy. See [Kafka partitions and consumer groups](https://kafka.apache.org/41/getting-started/introduction/) and [producer configuration](https://kafka.apache.org/41/configuration/producer-configs/).
+Follow the [consumer deduplication procedure](#consumer-deduplication) and keep the partition count stable to preserve per-group ordering. Use one consumer group per integration that needs a copy. See [Kafka partitions and consumer groups](https://kafka.apache.org/41/getting-started/introduction/) and [producer configuration](https://kafka.apache.org/41/configuration/producer-configs/).

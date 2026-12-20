@@ -75,7 +75,7 @@ A separate instrumented release build timed each call to `Outbox::heads` in the 
 | 200 | 28 | 137.45 | 9.71 | 365.63 |
 | 500 | 66 | 309.91 | 25.02 | 759.27 |
 
-The publisher spends substantial time waiting for the writer. That time overlaps commits that make events available, so it cannot be counted as potential savings. The current implementation keeps the pending index, redb snapshot and database recovery under one lock. A concurrent read experiment would need to pin a consistent index and database generation across reopen and verify UUIDs before publishing. Compare total output and drain times under the same load before adopting that change.
+The publisher spends substantial time waiting for the writer. That time overlaps commits that make events available, so it cannot be counted as potential savings. The current implementation keeps the pending index, redb snapshot and database recovery under one lock. A concurrent read experiment would need to pin a consistent index and database generation across reopen and verify `(epoch, sequence)` pairs before publishing. Compare total output and drain times under the same load before adopting that change.
 
 # Durable notification batching
 

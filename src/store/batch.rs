@@ -4,10 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
-use uuid::Uuid;
 
 use super::{NotificationEntry, State, StoreError, StoreInner, disk};
-use crate::notification_event::Notification;
+use crate::notification_event::{Notification, NotificationId};
 
 pub(super) const MAX_BATCH: usize = 128;
 type Reply = oneshot::Sender<Result<(), StoreError>>;
@@ -22,7 +21,7 @@ pub(super) struct Decision {
 #[derive(Debug)]
 pub(super) enum Write {
     Commit(Box<Decision>),
-    Ack { key: String, id: Uuid },
+    Ack { key: String, id: NotificationId },
 }
 
 #[derive(Debug, Default)]
@@ -134,7 +133,7 @@ fn writer_stopped(error: impl std::fmt::Display) -> StoreError {
 #[derive(Default)]
 struct Batch {
     histories: BTreeMap<String, NotificationEntry>,
-    events: Vec<(u64, Notification)>,
+    events: Vec<Notification>,
     acknowledged: BTreeMap<String, u64>,
 }
 
@@ -164,9 +163,9 @@ impl Batch {
                 {
                     return Err(StoreError::StaleNotification);
                 }
-                if let Some(event) = event {
-                    let sequence = state.outbox.next(self.events.len())?;
-                    self.events.push((sequence, event));
+                if let Some(mut event) = event {
+                    event.id = state.producer.next(self.events.len())?;
+                    self.events.push(event);
                 }
                 self.histories.insert(entry.group_key.clone(), entry);
             }
@@ -191,8 +190,9 @@ impl Batch {
             state.outbox.pop(key);
         }
         let changed = !self.events.is_empty();
-        for (sequence, event) in self.events {
-            state.outbox.push(sequence, event, db.is_none());
+        for event in self.events {
+            state.producer.last = event.id.sequence;
+            state.outbox.push(event, db.is_none());
         }
         state.notifications.extend(
             self.histories
