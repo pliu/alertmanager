@@ -1,0 +1,4 @@
+apiVersion: v2
+name: alertmanager-kind
+version: 0.1.0
+description: Rust Alertmanager and a single-node Kafka broker for local development

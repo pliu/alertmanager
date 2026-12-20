@@ -1,0 +1,4 @@
+image: localhost:5001/alertmanager-rust:dev
+externalURL: http://127.0.0.1:8081/alertmanager/
+# Apache Kafka 4.1.1 multi-platform index, served by the base Docker Hub mirror.
+kafkaImage: docker.io/apache/kafka@sha256:0bc1bb2478f45b6cea78864df86acdc11e8df2c5172477819a4d12942cbe5d40

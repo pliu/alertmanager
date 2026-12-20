@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rust-alertmanager
+data:
+  alertmanager.yml: |
+    {{- required "provide general with --set-file" .Values.general | nindent 4 }}
+  {{- range $team, $config := required "provide team files with --set-file" .Values.teams }}
+  team-{{ $team }}: |
+    {{- $config | nindent 4 }}
+  {{- end }}

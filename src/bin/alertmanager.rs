@@ -48,6 +48,12 @@ struct Flags {
     /// Maximum queued snapshots waiting for the development JSON lines stream on stdout.
     #[arg(long, default_value = "1024", value_parser = queue_capacity)]
     notification_queue_capacity: NonZeroUsize,
+    /// Send notifications to these comma-separated Kafka brokers instead of stdout.
+    #[arg(long, value_parser = non_blank, conflicts_with = "notification_queue_capacity")]
+    kafka_brokers: Option<String>,
+    /// Existing topic for group-keyed notification snapshots.
+    #[arg(long, requires = "kafka_brokers", value_parser = non_blank)]
+    kafka_topic: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -62,6 +68,13 @@ enum LogLevel {
 enum LogFormat {
     Text,
     Json,
+}
+
+fn non_blank(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("expected a non-empty value".into());
+    }
+    Ok(value.trim().to_owned())
 }
 
 fn queue_capacity(value: &str) -> Result<NonZeroUsize, String> {
@@ -130,6 +143,8 @@ enum ServerError {
     },
     #[error("HTTP server failed: {0}")]
     Http(io::Error),
+    #[error("cannot close Kafka producer: {0}")]
+    Kafka(#[from] confluent_kafka::common::Error),
     #[error("notification output failed: {0}")]
     Output(io::Error),
 }
@@ -176,8 +191,27 @@ async fn stream_notifications(
 }
 
 async fn run(flags: Flags) -> Result<(), ServerError> {
-    let (queue, events) = queue::in_memory(flags.notification_queue_capacity);
-    let output = stream_notifications(events);
+    let kafka = flags.kafka_brokers.map(|brokers| {
+        let topic = flags
+            .kafka_topic
+            .unwrap_or_else(|| "alertmanager.notifications".into());
+        tracing::info!(%topic, "Kafka notification queue enabled");
+        Arc::new(queue::KafkaQueue::new(brokers, topic))
+    });
+    let (queue, events): (Arc<dyn queue::NotificationQueue>, _) = if let Some(queue) = &kafka {
+        (queue.clone(), None)
+    } else {
+        let (queue, events) = queue::in_memory(flags.notification_queue_capacity);
+        tracing::info!("development queue enabled. Notification snapshots are written to stdout");
+        (queue, Some(events))
+    };
+    let mut output_done = events.is_none();
+    let output = async move {
+        if let Some(events) = events {
+            stream_notifications(events).await?;
+        }
+        Ok::<_, io::Error>(())
+    };
     tokio::pin!(output);
     let mut signals = signals::Signals::new().map_err(ServerError::Signals)?;
     let config = config::load(&flags.config_file)?;
@@ -209,7 +243,6 @@ async fn run(flags: Flags) -> Result<(), ServerError> {
         queue,
     ));
     let listener = socket.listen(1024).map_err(listen_error)?;
-    tracing::info!("development queue enabled. Notification snapshots are written to stdout");
     tracing::info!(%address, "HTTP server listening");
 
     let (listening, stopped_accepting) = oneshot::channel();
@@ -225,7 +258,6 @@ async fn run(flags: Flags) -> Result<(), ServerError> {
     );
     // The output stream normally ends when shutdown drops the publisher.
     // Its completion must never cancel a graceful HTTP drain.
-    let mut output_done = false;
     let mut http_done = false;
     let result = tokio::select! {
         biased;
@@ -234,7 +266,7 @@ async fn run(flags: Flags) -> Result<(), ServerError> {
             http_done = true;
             result.map_err(ServerError::Http)
         }
-        result = &mut output => {
+        result = &mut output, if !output_done => {
             output_done = true;
             Err(ServerError::Output(result.err().unwrap_or_else(|| io::Error::other("publisher stopped unexpectedly"))))
         }
@@ -251,6 +283,9 @@ async fn run(flags: Flags) -> Result<(), ServerError> {
         if let Ok(result) = http_result {
             result.map_err(ServerError::Http)?;
         }
+    }
+    if let Some(kafka) = kafka {
+        kafka.close().await?;
     }
     if !output_done {
         tokio::time::timeout(SHUTDOWN_GRACE, output)
@@ -351,6 +386,25 @@ mod tests {
     use axum::routing::post;
 
     use super::*;
+
+    #[test]
+    fn kafka_flags_select_one_backend() {
+        let parse = |args: &[&str]| {
+            Flags::try_parse_from(std::iter::once("alertmanager").chain(args.iter().copied()))
+        };
+        assert!(parse(&["--kafka-brokers", "broker:9092"]).is_ok());
+        assert!(parse(&["--kafka-topic", "alerts"]).is_err());
+        assert!(parse(&["--kafka-brokers", " "]).is_err());
+        assert!(
+            parse(&[
+                "--kafka-brokers",
+                "broker:9092",
+                "--notification-queue-capacity",
+                "20"
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn queue_capacity_is_positive_and_bounded() {

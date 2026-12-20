@@ -36,7 +36,7 @@ route:
 |---|---|
 | Alert ingestion compatible with Prometheus (`POST /api/v2/alerts`) | Label matchers in any form; they are rejected with an explanation |
 | Routing tree, grouping, repeat and resolved notifications | Direct delivery to integrations |
-| Silences, inhibition, mute and active time intervals | Custom templates and a durable broker |
+| Silences, inhibition, mute and active time intervals | Custom templates and an embedded durable broker |
 | Silences and notification log kept across restarts | Clustering and state replication |
 | HTTP API, `amtool` command-line tool, web UI | Authentication and TLS on the server; use a reverse proxy |
 
@@ -61,7 +61,7 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 | [notify](modules/notify.md) | Muting, deduplication and atomic notification commits |
 | [notification_event](modules/notify.md#publishing-interface) | Immutable event shared by the notifier, store and queue |
 | [publisher](modules/notify.md#publishing-interface) | Reads pending events, publishes to the queue and records acknowledgements or retries |
-| [queue](modules/notify.md#publishing-interface) | Queue interface and bounded in-memory channel |
+| [queue](modules/notify.md#publishing-interface) | Queue interface, Kafka producer and bounded development channel |
 | [pipeline](modules/server.md#ingestion) | Coordinates ingestion, consistent snapshots, maintenance and configuration changes |
 | [api](modules/api.md) | HTTP API |
 | [ui](modules/ui.md) | Web UI, static files in `ui/` embedded in the server binary |
@@ -77,6 +77,7 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 |---|---|
 | `tokio`, `axum`, `reqwest` (rustls) | Async runtime, HTTP server, HTTP client |
 | `cel` 0.16, `regex`, `lru` | CEL parsing and evaluation, cached regular expressions |
+| `confluent-kafka` | Native Rust producer for Kafka notifications |
 | `redb` | Embedded database, pure Rust, one file |
 | `serde`, `serde_json`, `serde_yaml_ng` | JSON and YAML |
 | `chrono`, `chrono-tz` | Timestamps and time zones |

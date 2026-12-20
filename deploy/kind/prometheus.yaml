@@ -1,0 +1,29 @@
+alertmanager:
+  enabled: false
+server:
+  global:
+    scrape_interval: 15s
+    evaluation_interval: 15s
+  alertmanagers:
+    - api_version: v2
+      static_configs:
+        - targets: ["rust-alertmanager.monitoring.svc:9093"]
+
+# Preserve the base alerting_rules.yml. Only a temporary test ConfigMap
+# triggers this rule. Its name isolates each run's notification group.
+serverFiles:
+  prometheus.yml:
+    rule_files:
+      - /etc/config/recording_rules.yml
+      - /etc/config/alerting_rules.yml
+      - /etc/config/kind.yml
+  kind.yml:
+    groups:
+      - name: kind-smoke
+        rules:
+          - alert: AlertmanagerKindTest
+            expr: kube_configmap_info{namespace="monitoring",configmap=~"am-smoke-.+"} == 1
+            labels:
+              cluster: '{{ $labels.configmap }}'
+              service: checkout
+              severity: warning

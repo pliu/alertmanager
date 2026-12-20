@@ -1,0 +1,64 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export KUBECONFIG="$PWD/.kind/kubeconfig"
+test "$(kubectl config current-context)" = kind-alertmanager
+address=$(docker port alertmanager-worker 30000/tcp)
+url="http://$address"
+curl -fsS "$url/prometheus/api/v1/alertmanagers" | jq -e '
+    [.data.activeAlertmanagers[].url] == ["http://rust-alertmanager.monitoring.svc:9093/api/v2/alerts"]
+' >/dev/null
+topic=alertmanager.notifications
+kafka() {
+    kubectl -n monitoring exec kafka-0 -- "/opt/kafka/bin/kafka-$1.sh" \
+        --bootstrap-server localhost:9092 --topic "$topic" "${@:2}"
+}
+offsets() {
+    kafka get-offsets --time latest | jq -Rn '[inputs | split(":") | {key: .[1], value: (.[2]|tonumber)}] | from_entries'
+}
+start=$(offsets)
+# kube-state-metrics exposes the temporary ConfigMap to the Prometheus rule.
+name=$(kubectl -n monitoring create -f - -o jsonpath='{.metadata.name}' <<'YAML'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  generateName: am-smoke-
+YAML
+)
+trap 'kubectl -n monitoring delete configmap "$name" --ignore-not-found' EXIT
+echo "Waiting for Prometheus to send $name to Rust Alertmanager"
+for attempt in {1..36}; do
+    if curl -fsS "$url/alertmanager/api/v2/alerts" | jq -e --arg name "$name" \
+        'any(.[]; .labels.configmap == $name and .labels.alertname == "AlertmanagerKindTest")' >/dev/null; then
+        break
+    fi
+    if [[ $attempt == 36 ]]; then
+        echo "Prometheus alert did not arrive" >&2
+        exit 1
+    fi
+    sleep 5
+done
+# Read only the records appended during this run, even on a reused cluster.
+for attempt in {1..10}; do
+    sleep 5
+    end=$(offsets)
+    while read -r partition offset count; do
+        if kafka console-consumer --property print.key=true --partition "$partition" \
+            --offset "$offset" --max-messages "$count" --timeout-ms 10000 |
+            jq -Rne --arg name "$name" '
+                [inputs | capture("^(?<key>[^\\t]+)\\t(?<json>.*)$") | .key as $key | .json | fromjson |
+                select(.groupKey == $key and .team == "payments" and .node == "checkout" and
+                       .status == "firing" and .receivers.pagerduty == "payments" and
+                       any(.alerts[]; .labels.configmap == $name)) |
+                {id, groupKey, status, team, node, receivers}] | .[0] // empty
+            '; then
+            exit 0
+        fi
+    done < <(jq -r --argjson start "$start" '
+        to_entries[] | select(.value > $start[.key]) |
+        [.key, $start[.key], .value - $start[.key]] | @tsv
+    ' <<< "$end")
+    start=$end
+done
+echo "No matching Kafka record for $name" >&2
+exit 1

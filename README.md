@@ -6,7 +6,7 @@ Routes, inhibition rules, silences and filters use [CEL](https://cel.dev) expres
 
 ## Run locally
 
-Use a current stable Rust toolchain. The build embeds the UI without a Node build step.
+Use a current stable Rust toolchain (Rust 1.95 or newer) and a C compiler for native dependencies. The build embeds the UI without a Node build step.
 
 ```sh
 cargo build --release --locked --bins
@@ -26,11 +26,15 @@ target/release/amtool --url http://127.0.0.1:9093 alert query
 
 The [example](examples/alertmanager.yml) publishes an unmatched alert after 30 seconds with `receivers: {slack: "#triage"}`. A critical checkout alert produces three events. The payments checkout event carries both Slack and PagerDuty destinations. The other two events each carry `{slack: "#incidents"}`.
 
+## Local kind cluster
+
+Run `make kind_create` for a separate [kind deployment](deploy/kind/README.md) based on `pliu/k8s-base`. Open [Rust Alertmanager](http://127.0.0.1:8081/alertmanager/) and [Prometheus](http://127.0.0.1:8081/prometheus/). Run `make kind_test` to trigger an alert through Prometheus and verify the keyed notification in Kafka.
+
 ## Notification queue
 
 **This build stops at queue publication.** The server makes no webhook requests. External consumers interpret the receiver map, manage credentials and handle delivery retries. The server and `amtool check-config` reject top-level receiver lists, singular `receiver` references, `webhook_configs` and `global.max_concurrent_webhooks`.
 
-The development binary writes one JSON event per line to stdout and logs to stderr. Pipe stdout to a consumer or inspect a subset locally. Treat this stream as sensitive because it contains alert labels, annotations and URLs.
+By default, the binary writes one JSON event per line to stdout and logs to stderr. Pipe stdout to a consumer or inspect a subset locally. Treat this stream as sensitive because it contains alert labels, annotations and URLs.
 
 ```sh
 target/release/alertmanager --config-file examples/alertmanager.yml \
@@ -40,7 +44,14 @@ target/release/alertmanager --config-file examples/alertmanager.yml \
 
 A group commits its notification and deduplication history together in a redb **transactional outbox**. A process-wide publisher sends pending events in order per `groupKey`. If publication fails, it retries the same snapshot and UUID with backoff. It removes the event only after queue acknowledgement. A restart resumes pending work even if the route has since been removed.
 
-Delivery to the queue is **at least once** after the local commit, assuming the data directory survives and the queue eventually accepts the event. Consumers should deduplicate by `id`. The built-in development queue acknowledges admission to memory and holds up to 1,024 events by default. A crash, stdout error or shutdown drain timeout can lose an accepted event before it reaches stdout. Kafka is a future backend. See the [queue contract](docs/modules/notify.md) for details.
+Delivery to the queue is **at least once** after the local commit, assuming the data directory survives and the queue eventually accepts the event. Consumers should deduplicate by `id`. The built-in development queue acknowledges admission to memory and holds up to 1,024 events by default. A crash, stdout error or shutdown drain timeout can lose an accepted event before it reaches stdout. See the [queue contract](docs/modules/notify.md) for details.
+
+To publish through Confluent’s native Rust producer to a pre-created topic on Kafka 4.0 or later, supply `--kafka-brokers`. This selects [Kafka](docs/modules/notify.md#kafka) and disables the stdout queue. The server waits for broker acknowledgement before removing each event from the outbox.
+
+```sh
+target/release/alertmanager --config-file examples/alertmanager.yml \
+  --kafka-brokers broker:9092 --kafka-topic alertmanager.notifications
+```
 
 ## Team configuration
 

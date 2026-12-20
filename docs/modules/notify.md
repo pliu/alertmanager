@@ -41,7 +41,7 @@ The public `Notification` and `NotificationAlert` structs serialize to JSON. All
 
 | Fields | Meaning |
 |---|---|
-| `version`, `id`, `createdAt` | Numeric schema version, UUID and flush snapshot time |
+| `version`, `id`, `createdAt` | Numeric schema version, random UUIDv4 and flush snapshot time |
 | `team`, `node` | Owning team (null for the general fallback) and named node |
 | `receivers` | The node’s own string map, for example `{"slack":"#payments-on-call","pagerduty":"payments"}`. An omitted map becomes `{}`. |
 | `groupKey`, `groupLabels` | Stable group identity and grouping labels |
@@ -58,6 +58,26 @@ The binary writes newline-delimited JSON to stdout. Logs go to stderr. `--notifi
 
 A separate process can read stdout through a pipe. Use a relay that copies complete lines or a broker if several processes need independent copies. The development queue acknowledges an event as soon as it enters the channel. The outbox can then delete the event before stdout is flushed. A crash in that window loses the unread copy.
 
-## Future Kafka adapter
+## Kafka
 
-Publish with `groupKey` as the record key. Keep a group's partition mapping stable and serialize processing and retries per group. Use a separate consumer group per integration that should receive a copy. Monitor producer buffer saturation and consumer lag. See [Kafka partitions and consumer groups](https://kafka.apache.org/41/getting-started/introduction/) and [producer limits and idempotence](https://kafka.apache.org/41/configuration/producer-configs/). Await a broker acknowledgement before returning success. A broker acknowledgement and local outbox deletion are separate operations.
+Use `--kafka-brokers host:9092[,host:9092]` for a trusted plaintext cluster. The topic defaults to `alertmanager.notifications`. Provision it before starting the server. The [kind deployment](../../deploy/kind/README.md) handles this during setup. No delivery integrations run inside Alertmanager.
+
+The [queue adapter](../../src/queue/kafka.rs) uses [Confluent’s native Rust client](https://docs.confluent.io/kafka-clients/rust/current/overview.html) for Kafka 4.0 or newer. Optional compression, authentication and TLS features are disabled. It initializes one shared producer on first publication. Bootstrap DNS runs on a blocking worker. If initialization fails, the outbox retries it. HTTP readiness says the server accepts alerts and does not imply broker connectivity.
+
+| Producer setting | Value | Effect |
+|---|---|---|
+| `bootstrap.servers` | `--kafka-brokers` | The kind deployment uses `kafka.monitoring.svc:9092` |
+| `client.id` | `alertmanager` | Identifies the producer in broker logs |
+| `partitioner.type` | `ConsistentRandomPartitioner` | Preserves CRC32 partitioning of UTF-8 `groupKey` keys |
+| `enable.idempotence` | `true` | Deduplicates producer retries within a session |
+| `acks` | `all` | Requires acknowledgement from all in-sync replicas. The local topic has one replica |
+| `max.block.ms` | `5000` | Combined wait for metadata and producer buffer space when enqueueing |
+| `request.timeout.ms` | `10000` | Response timeout per broker request |
+| `delivery.timeout.ms` | `20000` | Delivery budget after enqueueing, including broker requests and retries |
+| `max.request.size` | `16777216` | Producer request limit in bytes, including overhead |
+
+A successful `send().await` returns a delivery future. Only a successful `get().await` on that future lets the publisher remove the event. The outer 30-second deadline covers the entire attempt, including initialization. A timeout leaves the original JSON snapshot in redb for retry. After the publisher’s shutdown grace period the server closes the producer without a second drain.
+
+The kind broker disables automatic topic creation and raises `message.max.bytes` to 16 MiB. The [Kafka default](https://kafka.apache.org/41/configuration/broker-configs/#message.max.bytes) is about 1 MiB per batch. The producer cannot raise that limit. For another cluster, check the topic’s `max.message.bytes` and broker settings before publishing large groups. An oversized snapshot stays pending and blocks later events for that group. Monitor outbox age and publish failures.
+
+Delivery remains at least once. A crash after broker acknowledgement and before outbox deletion can replay the same ID. Consumers should deduplicate by `id`, preserve per-group ordering and keep the partition count stable. Use one consumer group per integration that needs a copy. See [Kafka partitions and consumer groups](https://kafka.apache.org/41/getting-started/introduction/) and [producer configuration](https://kafka.apache.org/41/configuration/producer-configs/).
