@@ -27,10 +27,20 @@ fn silence(id: u128, comment: &str, updated_at: DateTime<Utc>) -> Silence {
 
 fn notification(group_key: &str, notified_at: DateTime<Utc>) -> NotificationEntry {
     NotificationEntry {
-        muted: Default::default(),
-        unseen_until_ms: Default::default(),
         group_key: group_key.into(),
-        firing: BTreeSet::from([Fingerprint(u64::MAX), Fingerprint(1)]),
+        firing: [Fingerprint(u64::MAX), Fingerprint(1)]
+            .into_iter()
+            .map(|fp| {
+                (
+                    fp,
+                    FiringMember {
+                        starts_at_ms: NOW.timestamp_millis(),
+                        expires_at_ms: (NOW + TimeDelta::hours(2)).timestamp_millis(),
+                        needs_announcement: false,
+                    },
+                )
+            })
+            .collect(),
         notified_at,
         updated_at: NOW,
         expires_at: NOW + TimeDelta::hours(2),

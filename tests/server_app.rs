@@ -593,8 +593,6 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
     let now = DateTime::UNIX_EPOCH;
     let store = Arc::new(Store::in_memory());
     let record = NotificationEntry {
-        muted: Default::default(),
-        unseen_until_ms: Default::default(),
         group_key: "group".into(),
         firing: Default::default(),
         notified_at: now,

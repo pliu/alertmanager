@@ -4,7 +4,7 @@ use crate::{
     alerts::Alert,
     dispatch::Flush,
     notification_event::{Notification, NotificationAlert, NotificationId, Status},
-    store::NotificationEntry,
+    notify::transition::Priority,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -17,45 +17,24 @@ pub(super) enum SnapshotError {
     TooLarge { bytes: usize, limit: usize },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Priority {
-    New,
-    Resolved,
-    Repeat,
-}
-
 impl Notification {
     pub(super) fn snapshot(
         flush: &Flush,
-        alerts: &[Arc<Alert>],
+        mut ordered: Vec<(Priority, Arc<Alert>)>,
         external_url: &str,
-        previous: Option<&NotificationEntry>,
         limit: usize,
     ) -> Result<Self, SnapshotError> {
-        let mut firing_count = 0;
-        let mut ordered = Vec::with_capacity(alerts.len());
-        for alert in alerts {
-            let fp = alert.labels.fingerprint();
-            let priority = if alert.is_firing(flush.now) {
-                firing_count += 1;
-                if previous.is_some_and(|entry| entry.reported(fp, flush.now)) {
-                    Priority::Repeat
-                } else {
-                    Priority::New
-                }
-            } else {
-                Priority::Resolved
-            };
-            ordered.push((priority, alert));
-        }
-
+        let firing_count = ordered
+            .iter()
+            .filter(|(p, _)| *p != Priority::Resolved)
+            .count();
         // Compute shared metadata across the full eligible set before sampling.
         let mut common_labels = BTreeMap::new();
         let mut common_annotations = BTreeMap::new();
-        if let Some((first, rest)) = alerts.split_first() {
+        if let Some(((_, first), rest)) = ordered.split_first() {
             common_labels = first.labels.as_map().clone();
             common_annotations = first.annotations.clone();
-            for alert in rest {
+            for (_, alert) in rest {
                 common_labels.retain(|name, value| alert.labels.as_map().get(name) == Some(value));
                 common_annotations.retain(|name, value| alert.annotations.get(name) == Some(value));
             }
@@ -76,8 +55,8 @@ impl Notification {
                 Status::Resolved
             },
             firing_count,
-            resolved_count: alerts.len() - firing_count,
-            truncated_alerts: alerts.len(),
+            resolved_count: ordered.len() - firing_count,
+            truncated_alerts: ordered.len(),
             external_url: external_url.to_owned(),
             common_labels,
             common_annotations,

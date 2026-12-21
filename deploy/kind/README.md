@@ -34,7 +34,7 @@ Keep writing teams under `examples/teams/<team>/alertmanager.yml`. Helm packages
 
 ## Working with the cluster
 
-The Rust image requires `state.redb` format 5. A volume from an earlier format prevents startup. Drain pending events with the old image and preserve the volume before switching to fresh storage. See the [storage notes](../../README.md) for the impact on silences and history.
+The Rust image requires `state.redb` format 6. A volume from an earlier format prevents startup. Drain pending events with the old image and preserve the volume before switching to fresh storage. See the [storage notes](../../README.md) for the impact on silences and history.
 
 - Run `make kind_install` after changing Rust, the embedded UI, [general configuration](../../examples/alertmanager.yml) or [team files](../../examples/teams/). Image or pod template changes roll the single pod. Configuration-only changes, including adding and removing teams, update the ConfigMap in place.
 - Allow time for kubelet to project the ConfigMap after Helm finishes. Alertmanager checks the mounted files every second and confirms changes after 200 ms. Check [Status](http://127.0.0.1:8081/alertmanager/#/status) for applied, retained, skipped and removed teams or a rejected configuration. Keep secrets out of these public files.

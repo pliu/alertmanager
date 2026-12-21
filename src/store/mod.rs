@@ -7,7 +7,7 @@ pub use outbox::{Outbox, OutboxStats};
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -60,17 +60,17 @@ impl Silence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiringMember {
+    pub starts_at_ms: i64,
+    pub expires_at_ms: i64,
+    /// Announce this member on its next eligible firing even before repeat_interval.
+    pub needs_announcement: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationEntry {
     pub group_key: String,
-    /// Firing alerts committed to the outbox.
-    pub firing: BTreeSet<Fingerprint>,
-    /// Known firing members omitted from the last event due to suppression.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub muted: BTreeSet<Fingerprint>,
-    /// Per-member expiry overrides when a partial replay spans two retention
-    /// windows.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
+    pub firing: BTreeMap<Fingerprint, FiringMember>,
     /// Decision time of the last committed event.
     #[serde(with = "rfc3339_millis")]
     pub notified_at: DateTime<Utc>,

@@ -917,6 +917,40 @@ async fn example_team_routing_lifecycle() {
 }
 
 #[tokio::test]
+async fn restart_reopens_a_group_when_an_unseen_sibling_returns() {
+    let mut s = start().await;
+    let a = alert("a");
+    let b = alert("b");
+    s.ingest(&[a.clone(), b.clone()]).await;
+    expect_delivery(&mut s, PRIMARY, "firing", &["a", "b"]).await;
+    s.stop().await;
+    s.start().await;
+    s.ingest(&[resolved(a, Utc::now())]).await;
+    expect_delivery(&mut s, PRIMARY, "resolved", &["a"]).await;
+    s.ingest(std::slice::from_ref(&b)).await;
+    expect_delivery(&mut s, PRIMARY, "firing", &["b"]).await;
+    s.ingest(&[b]).await;
+    s.expect_quiet().await;
+}
+
+#[tokio::test]
+async fn restart_ignores_resolution_from_a_previous_incident() {
+    let mut s = start().await;
+    let now = Utc::now();
+    let mut current = alert("a");
+    current["startsAt"] = json!(now.to_rfc3339());
+    s.ingest(std::slice::from_ref(&current)).await;
+    expect_delivery(&mut s, PRIMARY, "firing", &["a"]).await;
+    s.stop().await;
+    s.start().await;
+    s.ingest(&[resolved(alert("a"), now - TimeDelta::seconds(30))])
+        .await;
+    s.expect_quiet().await;
+    s.ingest(&[resolved(current, Utc::now())]).await;
+    expect_delivery(&mut s, PRIMARY, "resolved", &["a"]).await;
+}
+
+#[tokio::test]
 async fn restart_preserves_staggered_resolutions() {
     let mut s = start().await;
     let a = alert("a");

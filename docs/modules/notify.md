@@ -75,6 +75,8 @@ The top-level fields `epoch` and `sequence` replace `id`. Parse `sequence` as an
 
 Restarting with the current `state.redb` preserves the epoch and counter even after the outbox drains. A fresh database starts a separate epoch. Epochs have no chronological order. Keep progress for retired groups and epochs for as long as their records can replay. Restoring an older copy of the same file can reuse sequences within the original epoch. Coordinate that case with consumers before resuming publication.
 
+Each committed firing records its start for that group. A replay ending before that start cannot resolve or silently retire the newer incident, even after restart. If a group resolves before all its members have replayed, a returning firing reopens the group on the next flush. Unseen members retain their own expiry and can still resolve.
+
 ### Notification byte budget
 
 `global.max_notification_bytes` is a positive integer in the general file. It defaults to 15,000,000 bytes per compact UTF-8 JSON value, including the envelope, escaping, counts and separators. Leave room for the Kafka key and framing below the producer and broker limits. The stdout line terminator is outside this budget. Reload changes the budget for new snapshots only.
@@ -87,7 +89,7 @@ If the envelope alone exceeds the limit, the notifier emits a summary with no me
 
 Use the top-level `status` to open or close incidents keyed by `groupKey`. A missing member does not imply resolution. Even an omitted firing enters deduplication history, so the member may resolve before any event shows its firing details. A later resolution can include that member or omit it again. Suppression rules still apply to resolutions. The [group API](api.md#querying-firing-groups) shows current firing members, not historical membership.
 
-Version 4 requires `state.redb` format 5. Drain pending events before upgrading from an earlier event schema. Verify `alertmanager_outbox_pending == 0` after quiescing new publications.
+Version 4 requires `state.redb` format 6. Drain pending events before upgrading from an earlier event schema. Verify `alertmanager_outbox_pending == 0` after quiescing new publications.
 
 ## Development queue
 

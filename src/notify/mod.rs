@@ -1,6 +1,5 @@
-mod decision;
-mod history;
 mod snapshot;
+mod transition;
 
 use std::{sync::Arc, time::Duration};
 
@@ -14,8 +13,7 @@ use crate::{
     time::Clock,
 };
 use async_trait::async_trait;
-use decision::{DecideInput, Decision, decide};
-use history::Update;
+use transition::{Change, transition};
 use url::Url;
 
 pub(crate) struct Notifier {
@@ -126,51 +124,43 @@ impl Notifier {
             "skipped"
         };
         let mut entry = self.store.notification(&flush.group_key);
-        let mut action = history::transition(flush, alerts, entry.as_deref());
+        let mut action = transition(
+            flush,
+            alerts,
+            entry.as_deref(),
+            self.clock.now(),
+            self.retention,
+        );
         // Writes compare history during commit. A skip needs its own check:
         // a cancelled flush may still be committing a firing or resolution.
-        if matches!(action, Decision::Skip) {
+        if action.is_none() {
             self.store.settle_notifications().await?;
             let settled = self.store.notification(&flush.group_key);
             if matches!((&entry, &settled), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) {
                 return Ok(skipped);
             }
             entry = settled;
-            action = history::transition(flush, alerts, entry.as_deref());
+            action = transition(
+                flush,
+                alerts,
+                entry.as_deref(),
+                self.clock.now(),
+                self.retention,
+            );
         }
-        let (update, event) = match action {
-            Decision::Skip => return Ok(skipped),
-            Decision::RecordOnly { retained } => (
-                Update::record_only(
-                    flush,
-                    entry
-                        .as_deref()
-                        .expect("record-only decisions require history"),
-                    retained,
-                ),
-                None,
-            ),
-            Decision::Send {
-                alerts: outgoing,
-                published,
-            } => (
-                Update::sent(flush, entry.as_deref(), published, &alerts.muted_firing),
-                Some(Notification::snapshot(
-                    flush,
-                    &outgoing,
-                    &self.external_url,
-                    entry.as_deref(),
-                    self.max_notification_bytes,
-                )?),
-            ),
+        let Some(Change { next, outgoing }) = action else {
+            return Ok(skipped);
         };
-        let next = update.entry(
-            flush.group_key.clone(),
-            entry.as_deref(),
-            self.clock.now(),
-            flush.now,
-            history::retention(flush, self.retention),
-        );
+        let event = if outgoing.is_empty() {
+            None
+        } else {
+            Some(Notification::snapshot(
+                flush,
+                outgoing,
+                &self.external_url,
+                self.max_notification_bytes,
+            )?)
+        };
         let outcome = match event.as_ref().map(|event| event.status) {
             Some(crate::notification_event::Status::Firing) => "firing",
             Some(crate::notification_event::Status::Resolved) => "resolved",

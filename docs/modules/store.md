@@ -20,12 +20,17 @@ pub struct Silence {
     pub expires_at: DateTime<Utc>,
 }
 
+pub struct FiringMember {
+    pub starts_at_ms: i64,
+    pub expires_at_ms: i64,
+    /// Announce this member on its next eligible firing even before repeat_interval.
+    pub needs_announcement: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationEntry {
     pub group_key: String,
-    /// Firing members committed to the outbox.
-    pub firing: BTreeSet<Fingerprint>,
-    pub muted: BTreeSet<Fingerprint>,
-    pub unseen_until_ms: BTreeMap<Fingerprint, i64>,
+    pub firing: BTreeMap<Fingerprint, FiringMember>,
     /// Flush time of the last committed notification.
     pub notified_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -89,13 +94,13 @@ The file is `<data_dir>/state.redb`, and the folder is created if necessary. It 
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | `"version"` | Format version, currently 5 |
+| `meta` | `"version"` | Format version, currently 6 |
 | `producer` | `"cursor"` | Database epoch (UUID stored as `u128`) and last issued `u64` sequence |
 | `silences` | ID as text | Record as JSON |
 | `notifications` | Group key as text | Record as JSON |
 | `outbox` | Unsigned 64-bit sequence ordering pending events | Immutable notification JSON including `epoch` and `sequence` |
 
-- Only format 5 is supported. Opening another version fails without migrating or overwriting it.
+- Only format 6 is supported. Opening another version fails without migrating or overwriting it.
 - A new database gets a random epoch and a cursor of zero. Reopening the same file loads that cursor even after all events have been acknowledged and history has expired. Startup rejects a missing cursor or a pending event with the wrong epoch, a mismatched row key or a sequence outside the issued range.
 - Restoring an older file also restores its epoch and cursor. The store cannot detect that rollback or distinguish it from an ordinary restart.
 - Startup reads each pending event to rebuild the ordered index. Only metadata stays in memory between publication attempts. The publisher reads and decodes group heads without taking the writer lock. If a concurrent acknowledgement removed a selected row or the handle needs recovery, the read repeats under the writer lock. Recovery replaces the handle and memory index together. The in-memory test store holds complete events.

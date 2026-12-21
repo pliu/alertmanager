@@ -76,7 +76,7 @@ async fn memory_queue_preserves_fifo_and_reports_full_and_closed() {
     let (queue, mut events) = queue::in_memory(2.try_into().unwrap());
     let event = |time| {
         let group = flush(vec![alert("n", -1, 1)], at(time));
-        Arc::new(Notification::snapshot(&group, &group.alerts, URL, None, usize::MAX).unwrap())
+        Arc::new(snapshot(&group, &group.alerts, URL, None, usize::MAX).unwrap())
     };
     let first = event(0);
     let second = event(2);
@@ -382,7 +382,7 @@ fn retired_routes_do_not_reappear_on_completion_or_retry() {
     };
     load("fallback");
     let group = flush(vec![alert("a", -1, 1)], at(0));
-    let event = Notification::snapshot(&group, &group.alerts, URL, None, usize::MAX).unwrap();
+    let event = snapshot(&group, &group.alerts, URL, None, usize::MAX).unwrap();
     let pending = Publication::start(&metrics.publications, &event);
     assert!(
         scrape().contains(r#"alertmanager_notifications_total{node="fallback",team="shared"} 1"#)
@@ -500,7 +500,13 @@ async fn truncated_summary_tracks_every_firing_and_resolves_the_whole_group() {
     publisher.max_notification_bytes = 600;
     publisher.flush(group()).await.unwrap();
     assert_eq!(
-        store.notification(&key).unwrap().firing,
+        store
+            .notification(&key)
+            .unwrap()
+            .firing
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>(),
         fingerprints(&members)
     );
     publisher.flush(group()).await.unwrap();

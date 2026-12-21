@@ -15,7 +15,7 @@ use super::{NotificationEntry, Producer, Silence, State, StoreError};
 
 use crate::notification_event::{Notification, NotificationId};
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const PRODUCER: TableDefinition<&str, (u128, u64)> = TableDefinition::new("producer");
 const OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("outbox");
 pub(super) const META: TableDefinition<&str, u32> = TableDefinition::new("meta");
