@@ -24,6 +24,7 @@ from time import monotonic, sleep
 UPSTREAM_VERSION = "0.28.1"
 ALERTS = "/api/v2/alerts"
 TIMEOUT = 10
+REPEAT_MS = 800
 
 
 def timestamp(offset=0):
@@ -307,8 +308,28 @@ def expect_phase(deliveries, expected, alert_status, since, min_delay=0):
     return events
 
 
+def check_repeat(receiver, firing, repeat, upstream):
+    first_read, first = firing
+    next_read, second = repeat
+    observed = next_read - first_read
+    if upstream:
+        # Go webhooks have no creation time. Keep the existing 50 ms allowance.
+        elapsed = timedelta(seconds=observed)
+        minimum = timedelta(milliseconds=REPEAT_MS - 50)
+    else:
+        # Rust schedules repeats from the dispatch flush. Publication and stdout
+        # buffering can delay the first read more than the second.
+        elapsed = parse_timestamp(second["createdAt"]) - parse_timestamp(first["createdAt"])
+        minimum = timedelta(milliseconds=REPEAT_MS)
+    if elapsed < minimum:
+        raise RuntimeError(
+            f"{receiver} repeated before its configured interval of {REPEAT_MS} ms "
+            f"(measured {elapsed.total_seconds() * 1000:.1f} ms, reads {observed * 1000:.1f} ms apart)"
+        )
+
+
 def scenario(binary, upstream, end):
-    with server(binary, upstream, repeat="800ms") as (port, deliveries, _, _), \
+    with server(binary, upstream, repeat=f"{REPEAT_MS}ms") as (port, deliveries, _, _), \
             closing(HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)) as connection:
         matcher = (
             {"matchers": [{"name": "instance", "value": "silenced",
@@ -334,8 +355,7 @@ def scenario(binary, upstream, end):
         # The receivers run independently, so check the repeat interval per receiver.
         repeat = expect_phase(deliveries, expected, firing_status, submitted)
         for receiver in expected:
-            if repeat[receiver][0] - firing[receiver][0] < 0.75:
-                raise RuntimeError(f"{receiver} repeated before its configured interval")
+            check_repeat(receiver, firing[receiver], repeat[receiver], upstream)
 
         # Both servers need a start earlier than the explicit resolution.
         resolved = timestamp()
