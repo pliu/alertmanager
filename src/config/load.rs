@@ -36,42 +36,75 @@ fn at(path: &Path, mut error: ConfigError) -> ConfigError {
 
 /// Strict startup and offline validation. All files must be usable.
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
-    select(path, None)
+    Snapshot::read(path, None).select(None)
 }
 
 pub fn reload(path: &Path, previous: &Config) -> Result<Config, ConfigError> {
-    select(path, Some(previous))
+    Snapshot::read(path, None).select(Some(previous))
 }
 
-fn select(path: &Path, previous: Option<&Config>) -> Result<Config, ConfigError> {
-    let source = Source::read(path.to_owned());
-    let base = source.base().to_owned();
-    let general = source.yaml?;
-    let value = yaml::GENERAL.read(&general).map_err(|e| at(path, e))?;
-    let mut config = compile_general(&value).map_err(|error| {
-        let mut error = at(path, error);
-        // Without valid defaults we can still diagnose independent syntax
-        // and schema errors. Never use a partial base to install a reload.
-        if previous.is_none()
-            && let Some(dir) = value.get("teams_dir").and_then(|d| d.as_str())
-            && !dir.trim().is_empty()
-        {
-            error.problems.extend(check_schemas(path, &base, dir));
+/// A single observation of the files, including read failures. Compile only
+/// the bytes that passed the stability check, even if the files change again.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    general: Source,
+    directory: Option<String>,
+    teams: Option<Result<Discovery, ConfigError>>,
+}
+
+impl Snapshot {
+    pub(super) fn read(path: &Path, previous: Option<&Self>) -> Self {
+        let general = Source::read(path.to_owned());
+        // Avoid parsing even the general file on the steady-state polling path.
+        let directory = match previous {
+            Some(old) if old.general == general => old.directory.clone(),
+            _ => general
+                .yaml
+                .as_ref()
+                .ok()
+                .and_then(|text| yaml::GENERAL.read(text).ok())
+                .and_then(|value| value.get("teams_dir")?.as_str().map(str::to_owned)),
+        };
+        let teams = directory
+            .as_deref()
+            .map(|dir| discover_teams(path, general.base(), dir));
+        Self {
+            general,
+            directory,
+            teams,
         }
-        error
-    })?;
-    let scan = discover_teams(path, &base, &config.teams_dir)?;
-    let problems = select_teams(&mut config, scan, previous)?;
-    config.version = candidate_version(&config, &general);
-    if !problems.is_empty()
-        && previous.is_some_and(|old| {
-            old.version == config.version && !recovered(&old.report, &config.report)
-        })
-    {
-        return Err(ConfigError { problems });
     }
-    config.report.errors = problems.iter().map(ToString::to_string).collect();
-    Ok(config)
+
+    pub(crate) fn select(self, previous: Option<&Config>) -> Result<Config, ConfigError> {
+        let path = &self.general.path;
+        let general = self.general.yaml?;
+        let value = yaml::GENERAL.read(&general).map_err(|e| at(path, e))?;
+        let mut config = match compile_general(&value) {
+            Ok(config) => config,
+            Err(error) => {
+                let mut error = at(path, error);
+                // Startup also diagnoses independent team schema errors.
+                if previous.is_none()
+                    && let Some(scan) = self.teams
+                {
+                    error.problems.extend(check_schemas(scan));
+                }
+                return Err(error);
+            }
+        };
+        let scan = self.teams.expect("validated teams_dir")?;
+        let problems = select_teams(&mut config, scan, previous)?;
+        config.version = candidate_version(&config, &general);
+        if !problems.is_empty()
+            && previous.is_some_and(|old| {
+                old.version == config.version && !recovered(&old.report, &config.report)
+            })
+        {
+            return Err(ConfigError { problems });
+        }
+        config.report.errors = problems.iter().map(ToString::to_string).collect();
+        Ok(config)
+    }
 }
 
 fn discover_teams(path: &Path, base: &Path, dir: &str) -> Result<Discovery, ConfigError> {
@@ -86,8 +119,8 @@ fn discover_teams(path: &Path, base: &Path, dir: &str) -> Result<Discovery, Conf
     Ok(scan)
 }
 
-fn check_schemas(path: &Path, base: &Path, dir: &str) -> Vec<Problem> {
-    let scan = match discover_teams(path, base, dir) {
+fn check_schemas(scan: Result<Discovery, ConfigError>) -> Vec<Problem> {
+    let scan = match scan {
         Ok(scan) => scan,
         Err(error) => return error.problems,
     };

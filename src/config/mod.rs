@@ -1,8 +1,11 @@
 mod load;
 mod teams;
 use crate::team::{Scope, TeamFilter, TeamId};
+pub(crate) use load::Snapshot;
 pub use load::{ReloadReport, load, reload};
+mod watch;
 pub use teams::Team;
+pub use watch::Watcher;
 pub mod interval;
 mod route;
 pub mod source;
@@ -55,12 +58,12 @@ pub struct InhibitRule {
     pub selector: PairSelector,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub struct ConfigError {
     pub problems: Vec<Problem>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
     pub path: String,
     pub message: String,

@@ -774,7 +774,7 @@ async fn shutdown_during_invalid_reload_preserves_validation_state() {
     fs::write(&app.runtime.config_file, "invalid").unwrap();
     // Pin the read side so rejection cannot be published until shutdown.
     let guard = app.runtime.pause_changes().await;
-    let mut reload = Box::pin(app.runtime.reload());
+    let mut reload = Box::pin(app.runtime.reload(None));
     assert!(futures_util::poll!(&mut reload).is_pending());
     app.begin_shutdown();
     drop(guard);

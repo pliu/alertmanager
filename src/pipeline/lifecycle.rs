@@ -98,9 +98,28 @@ impl App {
     }
 
     pub async fn reload(&self) -> Result<config::ReloadReport, ReloadError> {
+        self.apply_change(None).await
+    }
+
+    pub async fn watch_config(&self, mut watcher: config::Watcher) {
+        loop {
+            let change;
+            (watcher, change) = watcher.next_change().await;
+            match self.apply_change(Some(change)).await {
+                Err(ReloadError::ShuttingDown) => return,
+                Err(ReloadError::Routing) => watcher.retry(),
+                Ok(_) | Err(ReloadError::Invalid(_)) => {}
+            }
+        }
+    }
+
+    async fn apply_change(
+        &self,
+        snapshot: Option<config::Snapshot>,
+    ) -> Result<config::ReloadReport, ReloadError> {
         let runtime = self.runtime.clone();
-        // A disconnected caller can drop its join handle without stopping the swap.
-        tokio::spawn(async move { runtime.reload().await })
+        // Cancelling the watch during shutdown must not interrupt the handoff.
+        tokio::spawn(async move { runtime.reload(snapshot).await })
             .await
             .expect("configuration reload task panicked")
     }
@@ -191,9 +210,12 @@ impl PipelineRuntime {
         Ok(stopping)
     }
 
-    pub(super) async fn reload(&self) -> Result<config::ReloadReport, ReloadError> {
+    pub(super) async fn reload(
+        &self,
+        snapshot: Option<config::Snapshot>,
+    ) -> Result<config::ReloadReport, ReloadError> {
         let _lifecycle = self.lifecycle.lock().await;
-        let result = self.try_reload().await;
+        let result = self.try_reload(snapshot).await;
         if matches!(result, Err(ReloadError::Routing)) {
             self.resources.metrics.config_load_failed();
         }
@@ -208,13 +230,20 @@ impl PipelineRuntime {
         result
     }
 
-    async fn try_reload(&self) -> Result<config::ReloadReport, ReloadError> {
+    async fn try_reload(
+        &self,
+        snapshot: Option<config::Snapshot>,
+    ) -> Result<config::ReloadReport, ReloadError> {
         self.ensure_running()?;
         let path = self.config_file.clone();
         let resources = self.resources.clone();
         let previous = self.pipelines.read().await.active.config.clone();
         let replacement = tokio::task::spawn_blocking(move || {
-            config::reload(&path, &previous).map(|config| resources.build(config))
+            match snapshot {
+                Some(source) => source.select(Some(&previous)),
+                None => config::reload(&path, &previous),
+            }
+            .map(|config| resources.build(config))
         })
         .await
         .expect("configuration loader panicked")?;

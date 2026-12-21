@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Source {
     pub path: PathBuf,
     pub yaml: Result<String, ConfigError>,
@@ -28,6 +29,7 @@ impl Source {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Discovery {
     pub teams: BTreeMap<TeamId, Source>,
     pub invalid_names: Vec<Problem>,
@@ -80,6 +82,7 @@ pub fn discover(base: &Path, directory: &str) -> Result<Discovery, ConfigError> 
         };
         teams.insert(id, Source::read(entry.path().join("alertmanager.yml")));
     }
+    invalid_names.sort_by(|a, b| a.message.cmp(&b.message));
     if teams.is_empty() {
         invalid_names.push(Problem::new("teams_dir", "no team directories found"));
         return Err(ConfigError {
