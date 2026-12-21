@@ -44,6 +44,7 @@ impl ProcessFiles {
     fn command(&self, listen_address: &str) -> Command {
         let mut command = Command::new(BINARY);
         command
+            .env("TOKIO_WORKER_THREADS", "2")
             .arg("--config-file")
             .arg(&self.config)
             .arg("--data-dir")

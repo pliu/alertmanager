@@ -150,6 +150,10 @@ The owner comes from routing, independently of any `team` label on the alert. Th
 
 ## Verification
 
+For a fast local Rust test run, use `make test` with Python 3. It builds all targets once and runs up to three test binaries concurrently. The server tests use loopback sockets and temporary data directories. To run a single suite, use a command such as `cargo test --locked --test end_to_end`.
+
+Run the following checks to match CI's formatting, lint, Rust and UI test steps.
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings

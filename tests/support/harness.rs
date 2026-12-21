@@ -17,8 +17,8 @@ use self::process::ServerProcess;
 pub const ALERTS: &str = "/api/v2/alerts";
 pub const SILENCE: &str = "/api/v2/silence";
 pub const SILENCES: &str = "/api/v2/silences";
-pub const GROUP_WAIT: Duration = Duration::from_millis(150);
-pub const GROUP_INTERVAL: Duration = Duration::from_millis(200);
+pub const GROUP_WAIT: Duration = Duration::from_millis(50);
+pub const GROUP_INTERVAL: Duration = Duration::from_millis(100);
 const LIMIT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 

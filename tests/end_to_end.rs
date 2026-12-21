@@ -7,7 +7,7 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use harness::{ALERTS, GROUP_INTERVAL, Harness, SILENCE, SILENCES, expect_status};
+use harness::{ALERTS, GROUP_INTERVAL, GROUP_WAIT, Harness, SILENCE, SILENCES, expect_status};
 
 const PRIMARY: &str = "primary";
 const REPLACEMENT: &str = "replacement";
@@ -859,10 +859,12 @@ async fn example_team_routing_lifecycle() {
     let payments = include_str!("../examples/teams/payments/alertmanager.yml");
     assert!(general.contains("group_wait: 30s") && general.contains("group_interval: 5m"));
     assert!(payments.contains("group_wait: 5s"));
+    let wait = format!("group_wait: {}ms", GROUP_WAIT.as_millis());
+    let interval = format!("group_interval: {}ms", GROUP_INTERVAL.as_millis());
     let general = general
-        .replace("group_wait: 30s", "group_wait: 100ms")
-        .replace("group_interval: 5m", "group_interval: 200ms");
-    let payments = payments.replace("group_wait: 5s", "group_wait: 100ms");
+        .replace("group_wait: 30s", &wait)
+        .replace("group_interval: 5m", &interval);
+    let payments = payments.replace("group_wait: 5s", &wait);
     let platform = include_str!("../examples/teams/platform/alertmanager.yml");
     server.write_config(&general);
     server.write_team("payments", &payments);
@@ -956,7 +958,7 @@ async fn restart_preserves_staggered_resolutions() {
         expect_delivery(&mut s, PRIMARY, "resolved", &["b"]),
     )
     .await
-    .expect("B did not resolve within 10 group intervals");
+    .expect("B did not resolve within two seconds");
 }
 
 #[tokio::test]

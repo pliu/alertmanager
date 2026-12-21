@@ -3,5 +3,5 @@ route:
   name: fallback
   receivers: {slack: shared/fallback}
   group_wait: 50ms
-  group_interval: 200ms
+  group_interval: 100ms
   group_by: [alertname]
