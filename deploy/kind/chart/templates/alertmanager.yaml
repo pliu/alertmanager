@@ -140,6 +140,14 @@ spec:
     - {name: local, namespace: envoy-gateway-system, sectionName: http}
   rules:
     - matches:
+        - path: {type: Exact, value: /alertmanager/mcp}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path: {type: ReplaceFullPath, replaceFullPath: /mcp}
+      backendRefs:
+        - {name: alertmanager-mcp, port: 9096}
+    - matches:
         - path: {type: Exact, value: /alertmanager/api/v2/canary}
       backendRefs:
         - {name: alertmanager-canary, port: 9095}

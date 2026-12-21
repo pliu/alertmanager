@@ -86,6 +86,10 @@ The [JSON results](http://127.0.0.1:8081/alertmanager/api/v2/canary) come direct
 
 Choose **Show synthetic** on [Alerts](http://127.0.0.1:8081/alertmanager/#/alerts) to include alerts labeled `synthetic="true"`. This only affects the UI. Before each POST the sender checks that every alert in the preview has exactly its expected canary routes and receiver `canary: verifier`. Because routing can change between preview and ingestion, exclude synthetic traffic from any consumers that contact real recipients.
 
+## Agent queries
+
+The chart deploys one [MCP server](../../docs/modules/mcp.md) from the same image as Alertmanager. The gateway sends `/alertmanager/mcp` directly to the MCP Service. The pod polls the internal Alertmanager and canary Services on a fixed schedule. The endpoint is read-only and unauthenticated. The normal API remains independently accessible.
+
 ## Working with the cluster
 
 The Rust image requires `state.redb` format 6. A volume from an earlier format prevents startup. Drain pending events with the old image and preserve the volume before switching to fresh storage. See the [storage notes](../../README.md) for the impact on silences and history.

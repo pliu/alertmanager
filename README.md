@@ -32,6 +32,8 @@ Run `make kind_create` for a separate [kind deployment](deploy/kind/README.md) b
 
 The [Canary tab](http://127.0.0.1:8081/alertmanager/#/canary) shows a [continuous delivery check](deploy/kind/README.md#continuous-delivery-check). A separate process sends alerts directly to Alertmanager and verifies basic delivery, grouping, deduplication, multi-team routing and partial resolution in Kafka. On Alerts, choose **Show synthetic** to include these alerts and their counts.
 
+The separate [MCP server](docs/modules/mcp.md) lets agents query cached alerts, groups, silences, routing metadata, status and canary results over Streamable HTTP at `http://127.0.0.1:8081/alertmanager/mcp`. Only the background poller contacts upstream services.
+
 ## Notification queue
 
 **This build stops at queue publication.** The server makes no webhook requests. External consumers interpret the receiver map, manage credentials and handle delivery retries. The server and `amtool check-config` reject top-level receiver lists, singular `receiver` references, `webhook_configs` and `global.max_concurrent_webhooks`.

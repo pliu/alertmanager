@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager-mcp
+spec:
+  selector: {app: alertmanager-mcp}
+  ports:
+    - {name: http, port: 9096}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager-mcp
+spec:
+  # Each process has one polling budget. Avoid overlapping pods during upgrades.
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: alertmanager-mcp}
+  template:
+    metadata:
+      labels: {app: alertmanager-mcp}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true}
+      containers:
+        - name: mcp
+          image: {{ .Values.image }}
+          command: ["/usr/local/bin/alertmanager-mcp"]
+          args:
+            - --listen-address=0.0.0.0:9096
+            - --alertmanager-url=http://rust-alertmanager.{{ .Release.Namespace }}.svc:9093/alertmanager
+            - --canary-url=http://alertmanager-canary.{{ .Release.Namespace }}.svc:9095/alertmanager
+            - --allowed-host=alertmanager-mcp
+            - --allowed-host=alertmanager-mcp.{{ .Release.Namespace }}.svc
+            - --allowed-host=alertmanager-mcp.{{ .Release.Namespace }}.svc.cluster.local
+          ports:
+            - {name: http, containerPort: 9096}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: http}
+            periodSeconds: 3
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}

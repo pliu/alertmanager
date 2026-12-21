@@ -18,6 +18,7 @@ test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$url/alertmanager/-/rel
 test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '[]' "$api/alerts")" = 200
 test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '[]' "$api/alerts/dry-run")" = 200
 bash deploy/kind/test-config.sh monitoring "$api"
+bash deploy/kind/test-mcp.sh "$url"
 topic=alertmanager.notifications
 kafka() {
     kubectl -n monitoring exec kafka-0 -- "/opt/kafka/bin/kafka-$1.sh" \
