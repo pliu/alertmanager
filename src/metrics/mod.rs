@@ -18,27 +18,36 @@ use crate::team::Scope;
 
 const ALERT_STATES: [&str; 2] = [AlertState::Active.as_str(), AlertState::Suppressed.as_str()];
 const ALERT_STATUSES: [&str; 2] = ["firing", "resolved"];
-const REJECTIONS: [&str; 3] = ["body", "shutdown", "routing"];
+use crate::dispatch::FlushOutcome;
 
-pub(crate) async fn count_alerts(
-    alerts: &[std::sync::Arc<crate::alerts::Alert>],
-    routes: &crate::dispatch::MatchMap,
-    evaluation: &crate::suppression::Evaluation<'_>,
-) -> [i64; 2] {
-    let mut counts = [0; 2];
-    for (i, alert) in alerts.iter().enumerate() {
-        if i > 0 && i % 64 == 0 {
-            tokio::task::yield_now().await;
+#[derive(Clone, Copy)]
+pub(crate) enum Rejection {
+    Body,
+    Shutdown,
+    Routing,
+}
+
+impl Rejection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Body => "body",
+            Self::Shutdown => "shutdown",
+            Self::Routing => "routing",
         }
-        let Some(matches) = routes.get(&alert.labels.fingerprint()) else {
-            continue;
-        };
-        let causes = evaluation
-            .alert(&alert.labels)
-            .causes(matches.teams().map(|team| team.scope));
-        counts[usize::from(causes.state(&[]) == AlertState::Suppressed)] += 1;
     }
-    counts
+}
+
+fn flush_label(outcome: FlushOutcome) -> &'static str {
+    match outcome {
+        FlushOutcome::Firing => "firing",
+        FlushOutcome::Resolved => "resolved",
+        FlushOutcome::HistoryOnly => "history_only",
+        FlushOutcome::Suppressed => "suppressed",
+        FlushOutcome::Skipped => "skipped",
+        FlushOutcome::Failed => "failed",
+        FlushOutcome::Timeout => "timeout",
+        FlushOutcome::Interrupted => "interrupted",
+    }
 }
 
 pub(crate) struct Metrics {
@@ -48,11 +57,11 @@ pub(crate) struct Metrics {
     snapshot: Mutex<BTreeSet<Scope>>,
     alerts: IntGaugeVec,
     alerts_received: IntCounterVec,
-    pub(crate) alerts_invalid: IntCounter,
+    alerts_invalid: IntCounter,
     silences: IntGaugeVec,
     team_silences: IntGaugeVec,
     groups: IntGauge,
-    pub(crate) rejected: IntCounterVec,
+    rejected: IntCounterVec,
     pub(crate) flushes: FlushMetrics,
     pub(crate) preflight: Histogram,
     pending: IntGauge,
@@ -107,8 +116,8 @@ impl Metrics {
             registry
         )
         .unwrap();
-        for reason in REJECTIONS {
-            rejected.with_label_values(&[reason]);
+        for reason in [Rejection::Body, Rejection::Shutdown, Rejection::Routing] {
+            rejected.with_label_values(&[reason.label()]);
         }
         let flushes = register_int_counter_vec_with_registry!(
             "alertmanager_group_flushes_total",
@@ -118,16 +127,16 @@ impl Metrics {
         )
         .unwrap();
         for outcome in [
-            "firing",
-            "resolved",
-            "history_only",
-            "suppressed",
-            "skipped",
-            "failed",
-            "timeout",
-            "interrupted",
+            FlushOutcome::Firing,
+            FlushOutcome::Resolved,
+            FlushOutcome::HistoryOnly,
+            FlushOutcome::Suppressed,
+            FlushOutcome::Skipped,
+            FlushOutcome::Failed,
+            FlushOutcome::Timeout,
+            FlushOutcome::Interrupted,
         ] {
-            flushes.with_label_values(&[outcome]);
+            flushes.with_label_values(&[flush_label(outcome)]);
         }
         let selector_errors = register_int_counter_vec_with_registry!(
             "alertmanager_selector_errors_total",
@@ -218,6 +227,14 @@ impl Metrics {
             reload_successful,
             reload_timestamp,
         }
+    }
+
+    pub(crate) fn rejected(&self, reason: Rejection) {
+        self.rejected.with_label_values(&[reason.label()]).inc();
+    }
+
+    pub(crate) fn invalid_alerts(&self, count: usize) {
+        self.alerts_invalid.inc_by(count as u64);
     }
 
     pub(crate) fn alerts_received(&self, firing: u64, resolved: u64) {
@@ -319,29 +336,18 @@ impl FlushMetrics {
         self.routes.truncated(route, omitted);
     }
 
-    pub(crate) fn start(&self, members: usize) -> FlushObservation<'_> {
+    pub(crate) fn started(&self, members: usize) {
         self.size.observe(members as f64);
-        FlushObservation {
-            counters: &self.outcomes,
-            outcome: "interrupted",
-        }
+    }
+
+    pub(crate) fn finished(&self, outcome: FlushOutcome) {
+        self.outcomes
+            .with_label_values(&[flush_label(outcome)])
+            .inc();
     }
 
     #[cfg(test)]
     pub(crate) fn count(&self, outcome: &str) -> u64 {
         self.outcomes.with_label_values(&[outcome]).get()
-    }
-}
-
-// A cancelled future can still have a transaction in progress. Only count
-// a confirmed commit if the caller actually observed it complete.
-pub(crate) struct FlushObservation<'a> {
-    counters: &'a IntCounterVec,
-    pub(crate) outcome: &'static str,
-}
-
-impl Drop for FlushObservation<'_> {
-    fn drop(&mut self) {
-        self.counters.with_label_values(&[self.outcome]).inc();
     }
 }

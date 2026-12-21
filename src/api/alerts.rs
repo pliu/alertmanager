@@ -106,19 +106,19 @@ pub(super) async fn receive(
     State(app): State<Arc<App>>,
     request: Request,
 ) -> Result<StatusCode, ApiError> {
-    let reject = |reason: &str| app.metrics().rejected.with_label_values(&[reason]).inc();
+    use crate::metrics::Rejection;
     if !app.is_ready() {
-        reject("shutdown");
+        app.metrics().rejected(Rejection::Shutdown);
         return Err(ApiError::shutting_down());
     }
     let batch = AlertBatch::read(request)
         .await
-        .inspect_err(|_| reject("body"))?;
+        .inspect_err(|_| app.metrics().rejected(Rejection::Body))?;
     let mut errors = Vec::new();
     let (mut firing, mut resolved) = (0, 0);
     app.ingest_with(|config, now| {
         let alerts = batch.validate(config, now, &mut errors);
-        app.metrics().alerts_invalid.inc_by(errors.len() as u64);
+        app.metrics().invalid_alerts(errors.len());
         firing = alerts.iter().filter(|alert| alert.is_firing(now)).count();
         resolved = alerts.len() - firing;
         alerts
@@ -126,9 +126,9 @@ pub(super) async fn receive(
     .await
     .map_err(|error| {
         use crate::pipeline::IngestError;
-        reject(match error {
-            IngestError::ShuttingDown => "shutdown",
-            IngestError::Routing => "routing",
+        app.metrics().rejected(match error {
+            IngestError::ShuttingDown => Rejection::Shutdown,
+            IngestError::Routing => Rejection::Routing,
         });
         ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
     })?;

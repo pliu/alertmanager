@@ -36,29 +36,53 @@ pub struct GroupView {
     pub alerts: Vec<Arc<Alert>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlushOutcome {
+    Firing,
+    Resolved,
+    HistoryOnly,
+    Suppressed,
+    Skipped,
+    Failed,
+    Timeout,
+    Interrupted,
+}
+
+// A cancelled future may still have a store transaction in progress. Only
+// report success if the caller actually observed the commit.
+struct Observation<'a, F: Flusher + ?Sized> {
+    flusher: &'a F,
+    outcome: FlushOutcome,
+}
+
+impl<F: Flusher + ?Sized> Drop for Observation<'_, F> {
+    fn drop(&mut self) {
+        self.flusher.finished(self.outcome);
+    }
+}
+
 #[async_trait]
 pub(crate) trait Flusher: Send + Sync {
-    async fn try_flush(&self, flush: Flush) -> Result<&'static str, FlushError>;
+    async fn try_flush(&self, flush: Flush) -> Result<FlushOutcome, FlushError>;
 
-    fn observe(&self, _members: usize) -> Option<crate::metrics::FlushObservation<'_>> {
-        None
-    }
+    fn started(&self, _members: usize) {}
+    fn finished(&self, _outcome: FlushOutcome) {}
 
     async fn flush_until(&self, flush: Flush, deadline: Option<Instant>) -> Result<(), FlushError> {
-        let mut observation = self.observe(flush.alerts.len());
+        self.started(flush.alerts.len());
+        let mut observation = Observation {
+            flusher: self,
+            outcome: FlushOutcome::Interrupted,
+        };
         let result = tokio::select! {
             biased;
             result = self.try_flush(flush) => result,
             _ = scheduler::wait_until(deadline) => {
-                if let Some(observation) = &mut observation {
-                    observation.outcome = "timeout";
-                }
+                observation.outcome = FlushOutcome::Timeout;
                 return Err(FlushError("notification deadline exceeded".into()));
             }
         };
-        if let Some(observation) = &mut observation {
-            observation.outcome = result.as_ref().copied().unwrap_or("failed");
-        }
+        observation.outcome = result.as_ref().copied().unwrap_or(FlushOutcome::Failed);
         result.map(|_| ())
     }
 

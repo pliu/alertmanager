@@ -3,7 +3,7 @@ use super::{App, Pipeline};
 use crate::alerts::Alert;
 use crate::config::Config;
 use crate::dispatch::{GroupView, MatchMap, Route};
-use crate::suppression::Evaluation;
+use crate::suppression::{AlertState, Evaluation};
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
@@ -63,9 +63,7 @@ impl App {
                 )
             })
             .await;
-        let alerts =
-            crate::metrics::count_alerts(&firing.items, &firing.matches_by_alert, &evaluation)
-                .await;
+        let alerts = count_alerts(&firing.items, &firing.matches_by_alert, &evaluation).await;
         crate::metrics::MetricsSnapshot {
             alerts,
             groups,
@@ -96,4 +94,25 @@ impl App {
             .await;
         (data, Evaluation::new(self.silences(), now, sources).await)
     }
+}
+
+async fn count_alerts(
+    alerts: &[Arc<Alert>],
+    routes: &MatchMap,
+    evaluation: &Evaluation<'_>,
+) -> [i64; 2] {
+    let mut counts = [0; 2];
+    for (i, alert) in alerts.iter().enumerate() {
+        if i > 0 && i % 64 == 0 {
+            tokio::task::yield_now().await;
+        }
+        let Some(matches) = routes.get(&alert.labels.fingerprint()) else {
+            continue;
+        };
+        let causes = evaluation
+            .alert(&alert.labels)
+            .causes(matches.teams().map(|team| team.scope));
+        counts[usize::from(causes.state(&[]) == AlertState::Suppressed)] += 1;
+    }
+    counts
 }

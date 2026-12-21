@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{
     alerts::{Alert, Fingerprint},
-    dispatch::{Flush, FlushError, Flusher},
+    dispatch::{Flush, FlushError, FlushOutcome, Flusher},
     notification_event::Notification,
     silences::Silences,
     store::{NotificationLog, StoreError},
@@ -113,7 +113,7 @@ impl Notifier {
         classified
     }
 
-    async fn commit(&self, flush: &Flush) -> Result<&'static str, String> {
+    async fn commit(&self, flush: &Flush) -> Result<FlushOutcome, String> {
         let alerts = self.classify(flush).await;
         // A previously cancelled write can win between the read and commit.
         // Re-evaluate once with the same pinned members and suppression state.
@@ -130,11 +130,11 @@ impl Notifier {
         &self,
         flush: &Flush,
         alerts: &FlushAlerts,
-    ) -> Result<&'static str, CommitError> {
+    ) -> Result<FlushOutcome, CommitError> {
         let skipped = if alerts.firing.is_empty() && alerts.resolved.is_empty() {
-            "suppressed"
+            FlushOutcome::Suppressed
         } else {
-            "skipped"
+            FlushOutcome::Skipped
         };
         let mut entry = self.store.notification(&flush.group_key);
         let mut action = transition(
@@ -175,9 +175,9 @@ impl Notifier {
             )?)
         };
         let outcome = match event.as_ref().map(|event| event.status) {
-            Some(crate::notification_event::Status::Firing) => "firing",
-            Some(crate::notification_event::Status::Resolved) => "resolved",
-            None => "history_only",
+            Some(crate::notification_event::Status::Firing) => FlushOutcome::Firing,
+            Some(crate::notification_event::Status::Resolved) => FlushOutcome::Resolved,
+            None => FlushOutcome::HistoryOnly,
         };
         let omitted = event.as_ref().map_or(0, |event| event.truncated_alerts);
         self.store.commit_notification(entry, next, event).await?;
@@ -190,11 +190,15 @@ impl Notifier {
 
 #[async_trait]
 impl Flusher for Notifier {
-    fn observe(&self, members: usize) -> Option<crate::metrics::FlushObservation<'_>> {
-        Some(self.flushes.start(members))
+    fn started(&self, members: usize) {
+        self.flushes.started(members);
     }
 
-    async fn try_flush(&self, flush: Flush) -> Result<&'static str, FlushError> {
+    fn finished(&self, outcome: FlushOutcome) {
+        self.flushes.finished(outcome);
+    }
+
+    async fn try_flush(&self, flush: Flush) -> Result<FlushOutcome, FlushError> {
         self.commit(&flush).await.map_err(FlushError)
     }
 }
