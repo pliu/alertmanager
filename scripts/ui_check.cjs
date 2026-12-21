@@ -229,6 +229,22 @@ async function check(page, base, root) {
   assert.equal(await page.inputValue("#silence-team"), "");
   assert.equal(await page.inputValue("#silence-comment"), "Maintenance");
   assert.equal(await selector.inputValue(), prefill);
+  const synthetic = await page.request.post(base + "/api/v2/alerts", {
+    data: [{ labels: { alertname: "AlertmanagerCanary", synthetic: "true", severity: "info" } }],
+  });
+  assert.equal(synthetic.status(), 200);
+  await page.getByRole("link", { name: "Canary", exact: true }).click();
+  await page.getByText(/canary service is not configured/).waitFor();
+  await page.goto(base + "/#/alerts");
+  await page.locator(".alert-totals").waitFor();
+  const canary = groups.filter({ hasText: "AlertmanagerCanary" });
+  assert.equal(await canary.count(), 0);
+  await page.getByRole("button", { name: "Show synthetic" }).click();
+  await canary.first().waitFor();
+  await page.reload();
+  await canary.first().waitFor();
+  await page.getByRole("button", { name: "Hide synthetic" }).click();
+  await canary.first().waitFor({ state: "hidden" });
   assert.deepEqual(errors, []);
 }
 

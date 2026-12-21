@@ -215,6 +215,10 @@ export function Alerts({ onApply, ...options }) {
     <div class="panel filter-panel">
       <div class="filter-bar">
         <${NodePicker} team=${team} node=${node} onChange=${node => onApply({ ...options, node })} />
+        <button type="button" class="button button-small synthetic-toggle" aria-pressed=${options.synthetic}
+          onClick=${() => onApply({ ...options, synthetic: !options.synthetic })}>
+          ${options.synthetic ? "Hide synthetic" : "Show synthetic"}
+        </button>
         <button type="button" class="filters-toggle" aria-expanded=${filtersOpen}
           aria-controls="alert-filters" onClick=${() => setFiltersOpen(!filtersOpen)}>
           <span class="group-arrow" aria-hidden="true"></span>

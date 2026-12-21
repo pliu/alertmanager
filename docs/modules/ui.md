@@ -10,7 +10,8 @@ The server serves the UI at `/` and its files under `/ui/`. Views are addressed 
 
 | Address | View |
 |---|---|
-| `#/alerts?team=...&filter=...&node=...&silenced=...&inhibited=...` | Alert groups |
+| `#/alerts?team=...&filter=...&node=...&silenced=...&inhibited=...&synthetic=true` | Alert groups including synthetic alerts |
+| `#/canary` | Recent firing and resolution checks in the [kind deployment](../../deploy/kind/README.md#continuous-delivery-check) |
 | `#/silences?team=...&state=...` | Silences with the state `active` (default), `pending` or `expired` |
 | `#/silences/new?team=...&selector=...` | New silence, optionally with a selector |
 | `#/silences/<id>` | One silence |
@@ -47,6 +48,7 @@ A team selection limits the alert groups and their totals to that routing tree. 
 - A text field has the CEL filter. It is applied with Enter or a button and kept in the address. An error from the server appears under the field, and the previous results stay visible.
 - Clicking a label adds a condition to the filter: `labels.name == "value"`, joined with `&&`. An existing filter is put in parentheses if it contains `||` or `?`. Names that are not plain identifiers, or are reserved in CEL, use `labels["name"]`. Values are quoted with `JSON.stringify`.
 - Silenced and inhibited alerts are hidden at first and can be shown with two checkboxes.
+- **Show synthetic** includes alerts labeled `synthetic="true"` in the list and totals. **Hide synthetic** restores the default. The alert API always includes matching synthetic alerts.
 - "Silence" on a group or an alert opens a new silence with the group’s team and a selector for its labels. For a group without labels, it starts empty.
 - The list is loaded again every 30 seconds while the page is visible. Opened groups stay open by `groupKey`. The UI shows the last successful refresh time and marks retained results as stale when the query changes or a refresh fails.
 

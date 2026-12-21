@@ -14,20 +14,22 @@ export function alertsPath({ filter, node, silenced, inhibited, team }) {
   return `alerts/groups?${query}`;
 }
 
-export function visibleGroups(groups, { silenced, inhibited }) {
-  if (!groups || silenced === inhibited) return groups;
+export function visibleGroups(groups, { silenced, inhibited, synthetic = false }) {
+  if (!groups || (synthetic && silenced === inhibited)) return groups;
   return groups.map(group => ({
     ...group,
-    alerts: group.alerts.filter(({ status }) =>
-      !(status.silencedBy.length || status.inhibitedBy.length) ||
-      (silenced && status.silencedBy.length) || (inhibited && status.inhibitedBy.length)),
+    alerts: group.alerts.filter(({ labels, status }) => {
+      if (!synthetic && labels?.synthetic === "true") return false;
+      return silenced === inhibited || !(status.silencedBy.length || status.inhibitedBy.length) ||
+        (silenced && status.silencedBy.length) || (inhibited && status.inhibitedBy.length);
+    }),
   })).filter(group => group.alerts.length);
 }
 
-export function useApiResource(path, { clearOnNotFound = false } = {}) {
+export function useApiResource(path, { clearOnNotFound = false, interval = refreshInterval } = {}) {
   const [result, setResult] = useState({ data: null, error: null, loading: true });
   const [revision, setRevision] = useState(0);
-  useLayoutEffect(() => watchApiResource(path, setResult, clearOnNotFound), [path, revision, clearOnNotFound]);
+  useLayoutEffect(() => watchApiResource(path, setResult, clearOnNotFound, interval), [path, revision, clearOnNotFound, interval]);
   return { ...result, reload: () => setRevision(value => value + 1) };
 }
 
@@ -67,7 +69,7 @@ export async function saveSilence(body, signal) {
   return result;
 }
 
-export function watchApiResource(path, setResult, clearOnNotFound = false) {
+export function watchApiResource(path, setResult, clearOnNotFound = false, interval = refreshInterval) {
   if (path == null) return;
   let timer;
   let request;
@@ -128,7 +130,7 @@ export function watchApiResource(path, setResult, clearOnNotFound = false) {
       cancelRequest();
     } else {
       load();
-      timer = setInterval(load, refreshInterval);
+      timer = setInterval(load, interval);
     }
   }
 

@@ -182,3 +182,19 @@ test("silence writes reject redirects and require confirmation of the saved ID",
   assert.ok((await saveSilence({ id: "different" })).error);
   assert.equal((await saveSilence({})).data.silenceID, id);
 });
+
+test("synthetic visibility filters members before dropping empty groups", () => {
+  const status = { silencedBy: [], inhibitedBy: [] };
+  const real = { labels: { synthetic: "false" }, status };
+  const ordinary = { labels: {}, status };
+  const synthetic = { labels: { synthetic: "true" }, status };
+  const muted = { ...synthetic, status: { ...status, silencedBy: ["s"] } };
+  const groups = [{ alerts: [real, synthetic, ordinary] }, { alerts: [synthetic] }];
+  const options = { silenced: false, inhibited: false };
+  assert.deepEqual(visibleGroups(groups, options), [{ alerts: [real, ordinary] }]);
+  assert.deepEqual(visibleGroups(groups, { ...options, synthetic: true }), groups);
+  const suppressed = [{ alerts: [muted, ordinary] }];
+  assert.deepEqual(visibleGroups(suppressed, { ...options, silenced: true }), [{ alerts: [ordinary] }]);
+  assert.deepEqual(visibleGroups(suppressed, { ...options, inhibited: true, synthetic: true }), [{ alerts: [ordinary] }]);
+  assert.deepEqual(visibleGroups(suppressed, { ...options, silenced: true, synthetic: true }), suppressed);
+});

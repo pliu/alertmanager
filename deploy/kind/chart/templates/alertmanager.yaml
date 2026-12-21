@@ -140,6 +140,10 @@ spec:
     - {name: local, namespace: envoy-gateway-system, sectionName: http}
   rules:
     - matches:
+        - path: {type: Exact, value: /alertmanager/api/v2/canary}
+      backendRefs:
+        - {name: alertmanager-canary, port: 9095}
+    - matches:
         - path: {type: Exact, value: /alertmanager}
       filters:
         - type: RequestRedirect

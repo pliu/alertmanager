@@ -30,7 +30,7 @@ This setup is for local development with loopback HTTP, public test credentials 
 
 ## ConfigMap loader
 
-Edit `examples/alertmanager.yml` and `examples/teams/<team>/alertmanager.yml`, then run `make kind_install`. The build-only `kind_config` helper validates the files and writes a Kubernetes List to `.kind/projected/configmaps.json`. The installer applies it with server-side apply before upgrading Helm. Each file has its own 1 MiB budget. The Helm release stores the workload and permissions separately from the configuration. Helm rollback and uninstall do not change these ConfigMaps.
+Edit `examples/alertmanager.yml` and `examples/teams/<team>/alertmanager.yml`, then run `make kind_install`. The build-only `kind_config` helper validates the files and writes a Kubernetes List to `.kind/projected/configmaps.json`. The installer applies it with server-side apply before upgrading Helm. Each file has its own 1 MiB budget. Helm rollback and uninstall leave these example ConfigMaps alone. Helm manages the separate `rust-alertmanager-canary` ConfigMap with the verifier.
 
 The [config-sync sidecar](../../src/bin/config-sync.rs) watches ConfigMaps in the pod namespace labeled `alertmanager-config=rust-alertmanager`. Each must have exactly one text key.
 
@@ -65,6 +65,18 @@ curl -fsS http://127.0.0.1:8081/alertmanager/api/v2/teams
 Remove it with `kubectl --kubeconfig .kind/kubeconfig -n monitoring delete configmap demo-routes`. The installer prunes only its labeled examples with `app.kubernetes.io/managed-by=alertmanager-kind`. Leave that label off independent teams.
 
 Only the loader mounts the Kubernetes token. Its Role permits listing and watching all ConfigMaps in the namespace. The label filters discovery and grants no authorization. Restrict ConfigMap writes to trusted maintainers because these files control routing and silence permissions.
+
+## Continuous delivery check
+
+Open [Canary](http://127.0.0.1:8081/alertmanager/#/canary) to see the last 30 cycles. The [canary Deployment](chart/templates/canary.yaml) posts a real `AlertmanagerCanary` alert directly to Alertmanager every two minutes. It resolves the alert after 60 seconds. An explicit expiry at 110 seconds limits its lifetime if the sender stops. On startup, the sender waits up to 90 seconds for its Kafka partitions and route before starting checks.
+
+The verifier checks both notifications on `alertmanager.notifications` against the cycle ID, expected route, Kafka key, receiver, member labels, timestamps and event order. Each phase has a 45-second deadline. Replays of the same notification ID are counted separately. This checks delivery through Kafka independently of Prometheus. It does not test downstream paging.
+
+Total latency includes the route preview, ingestion and grouping. With `group_wait: 5s` and `group_interval: 15s`, the first flush is due around 5 seconds and the first flush after resolution around 65 seconds. **After flush** measures time from Alertmanager creating the notification to the verifier receiving it. The clocks on both hosts must agree for this breakdown to be useful.
+
+The [JSON results](http://127.0.0.1:8081/alertmanager/api/v2/canary) come directly from the verifier through the gateway. History resets on verifier restart. Its internal `/metrics` endpoint on port 9095 exposes health and the last success timestamp. The standalone Alertmanager binary has no verifier.
+
+Choose **Show synthetic** on [Alerts](http://127.0.0.1:8081/alertmanager/#/alerts) to include alerts labeled `synthetic="true"`. This only affects the UI. Before each POST the sender checks that the route preview selects only `canary/heartbeat` with receiver `canary: verifier`. Because routing can change between preview and ingestion, exclude synthetic traffic from any consumers that contact real recipients.
 
 ## Working with the cluster
 

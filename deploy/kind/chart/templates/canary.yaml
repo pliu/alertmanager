@@ -1,0 +1,62 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rust-alertmanager-canary
+  labels:
+    alertmanager-config: rust-alertmanager
+data:
+  team-canary.yml: |
+    route:
+      name: canary
+      group_by: [alertname, cluster]
+      group_wait: 5s
+      group_interval: 15s
+      repeat_interval: 10m
+      routes:
+        - name: heartbeat
+          selector: 'has(labels.synthetic) && labels.synthetic == "true" && has(labels.alertname) && labels.alertname == "AlertmanagerCanary"'
+          receivers: {canary: verifier}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager-canary
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9095"
+spec:
+  selector: {app: alertmanager-canary}
+  ports:
+    - {name: http, port: 9095}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager-canary
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: alertmanager-canary}
+  template:
+    metadata:
+      labels: {app: alertmanager-canary}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true}
+      containers:
+        - name: canary
+          image: {{ .Values.image }}
+          command: ["/usr/local/bin/canary"]
+          args:
+            - --alertmanager-url=http://rust-alertmanager.{{ .Release.Namespace }}.svc:9093/alertmanager
+            - --kafka-brokers=kafka.{{ .Release.Namespace }}.svc:9092
+          ports:
+            - {name: http, containerPort: 9095}
+          readinessProbe:
+            httpGet: {path: /alertmanager/api/v2/canary, port: http}
+            periodSeconds: 3
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}

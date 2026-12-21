@@ -2,6 +2,7 @@ import { html, render, useLayoutEffect, useState } from "./vendor/htm-preact.js"
 import { Access } from "./access.js";
 import { useApiResource } from "./api.js";
 import { TeamSelect } from "./components/team-select.js";
+import { Canary } from "./views/canary.js";
 import { Alerts } from "./views/alerts.js";
 import { SilenceForm } from "./views/silence-form.js";
 import { silenceAddress } from "./routes.js";
@@ -48,13 +49,14 @@ function Workspace({ user, login }) {
     setAddress(location.hash);
   }
 
-  function showAlerts({ filter, node, silenced, inhibited }) {
+  function showAlerts({ filter, node, silenced, inhibited, synthetic }) {
     const params = new URLSearchParams();
     if (team) params.set("team", team);
     if (filter.trim()) params.set("filter", filter);
     if (node) params.set("node", node);
     if (silenced) params.set("silenced", "true");
     if (inhibited) params.set("inhibited", "true");
+    if (synthetic) params.set("synthetic", "true");
     const search = params.toString();
     location.hash = search ? `/alerts?${search}` : "/alerts";
     setAddress(location.hash);
@@ -68,8 +70,12 @@ function Workspace({ user, login }) {
         node=${team && node && !node.includes("/") ? team + "/" + node : node}
         silenced=${query.get("silenced") === "true"}
         inhibited=${query.get("inhibited") === "true"}
+        synthetic=${query.get("synthetic") === "true"}
         onApply=${showAlerts}
       />`;
+      break;
+    case "/canary":
+      view = html`<${Canary} />`;
       break;
     case "/status":
       view = html`<${Status} key=${team} team=${team} />`;
@@ -105,6 +111,7 @@ function Workspace({ user, login }) {
           <a href=${"#/alerts" + teamSearch} aria-current=${path === "/alerts" ? "page" : null}>Alerts</a>
           <a href=${"#/silences" + teamSearch} aria-current=${path === "/silences" || path.startsWith("/silences/") ? "page" : null}>Silences</a>
           <a href=${"#/status" + teamSearch} aria-current=${path === "/status" ? "page" : null}>Status</a>
+          <a href="#/canary" aria-current=${path === "/canary" ? "page" : null}>Canary</a>
           ${login && html`<a href=${"./oauth2/start?rd=" + encodeURIComponent(location.pathname + location.hash)}>Sign in</a>`}
           ${user && html`<a href=${"./oauth2/sign_out?rd=" + encodeURIComponent(location.pathname)}>Sign out (${user})</a>`}
         </nav>

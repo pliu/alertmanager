@@ -97,9 +97,11 @@ Inspect selector errors separately. The fallback uses `team="shared"`. Map value
 
 The [notification log](modules/notify.md#decision) in redb holds the latest state for deduplication and resolution delivery. Entries change and expire. It cannot reconstruct each attempt, group membership change or suppression decision. Alert ingestion itself is in memory.
 
-## Proposed additions
+### Continuous delivery check in kind
 
-The following instruments, event exports, canary service and history view are planned work. Only the routing preview and existing signals above are available today.
+The [canary](../deploy/kind/README.md#continuous-delivery-check) submits a synthetic alert directly to the ingestion API and checks both firing and resolution in Kafka. Its UI and JSON results work independently of Prometheus. Compare the total time with the time after the dispatcher's flush to distinguish grouping delays from publication and consumption delays. The canary exposes `alertmanager_canary_healthy` and `alertmanager_canary_last_success_timestamp_seconds` on its own metrics endpoint. Monitor scrape availability separately so a missing verifier is visible.
+
+## Proposed additions
 
 ### 1. Measure pipeline decisions
 
@@ -133,9 +135,9 @@ A fingerprint identifies labels across refreshes. Revisions are local to a proce
 
 Default to identifiers and bounded reasons. A raw group key includes a node name and may include sensitive label values. Use a consistent digest for correlation when those values are sensitive. Exclude credentials, destination URLs, annotations and full payloads by default. Configure retention, access and sampling per deployment. Show dropped events or sampling gaps in any history view.
 
-### 3. Verify delivery from outside the process
+### 3. Extend canary coverage
 
-Keep the canary code and expected fixtures in this repository so routing changes and coverage can be reviewed together. Deploy the canary outside the Alertmanager process and its failure domain, with independent scheduling and alerting. Start with a scheduled job and an isolated recording destination. Use a continuously running receiver if late deliveries or long repeat windows must be checked between runs.
+For production, run the verifier outside Alertmanager's failure domain and check the final destination beyond Kafka.
 
 Submit canary alerts through the normal ingestion endpoint. Keep expected routes, members and deadlines in a fixture reviewed independently of the router. Both the dry-run API and offline CLI share the production router. Comparing them can identify configuration drift, but a shared routing bug could make both agree on an incorrect result.
 
@@ -147,6 +149,6 @@ Submit canary alerts through the normal ingestion endpoint. Keep expected routes
 
 ### 4. Operations and rollout
 
-- **First** add a canary and per-member suppression counts. Test counter semantics against actual recorded deliveries, including retries, suppression, failed history writes and reloads.
+- **First** add per-member suppression counts. Test counter semantics against actual recorded deliveries, including retries, suppression, failed history writes and reloads.
 - **Next** export lifecycle events and traces. Build dashboards for rejected batches, selector errors, group growth, overdue flushes, queue latency, failures and canary freshness. Set alert thresholds from measured traffic and delivery objectives.
 - **Then** add a searchable timeline by fingerprint, group, team or node. Show the active generation, membership changes, next scheduled flush, suppression decisions, delivery attempts and acknowledgements. Distinguish live state from historical evidence and indicate incomplete coverage.

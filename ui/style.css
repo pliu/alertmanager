@@ -712,3 +712,52 @@ dd {
   .metric dt { line-height: 1.3; }
   .filter-actions .apply { margin-inline-start: 0; }
 }
+
+.synthetic-toggle { flex: none; margin-inline-start: auto; }
+.synthetic-toggle[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-surface);
+}
+.canary-summary { padding: 1.2rem; margin-bottom: 1rem; }
+.canary-line { display: flex; align-items: center; gap: 0.7rem; flex-wrap: wrap; }
+.canary-summary p { color: var(--secondary); margin-top: 0.65rem; }
+.canary-summary .error { color: var(--danger); }
+.canary-updated { font-size: 0.86rem; }
+.canary-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.2rem 0.65rem;
+  border-radius: 1rem;
+  color: var(--accent);
+  background: var(--accent-surface);
+  font-weight: 650;
+  font-size: 0.84rem;
+}
+.canary-state::before {
+  content: "";
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: currentColor;
+}
+.canary-state[data-health="healthy"] { color: var(--success); background: var(--success-surface); }
+.canary-state:is([data-health="failed"], [data-health="unavailable"]) {
+  color: var(--danger);
+  background: var(--danger-surface);
+}
+.canary-history { overflow: auto; }
+.canary-history h2 { padding: 1rem 1.2rem; }
+.canary-history table { width: 100%; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; }
+.canary-history :is(th, td) { padding: 0.75rem 1.2rem; border-top: 1px solid var(--border); }
+.canary-history th { background: var(--raised); color: var(--secondary); font-size: 0.85rem; }
+.canary-history small { display: block; color: var(--secondary); margin-top: 0.25rem; }
+@media (max-width: 42rem) {
+  .filter-bar { flex-wrap: wrap; gap: 0.35rem; }
+  .node-picker { flex: 1 1 100%; }
+  .node-picker select { width: 100%; }
+  .synthetic-toggle { margin-inline-start: 0; }
+  .canary-history :is(th, td) { padding: 0.55rem 0.35rem; font-size: 0.8rem; }
+  .canary-history .canary-state { font-size: 0.75rem; padding: 0.15rem 0.4rem; }
+}
