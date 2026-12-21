@@ -8,19 +8,21 @@ use axum::{Extension, Json};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::value::RawValue;
 
-use crate::alerts::{Alert, LabelSet};
+use crate::alerts::Alert;
 use crate::config::Config;
 use crate::dispatch::Matches;
 use crate::pipeline::App;
 use crate::suppression::{AlertEvaluation, AlertState, Causes, Evaluation};
 use crate::team::Scope;
-use crate::time::{checked_add_rfc3339, rfc3339_millis, truncate_to_millis};
+use crate::time::{rfc3339_millis, truncate_to_millis};
 
 use super::error::ApiError;
 use super::query::AlertQuery;
 use super::read_json_body;
 
-use super::model::{AlertRequest, AlertStatus, AlertView, DryRun, GroupMatch, GroupView, Receiver};
+use super::model::{
+    AlertFields, AlertRequest, AlertStatus, AlertView, DryRun, GroupMatch, GroupView, Receiver,
+};
 
 // Compare with Go's zero time before rounding an explicit instant to milliseconds.
 #[derive(serde::Deserialize)]
@@ -48,30 +50,16 @@ impl AlertRequest<AlertTimestamp> {
             .map_err(|error| error.to_string())
     }
 
-    fn into_alert(mut self, config: &Config, now: DateTime<Utc>) -> Result<Alert, String> {
-        let labels = LabelSet::new(self.labels).map_err(|error| error.to_string())?;
-        let start = self.starts_at.and_then(AlertTimestamp::given);
-        let end = self.ends_at.and_then(AlertTimestamp::given);
-        let starts_at = start.unwrap_or_else(|| end.map_or(now, |end| now.min(end)));
-        let ends_at = match end {
-            Some(end) => end,
-            None => checked_add_rfc3339(now, config.global.resolve_timeout)
-                .map_err(|_| "default endsAt is out of range")?,
-        };
-        if ends_at < starts_at {
-            return Err("endsAt is before startsAt".into());
-        }
-        self.annotations.retain(|_, value| !value.is_empty());
-        Ok(Alert {
-            labels: Arc::new(labels),
-            annotations: self.annotations,
-            generator_url: self.generator_url,
-            starts_at,
-            ends_at,
-            ends_at_defaulted: end.is_none(),
-            updated_at: now,
-            revision: 0,
-        })
+    fn into_alert(self, config: &Config, now: DateTime<Utc>) -> Result<Alert, String> {
+        Alert::from_input(
+            self.labels,
+            self.annotations,
+            self.generator_url,
+            self.starts_at.and_then(AlertTimestamp::given),
+            self.ends_at.and_then(AlertTimestamp::given),
+            now,
+            config.global.resolve_timeout,
+        )
     }
 }
 
@@ -199,7 +187,7 @@ pub(super) async fn list(
             .peekable();
         if teams.peek().is_some()
             && let Some(common) = Common::evaluate(alert, matches, &evaluation, &query)
-            && let Some(view) = common.view(alert, &query, teams, &[])
+            && let Some(view) = common.view(&query, teams, &[])
         {
             result.push(view);
         }
@@ -216,15 +204,13 @@ pub(super) async fn groups(
     let (snapshot, evaluation) = app.group_snapshot(|route| query.matches_route(route)).await;
     let mut groups = snapshot.items;
     let now = evaluation.now();
+    groups.retain(|group| query.matches_receivers(group.route.receivers.keys()));
     groups.sort_unstable_by(|a, b| (&a.labels, &a.key).cmp(&(&b.labels, &b.key)));
     let mut result = Vec::new();
     // Label filters and inhibition are global. Silences depend on the owner.
     let mut common = HashMap::new();
     let mut scanned = 0usize;
-    for group in groups
-        .into_iter()
-        .filter(|group| query.matches_receivers(group.route.receivers.keys()))
-    {
+    for group in groups {
         let muted_by = group.route.muted_by_time(now);
         let mut alerts = Vec::new();
         for alert in &group.alerts {
@@ -244,14 +230,10 @@ pub(super) async fn groups(
                     &query,
                 )
             });
-            if let Some(view) = alert_data.as_ref().and_then(|data| {
-                data.view(
-                    alert,
-                    &query,
-                    std::iter::once(group.route.scope()),
-                    &muted_by,
-                )
-            }) {
+            if let Some(view) = alert_data
+                .as_ref()
+                .and_then(|data| data.view(&query, std::iter::once(group.route.scope()), &muted_by))
+            {
                 alerts.push(view);
             }
         }
@@ -292,7 +274,7 @@ impl AlertStatus {
 
 struct Common<'a> {
     suppression: AlertEvaluation<'a>,
-    receivers: Arc<[Receiver]>,
+    fields: Arc<AlertFields>,
 }
 
 impl<'a> Common<'a> {
@@ -304,22 +286,30 @@ impl<'a> Common<'a> {
     ) -> Option<Self> {
         query.matches_labels(&alert.labels).then(|| Self {
             suppression: evaluation.alert(&alert.labels),
-            receivers: {
-                let mut seen = HashSet::new();
-                matches
-                    .teams()
-                    .filter(|team| query.team.matches(team.scope.team_id()))
-                    .flat_map(|team| team.receiver_keys())
-                    .filter(|name| seen.insert(name.as_str()))
-                    .map(|name| Receiver { name: name.clone() })
-                    .collect()
-            },
+            fields: Arc::new(AlertFields {
+                labels: alert.labels.as_map().clone(),
+                annotations: alert.annotations.clone(),
+                starts_at: rfc3339_millis::format(&alert.starts_at),
+                ends_at: rfc3339_millis::format(&alert.ends_at),
+                updated_at: rfc3339_millis::format(&alert.updated_at),
+                generator_url: alert.generator_url.clone(),
+                fingerprint: alert.labels.fingerprint().to_string(),
+                receivers: {
+                    let mut seen = HashSet::new();
+                    matches
+                        .teams()
+                        .filter(|team| query.team.matches(team.scope.team_id()))
+                        .flat_map(|team| team.receiver_keys())
+                        .filter(|name| seen.insert(name.as_str()))
+                        .map(|name| Receiver { name: name.clone() })
+                        .collect()
+                },
+            }),
         })
     }
 
     fn view(
         &self,
-        alert: &Alert,
         query: &AlertQuery,
         teams: impl Iterator<Item = Scope>,
         muted_by: &[String],
@@ -327,14 +317,7 @@ impl<'a> Common<'a> {
         let causes = self.suppression.causes(teams);
         let status = AlertStatus::new(causes, muted_by);
         status.included(query).then(|| AlertView {
-            labels: alert.labels.as_map().clone(),
-            annotations: alert.annotations.clone(),
-            starts_at: rfc3339_millis::format(&alert.starts_at),
-            ends_at: rfc3339_millis::format(&alert.ends_at),
-            updated_at: rfc3339_millis::format(&alert.updated_at),
-            generator_url: alert.generator_url.clone(),
-            fingerprint: alert.labels.fingerprint().to_string(),
-            receivers: self.receivers.clone(),
+            fields: self.fields.clone(),
             status,
         })
     }

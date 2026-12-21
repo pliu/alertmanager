@@ -19,6 +19,38 @@ pub struct Alert {
 }
 
 impl Alert {
+    pub(crate) fn from_input(
+        labels: BTreeMap<String, String>,
+        mut annotations: BTreeMap<String, String>,
+        generator_url: String,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+        resolve_timeout: std::time::Duration,
+    ) -> Result<Self, String> {
+        let labels = LabelSet::new(labels).map_err(|error| error.to_string())?;
+        let starts_at = start.unwrap_or_else(|| end.map_or(now, |end| now.min(end)));
+        let ends_at = match end {
+            Some(end) => end,
+            None => crate::time::checked_add_rfc3339(now, resolve_timeout)
+                .map_err(|_| "default endsAt is out of range")?,
+        };
+        if ends_at < starts_at {
+            return Err("endsAt is before startsAt".into());
+        }
+        annotations.retain(|_, value| !value.is_empty());
+        Ok(Alert {
+            labels: Arc::new(labels),
+            annotations,
+            generator_url,
+            starts_at,
+            ends_at,
+            ends_at_defaulted: end.is_none(),
+            updated_at: now,
+            revision: 0,
+        })
+    }
+
     /// Compare resolutions for one fingerprint. An absent start on a
     /// replay defaults to its end, so retain any earlier known start.
     pub(crate) fn repeats_resolution(&self, previous: &Self, now: DateTime<Utc>) -> bool {
@@ -58,15 +90,10 @@ struct StoreState {
     revision: u64,
 }
 
-impl AlertStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn put(&self, mut alert: Alert, now: DateTime<Utc>) -> Arc<Alert> {
+impl StoreState {
+    fn put(&mut self, mut alert: Alert, now: DateTime<Utc>) -> Arc<Alert> {
         let fingerprint = alert.labels.fingerprint();
-        let mut state = self.state.lock().expect("alert store lock poisoned");
-        if let Some(existing) = state.alerts.get(&fingerprint) {
+        if let Some(existing) = self.alerts.get(&fingerprint) {
             if alert.repeats_resolution(existing, now)
                 || (!alert.is_firing(now) && alert.ends_at < existing.starts_at)
             {
@@ -84,16 +111,44 @@ impl AlertStore {
                 alert.ends_at_defaulted = false;
             }
         }
-        state.revision = state
+        self.revision = self
             .revision
             .checked_add(1)
             .expect("alert revisions exhausted");
-        alert.revision = state.revision;
+        alert.revision = self.revision;
         alert.updated_at = now;
 
         let alert = Arc::new(alert);
-        state.alerts.insert(fingerprint, Arc::clone(&alert));
+        self.alerts.insert(fingerprint, Arc::clone(&alert));
         alert
+    }
+}
+
+impl AlertStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Merge in input order under one lock. Carry the caller's metadata for
+    /// the final occurrence of each fingerprint through to publication.
+    pub(crate) fn put_batch<T>(
+        &self,
+        batch: Vec<(Alert, T)>,
+        now: DateTime<Utc>,
+    ) -> Vec<(Arc<Alert>, T)> {
+        let mut latest = BTreeMap::new();
+        let mut state = self.state.lock().expect("alert store lock poisoned");
+        for (alert, metadata) in batch {
+            let stored = state.put(alert, now);
+            latest.insert(stored.labels.fingerprint(), (stored, metadata));
+        }
+        drop(state);
+        latest.into_values().collect()
+    }
+
+    #[cfg(test)]
+    fn put(&self, alert: Alert, now: DateTime<Utc>) -> Arc<Alert> {
+        self.state.lock().unwrap().put(alert, now)
     }
 
     pub fn get(&self, fp: Fingerprint) -> Option<Arc<Alert>> {
@@ -221,6 +276,26 @@ mod tests {
             updated_at: DateTime::UNIX_EPOCH,
             revision: 0,
         }
+    }
+
+    #[test]
+    fn batch_merges_in_order_and_returns_last_metadata_per_fingerprint() {
+        let store = AlertStore::new();
+        let mut final_members = store.put_batch(
+            vec![
+                (alert("A", -10, 60, false), 0),
+                (alert("B", -5, 30, false), 1),
+                (alert("A", -3, 10, true), 2),
+            ],
+            now(),
+        );
+        final_members.sort_by_key(|(_, index)| *index);
+        assert_eq!(final_members.len(), 2);
+        assert_eq!(final_members[0].0.revision, 2);
+        let (merged, index) = &final_members[1];
+        assert_eq!((*index, merged.revision), (2, 3));
+        assert_eq!(merged.starts_at, now() - TimeDelta::seconds(10));
+        assert_eq!(merged.ends_at, now() + TimeDelta::seconds(60));
     }
 
     #[test]

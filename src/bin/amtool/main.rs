@@ -196,10 +196,18 @@ async fn alerts(api: &Api, output: Output, command: Alert, out: &mut impl Write)
                     ["Alert name", "Start time", "State", "Summary"],
                     alerts.iter().map(|alert| {
                         [
-                            alert.labels.get("alertname").map_or("", String::as_str),
-                            &alert.starts_at,
+                            alert
+                                .fields
+                                .labels
+                                .get("alertname")
+                                .map_or("", String::as_str),
+                            &alert.fields.starts_at,
                             alert.status.state.as_str(),
-                            alert.annotations.get("summary").map_or("", String::as_str),
+                            alert
+                                .fields
+                                .annotations
+                                .get("summary")
+                                .map_or("", String::as_str),
                         ]
                     }),
                 )?,

@@ -1,7 +1,6 @@
 //! Plan concurrently within one generation, then publish batches in registration order.
 use super::{App, IngestError, IngestError::ShuttingDown};
 use crate::{alerts::Alert, config::Config};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -106,16 +105,8 @@ impl App {
                 if pipeline.is_draining() {
                     return Err(ShuttingDown);
                 }
-                // Apply every update in input order. Only the final revision of
-                // each fingerprint should reach the dispatcher and inhibitor.
-                let mut latest = BTreeMap::new();
-                for (alert, routes) in batch {
-                    let stored = self.alerts().put(alert, turn.now);
-                    latest.insert(stored.labels.fingerprint(), (stored, routes));
-                }
-                pipeline
-                    .dispatcher
-                    .publish_at(latest.into_values().collect(), turn.now);
+                let latest = self.alerts().put_batch(batch, turn.now);
+                pipeline.dispatcher.publish_at(latest, turn.now);
                 Ok(())
             })
             .await

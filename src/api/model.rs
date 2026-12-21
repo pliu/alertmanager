@@ -63,6 +63,14 @@ pub struct AlertStatus {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertView {
+    #[serde(flatten)]
+    pub fields: std::sync::Arc<AlertFields>,
+    pub status: AlertStatus,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertFields {
     pub labels: BTreeMap<String, String>,
     pub annotations: BTreeMap<String, String>,
     pub starts_at: String,
@@ -71,8 +79,7 @@ pub struct AlertView {
     #[serde(rename = "generatorURL")]
     pub generator_url: String,
     pub fingerprint: String,
-    pub receivers: std::sync::Arc<[Receiver]>,
-    pub status: AlertStatus,
+    pub receivers: Vec<Receiver>,
 }
 
 #[derive(Serialize)]
