@@ -44,7 +44,7 @@ Clients that read or write silences or pass filters in matcher form do not work 
 
 ## Modules
 
-The project is one Cargo package (edition 2024) with a library and two binaries. Each module below is a Rust module in `src/`, except where noted.
+The project is one Cargo package (edition 2024) with a library and three binaries. Each module below is a Rust module in `src/`, except where noted.
 
 | Module | Purpose |
 |---|---|
@@ -70,6 +70,7 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 | [server](modules/server.md) | HTTP endpoints for readiness and metrics |
 | [metrics](modules/server.md#metrics) | Prometheus registry, publication counters and snapshot encoding |
 | [selector_diagnostics](../src/selector_diagnostics.rs) | Counts and rate-limits reports of CEL evaluation errors |
+| [config-sync](../src/bin/config-sync.rs) | Kubernetes sidecar that publishes labeled ConfigMaps to the server's configuration directory |
 | [alertmanager](../src/bin/alertmanager.rs) | Server startup, configuration monitoring, signals and shutdown |
 
 ### Main dependencies

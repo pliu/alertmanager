@@ -28,7 +28,7 @@ The [example](examples/alertmanager.yml) publishes an unmatched alert after 30 s
 
 ## Local kind cluster
 
-Run `make kind_create` for a separate [kind deployment](deploy/kind/README.md) based on `pliu/k8s-base`. Open [Rust Alertmanager](http://127.0.0.1:8081/alertmanager/) and [Prometheus](http://127.0.0.1:8081/prometheus/). Run `make kind_test` to trigger an alert through Prometheus and verify the keyed notification in Kafka.
+Run `make kind_create` for a separate [kind deployment](deploy/kind/README.md) based on `pliu/k8s-base`. Open [Rust Alertmanager](http://127.0.0.1:8081/alertmanager/) and [Prometheus](http://127.0.0.1:8081/prometheus/). The `config-sync` sidecar watches a general ConfigMap and one ConfigMap per team. Run `make kind_test` to check team updates without a restart and verify a Prometheus alert reaches Kafka.
 
 ## Notification queue
 

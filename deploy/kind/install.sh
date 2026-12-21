@@ -14,9 +14,22 @@ image="$repo:${id#sha256:}"
 docker tag "$repo:dev" "$image"
 docker push "$image"
 
+# Keep the ConfigMap payloads out of Helm release storage. Only prune
+# examples managed by this installer, preserving independently added teams.
+maps=.kind/projected/configmaps.json
+kubectl -n monitoring apply --server-side --field-manager=alertmanager-kind -f "$maps"
+kubectl -n monitoring get configmaps \
+    -l 'alertmanager-config=rust-alertmanager,app.kubernetes.io/managed-by=alertmanager-kind' \
+    -o name | jq -Rnr --slurpfile wanted "$maps" '
+        ($wanted[0].items | INDEX(.metadata.name)) as $keep |
+        inputs | select($keep[split("/")[1]] == null)
+    ' | while read -r resource; do
+    kubectl -n monitoring delete "$resource"
+done
+
 helm upgrade --install alertmanager deploy/kind/chart -n monitoring --create-namespace \
     --set-string "image=$image" --set-string "externalURL=http://$address/alertmanager/" \
-    -f .kind/projected/values.json --wait --timeout 5m
+    --wait --timeout 5m
 kubectl -n monitoring exec kafka-0 -- /opt/kafka/bin/kafka-topics.sh \
     --bootstrap-server localhost:9092 --create --if-not-exists \
     --topic alertmanager.notifications --partitions 3 --replication-factor 1

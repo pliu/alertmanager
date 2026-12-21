@@ -1,5 +1,27 @@
 apiVersion: v1
-kind: ConfigMap
+kind: ServiceAccount
 metadata:
-  name: rust-alertmanager
-data: {{ required "provide validated kind configuration" .Values.files | toJson }}
+  name: rust-alertmanager-config
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rust-alertmanager-config
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rust-alertmanager-config
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rust-alertmanager-config
+subjects:
+  - kind: ServiceAccount
+    name: rust-alertmanager-config
+    namespace: {{ .Release.Namespace }}

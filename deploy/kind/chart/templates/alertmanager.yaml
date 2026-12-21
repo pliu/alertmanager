@@ -23,14 +23,30 @@ spec:
     metadata:
       labels: {app: rust-alertmanager}
     spec:
+      serviceAccountName: rust-alertmanager-config
       automountServiceAccountToken: false
       securityContext: {fsGroup: 10001, runAsNonRoot: true}
+      initContainers:
+        - name: config-sync
+          restartPolicy: Always
+          image: {{ .Values.image }}
+          command: ["/usr/local/bin/config-sync"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          startupProbe:
+            exec:
+              command: ["/usr/bin/test", "-f", "/etc/alertmanager/current/alertmanager.yml"]
+            periodSeconds: 1
+            failureThreshold: 180
+          volumeMounts:
+            - {name: config, mountPath: /etc/alertmanager}
+            - {name: api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
       containers:
         - name: alertmanager
           image: {{ .Values.image }}
           args:
-            # Read the complete projected generation, including new and removed keys.
-            - --config-file=/etc/alertmanager/..data/alertmanager.yml
+            - --config-file=/etc/alertmanager/current/alertmanager.yml
             - --auth-proxy
             - --listen-address=127.0.0.1:9094
             - --data-dir=/data
@@ -95,8 +111,19 @@ spec:
             httpGet: {path: /alertmanager/-/healthy, port: http}
       volumes:
         - name: config
-          configMap:
-            name: rust-alertmanager
+          emptyDir: {}
+        - name: api
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef: {fieldPath: metadata.namespace}
   volumeClaimTemplates:
     - metadata: {name: data}
       spec:

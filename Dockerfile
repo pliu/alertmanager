@@ -7,7 +7,7 @@ COPY ui ./ui
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build -j 2 --locked --release --bins && \
-    cp target/release/alertmanager target/release/amtool /usr/local/bin/
+    cp target/release/alertmanager target/release/amtool target/release/config-sync /usr/local/bin/
 
 FROM build AS project
 # Reuse production dependencies. Cargo examples also enable test features.
@@ -17,13 +17,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build -j 2 --locked --release --bin kind_config && \
     cp target/release/kind_config /usr/local/bin/
 COPY examples ./examples
-RUN kind_config > /values.json
+RUN kind_config > /configmaps.json
 
 FROM scratch AS kind-config
-COPY --from=project /values.json /
+COPY --from=project /configmaps.json /
 
 FROM debian:bookworm-slim
-COPY --from=build /usr/local/bin/alertmanager /usr/local/bin/amtool /usr/local/bin/
+COPY --from=build /usr/local/bin/alertmanager /usr/local/bin/amtool /usr/local/bin/config-sync /usr/local/bin/
 USER 10001:10001
 EXPOSE 9093
 ENTRYPOINT ["/usr/local/bin/alertmanager"]
