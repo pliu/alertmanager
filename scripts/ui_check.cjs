@@ -245,6 +245,29 @@ async function check(page, base, root) {
   await canary.first().waitFor();
   await page.getByRole("button", { name: "Hide synthetic" }).click();
   await canary.first().waitFor({ state: "hidden" });
+  const expected = [["A", "resolved"], ["B", "firing"]];
+  const check = { phase: "change", expected, actual: expected, latencyMs: 5011, afterFlushMs: 11,
+    receivedAt: "2026-01-01T00:01:05Z" };
+  const previous = { id: "old", startedAt: "2026-01-01T00:00:00Z", checks: [check] };
+  const current = { id: "new", startedAt: "2026-01-01T00:05:00Z", error: "Unexpected members",
+    checks: [{ ...check, actual: [["A", "resolved"]] }] };
+  await page.route("**/api/v2/canary", route => route.fulfill({ json: {
+    health: "failed", deadlineSeconds: 45, scenarios: [{
+      name: "partial-resolution", health: "failed", intervalSeconds: 300,
+      lastSuccess: check.receivedAt, cycles: [current, previous],
+    }],
+  } }));
+  await page.getByRole("link", { name: "Canary", exact: true }).click();
+  const summary = page.locator(".canary-row");
+  await summary.click();
+  assert.match(await summary.innerText(), /50% \(1\/2\)/);
+  await page.getByText("Unexpected members").waitFor();
+  const cells = page.locator(".canary-history tbody tr").first().locator("td");
+  assert.deepEqual(await cells.allTextContents(), ["Change", "A resolved, B firing", "A resolved", "5.0 s", "11 ms"]);
+  await page.getByText("Previous cycles (1)").click();
+  await page.getByText("Verified", { exact: true }).waitFor();
+  await page.setViewportSize({ width: 320, height: 610 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
   assert.deepEqual(errors, []);
 }
 

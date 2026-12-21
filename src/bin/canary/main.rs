@@ -1,5 +1,6 @@
 //! Independent Alertmanager HTTP sender and Kafka verifier for the kind cluster.
 mod monitor;
+mod scenario;
 
 use alertmanager::notification_event::Notification;
 use axum::{Json, Router, routing::get};
@@ -9,7 +10,8 @@ use confluent_kafka::{
     common::serialization::ByteArrayDeserializer,
     consumer::{Consumer, ConsumerConfig, KafkaConsumer},
 };
-use monitor::{Cycle, HOLD, Monitor, PERIOD, safe_route};
+use monitor::Monitor;
+use scenario::{ALL, HOLD, Phase, Probe, Scenario};
 use serde_json::Value;
 use std::{
     sync::{Arc, Mutex},
@@ -31,6 +33,7 @@ const TOPIC: &str = "alertmanager.notifications";
 async fn check_route(
     http: &reqwest::Client,
     url: &str,
+    probe: Probe,
     payload: &Value,
 ) -> Result<(), &'static str> {
     let preview = http
@@ -43,14 +46,19 @@ async fn check_route(
         .json::<Value>()
         .await
         .map_err(|_| "Invalid route preview")?;
-    if !safe_route(&preview) {
-        return Err("Expected only canary/heartbeat. Submission blocked");
+    if !probe.safe_route(&preview, payload.as_array().unwrap().len()) {
+        return Err("Unexpected routes or selector errors. Submission blocked");
     }
     Ok(())
 }
 
-async fn submit(http: &reqwest::Client, url: &str, payload: &Value) -> Result<(), &'static str> {
-    check_route(http, url, payload).await?;
+async fn submit(
+    http: &reqwest::Client,
+    url: &str,
+    probe: Probe,
+    payload: &Value,
+) -> Result<(), &'static str> {
+    check_route(http, url, probe, payload).await?;
     let response = http
         .post(url)
         .json(payload)
@@ -63,15 +71,13 @@ async fn submit(http: &reqwest::Client, url: &str, payload: &Value) -> Result<()
     Ok(())
 }
 
-async fn send(state: Shared, http: reqwest::Client, base: String) {
-    let url = format!("{}/api/v2/alerts", base.trim_end_matches('/'));
-    // Wait for the route and partition handoff on rollout. Bound the wait
-    // so a broken consumer or route still produces failed checks.
+async fn run(state: &Shared, http: &reqwest::Client, url: &str, scenario: Scenario) {
     let startup = Instant::now() + Duration::from_secs(90);
     while Instant::now() < startup {
         let assigned = state.lock().unwrap().assigned;
+        let probe = Probe::new(scenario, Utc::now());
         if assigned
-            && check_route(&http, &url, &Cycle::new(Utc::now()).payload())
+            && check_route(http, url, probe, &probe.payload(Phase::Firing, probe.start))
                 .await
                 .is_ok()
         {
@@ -81,26 +87,50 @@ async fn send(state: Shared, http: reqwest::Client, base: String) {
     }
     loop {
         let start = Instant::now();
-        let cycle = Cycle::new(Utc::now());
-        let firing = cycle.payload();
-        state.lock().unwrap().begin(cycle);
-        match submit(&http, &url, &firing).await {
-            Ok(()) => {
-                sleep_until(start + Duration::from_secs(HOLD as u64)).await;
-                let resolved = {
-                    let mut monitor = state.lock().unwrap();
-                    let cycle = monitor.cycles.front_mut().unwrap();
-                    cycle.resolve_at = Some(Utc::now());
-                    cycle.payload()
-                };
-                if let Err(reason) = submit(&http, &url, &resolved).await {
-                    state.lock().unwrap().cycles[0].error = Some(reason);
+        let at = |seconds: i64| sleep_until(start + Duration::from_secs(seconds as u64));
+        let probe = Probe::new(scenario, Utc::now());
+        state.lock().unwrap().history(scenario).begin(probe);
+        let firing = probe.payload(Phase::Firing, probe.start);
+        let fail = |reason| {
+            state.lock().unwrap().history(scenario).cycles[0]
+                .error
+                .get_or_insert(reason);
+        };
+        if let Err(reason) = submit(http, url, probe, &firing).await {
+            fail(reason);
+            at(scenario.period()).await;
+            continue;
+        }
+        // Keep sending scheduled resolutions even if an intermediate check fails.
+        if scenario == Scenario::Deduplication {
+            for delay in [15, 30] {
+                at(delay).await;
+                if delay == 30
+                    && !state.lock().unwrap().history(scenario).cycles[0].received_firing()
+                {
+                    fail("No firing record before the final refresh");
+                }
+                match submit(http, url, probe, &firing).await {
+                    Ok(()) => state.lock().unwrap().history(scenario).cycles[0].refreshes += 1,
+                    Err(reason) => fail(reason),
                 }
             }
-            Err(reason) => state.lock().unwrap().cycles[0].error = Some(reason),
         }
-        sleep_until(start + Duration::from_secs(PERIOD as u64)).await;
+        for (index, &phase) in scenario.phases().iter().enumerate().skip(1) {
+            at(HOLD * index as i64).await;
+            let now = Utc::now();
+            state.lock().unwrap().history(scenario).cycles[0].sent(phase, now);
+            if let Err(reason) = submit(http, url, probe, &probe.payload(phase, now)).await {
+                fail(reason);
+            }
+        }
+        at(scenario.period()).await;
     }
+}
+
+async fn send(state: Shared, http: reqwest::Client, base: String) {
+    let url = format!("{}/api/v2/alerts", base.trim_end_matches('/'));
+    futures_util::future::join_all(ALL.map(|scenario| run(&state, &http, &url, scenario))).await;
 }
 
 async fn shutdown() {

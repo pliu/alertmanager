@@ -1,326 +1,382 @@
-//! The expected route is independent of the Alertmanager router. An HTTP
-//! success never counts as delivery. Only the matching Kafka records do.
+//! HTTP success never counts as delivery. Only matching Kafka records do.
+use crate::scenario::{ALL, DEADLINE, HOLD, Members, Phase, Probe, Scenario};
 use alertmanager::notification_event::{Notification, NotificationId, Status};
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use uuid::Uuid;
 
-pub const PERIOD: i64 = 120;
-pub const HOLD: i64 = 60;
-const DEADLINE: i64 = 45;
 const HISTORY: usize = 30;
-const KEY: &str = r#"team/canary/heartbeat:{alertname="AlertmanagerCanary", cluster="kind"}"#;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Check {
+    team: &'static str,
+    phase: Phase,
+    expected: Members,
+    sent_at: Option<DateTime<Utc>>,
+    received_at: Option<DateTime<Utc>>,
+    actual: Option<Vec<(&'static str, Status)>>,
+    latency_ms: Option<i64>,
+    after_flush_ms: Option<i64>,
+    #[serde(skip)]
+    notification: Option<NotificationId>,
+}
+
+impl Check {
+    fn observe(
+        &mut self,
+        probe: Probe,
+        event: &Notification,
+        now: DateTime<Utc>,
+    ) -> Result<(), &'static str> {
+        let sent = self
+            .sent_at
+            .ok_or("Notification arrived before submission")?;
+        self.received_at = Some(now);
+        self.latency_ms = Some((now - sent).num_milliseconds());
+        let after = (now - event.created_at).num_milliseconds();
+        self.after_flush_ms = (after >= 0).then_some(after);
+        self.notification = Some(event.id);
+
+        let mut actual = Vec::new();
+        let mut timestamps_match = true;
+        for alert in &event.alerts {
+            let labels = json!(event.full_labels(alert));
+            let name = probe
+                .scenario
+                .members()
+                .iter()
+                .find(|(name, _)| labels == probe.labels(name))
+                .map_or("unknown", |(name, _)| *name);
+            actual.push((name, alert.status));
+            let end = if alert.status == Status::Resolved {
+                sent
+            } else {
+                probe.expiry()
+            };
+            timestamps_match &= alert.starts_at.timestamp_millis()
+                == probe.start.timestamp_millis()
+                && alert.ends_at.timestamp_millis() == end.timestamp_millis();
+        }
+        let firing = self
+            .expected
+            .iter()
+            .filter(|(_, status)| *status == Status::Firing)
+            .count();
+        let matches = actual.len() == self.expected.len()
+            && self.expected.iter().all(|item| actual.contains(item));
+        self.actual = Some(actual);
+        if !matches
+            || event.truncated_alerts != 0
+            || event.firing_count != firing
+            || event.resolved_count != self.expected.len() - firing
+            || event.status
+                != if firing > 0 {
+                    Status::Firing
+                } else {
+                    Status::Resolved
+                }
+        {
+            return Err("Unexpected notification members or status");
+        }
+        if !timestamps_match {
+            return Err("Unexpected member timestamps");
+        }
+        Ok(())
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cycle {
-    pub id: Uuid,
-    pub started_at: DateTime<Utc>,
-    pub resolve_at: Option<DateTime<Utc>>,
-    pub firing_ms: Option<i64>,
-    pub resolved_ms: Option<i64>,
-    pub firing_after_flush_ms: Option<i64>,
-    pub resolved_after_flush_ms: Option<i64>,
+    id: Uuid,
+    started_at: DateTime<Utc>,
+    checks: Vec<Check>,
     pub error: Option<&'static str>,
-    pub replays: u32,
+    replays: u32,
+    pub refreshes: u8,
     #[serde(skip)]
-    ids: [Option<NotificationId>; 2],
+    scenario: Scenario,
 }
 
 impl Cycle {
-    pub fn new(now: DateTime<Utc>) -> Self {
+    pub fn new(probe: Probe) -> Self {
+        let scenario = probe.scenario;
+        let mut checks = vec![];
+        for &phase in scenario.phases() {
+            for &team in scenario.teams() {
+                checks.push(Check {
+                    team,
+                    phase,
+                    expected: scenario.expected(phase),
+                    sent_at: (phase == Phase::Firing).then_some(probe.start),
+                    received_at: None,
+                    actual: None,
+                    latency_ms: None,
+                    after_flush_ms: None,
+                    notification: None,
+                });
+            }
+        }
         Self {
-            id: Uuid::new_v4(),
-            started_at: now,
-            resolve_at: None,
-            firing_ms: None,
-            resolved_ms: None,
-            firing_after_flush_ms: None,
-            resolved_after_flush_ms: None,
+            id: probe.id,
+            started_at: probe.start,
+            scenario,
+            checks,
             error: None,
             replays: 0,
-            ids: [None; 2],
+            refreshes: 0,
         }
     }
 
-    pub fn payload(&self) -> Value {
-        // Expire even if the sender is killed. Expiry is after both deadlines.
-        let end = self
-            .resolve_at
-            .unwrap_or(self.started_at + TimeDelta::seconds(110));
-        json!([{
-            "labels": {"alertname":"AlertmanagerCanary", "cluster":"kind",
-                "severity":"info","service":"canary","synthetic":"true","canary_id":self.id},
-            "annotations":{"summary":"Synthetic notification delivery check"},
-            "startsAt": self.started_at.to_rfc3339_opts(SecondsFormat::Millis,true),
-            "endsAt": end.to_rfc3339_opts(SecondsFormat::Millis,true)
-        }])
-    }
-
-    fn check_deadline(&mut self, now: DateTime<Utc>) {
-        let overdue = |at| now > at + TimeDelta::seconds(DEADLINE);
-        if self.firing_ms.is_none() && overdue(self.started_at) {
-            self.error
-                .get_or_insert("Firing notification missed its deadline");
-        } else if self.resolved_ms.is_none() && self.resolve_at.is_some_and(overdue) {
-            self.error
-                .get_or_insert("Resolved notification missed its deadline");
+    pub fn sent(&mut self, phase: Phase, now: DateTime<Utc>) {
+        self.check_deadlines(now);
+        for check in &mut self.checks {
+            if check.phase == phase {
+                check.sent_at = Some(now);
+            }
         }
     }
 
-    fn observe(&mut self, key: Option<&[u8]>, event: &Notification, now: DateTime<Utc>) {
-        self.check_deadline(now);
-        if self.ids.contains(&Some(event.id)) {
-            self.replays += 1;
-            return;
+    pub fn received_firing(&self) -> bool {
+        self.checks[0].received_at.is_some()
+    }
+
+    fn check_deadlines(&mut self, now: DateTime<Utc>) {
+        for check in &self.checks {
+            let offset = match check.phase {
+                Phase::Firing => 0,
+                Phase::Change => HOLD,
+                Phase::Resolved => self.scenario.end(),
+            };
+            let start = check
+                .sent_at
+                .unwrap_or(self.started_at + TimeDelta::seconds(offset));
+            if check.received_at.is_none() && now > start + TimeDelta::seconds(DEADLINE) {
+                self.error.get_or_insert(match check.phase {
+                    Phase::Firing => "Firing notification missed its deadline",
+                    Phase::Change => "Membership change missed its deadline",
+                    Phase::Resolved => "Resolved notification missed its deadline",
+                });
+            }
         }
-        let firing = event.status == Status::Firing;
-        let index = usize::from(!firing);
-        if self.ids[index].is_some() {
-            self.error
-                .get_or_insert("Unexpected duplicate notification");
-            return;
+    }
+
+    fn completed(&self) -> Option<DateTime<Utc>> {
+        if self.error.is_some()
+            || self.checks.iter().any(|check| check.received_at.is_none())
+            || (self.scenario == Scenario::Deduplication && self.refreshes != 2)
+        {
+            return None;
         }
+        self.checks.iter().filter_map(|c| c.received_at).max()
+    }
+
+    fn observe(
+        &mut self,
+        key: Option<&[u8]>,
+        event: &Notification,
+        now: DateTime<Utc>,
+    ) -> Result<(), &'static str> {
+        self.check_deadlines(now);
+        let probe = Probe {
+            scenario: self.scenario,
+            id: self.id,
+            start: self.started_at,
+        };
+        let team = event.team.as_deref().unwrap_or_default();
         if event.version != Notification::VERSION
             || event.id.sequence == 0
             || event.id.epoch.is_nil()
-            || event.group_key != KEY
-            || key != Some(KEY.as_bytes())
-            || event.team.as_deref() != Some("canary")
-            || event.node != "heartbeat"
+            || !self.scenario.teams().contains(&team)
+            || event.node != self.scenario.node()
+            || event.group_key != probe.key(team)
+            || key != Some(event.group_key.as_bytes())
+            || json!(event.group_labels) != probe.group_labels()
             || event.receivers.len() != 1
             || event.receivers.get("canary").map(String::as_str) != Some("verifier")
-            || event.truncated_alerts != 0
-            || event.alerts.len() != 1
-            || event.firing_count != usize::from(firing)
-            || event.resolved_count != index
-            || event.alerts[0].status != event.status
-            || event.alerts[0].starts_at.timestamp_millis() != self.started_at.timestamp_millis()
-            || json!(event.group_labels)
-                != json!({"alertname":"AlertmanagerCanary","cluster":"kind"})
-            || json!(event.full_labels(&event.alerts[0])) != self.payload()[0]["labels"]
         {
-            self.error
-                .get_or_insert("Unexpected route, key or notification payload");
-            return;
+            return Err("Unexpected team, route, receiver or Kafka key");
         }
-        // created_at is the dispatcher's flush time. Ignore negative samples
-        // if the two hosts' wall clocks disagree.
-        let elapsed = (now - event.created_at).num_milliseconds();
-        let after_flush = (elapsed >= 0).then_some(elapsed);
-        if firing {
-            self.firing_ms = Some((now - self.started_at).num_milliseconds());
-            self.firing_after_flush_ms = after_flush;
-        } else if let (Some(start), Some(first)) = (self.resolve_at, self.ids[0])
-            && event.alerts[0].ends_at.timestamp_millis() == start.timestamp_millis()
-            && first.epoch == event.id.epoch
-            && first.sequence < event.id.sequence
+        // The two teams can land on different partitions. Order only within a group.
+        for previous in self
+            .checks
+            .iter()
+            .filter(|check| check.team == team)
+            .filter_map(|c| c.notification)
         {
-            self.resolved_ms = Some((now - start).num_milliseconds());
-            self.resolved_after_flush_ms = after_flush;
-        } else {
-            self.error.get_or_insert("Resolution out of order");
-            return;
+            if previous == event.id {
+                self.replays += 1;
+                return Ok(());
+            }
+            if previous.epoch != event.id.epoch || previous.sequence > event.id.sequence {
+                return Err("Out-of-order notification");
+            }
         }
-        self.ids[index] = Some(event.id);
+        let check = self
+            .checks
+            .iter_mut()
+            .find(|c| c.team == team && c.received_at.is_none())
+            .ok_or("Unexpected duplicate notification")?;
+        if check.sent_at.is_none() && event.status == Status::Firing {
+            return Err("Unexpected extra firing notification");
+        }
+        check.observe(probe, event, now)
+    }
+
+    // Preserve the original top-level heartbeat API for existing clients.
+    fn heartbeat(&self) -> Value {
+        let first = &self.checks[0];
+        let last = &self.checks[1];
+        json!({"id":self.id,"startedAt":self.started_at,"resolveAt":last.sent_at,
+            "firingMs":first.latency_ms,"resolvedMs":last.latency_ms,
+            "firingAfterFlushMs":first.after_flush_ms,"resolvedAfterFlushMs":last.after_flush_ms,
+            "error":self.error,"replays":self.replays})
     }
 }
 
-pub fn safe_route(preview: &Value) -> bool {
-    preview.as_array().is_some_and(|items| items.len() == 1)
-        && preview[0]["selectorErrors"] == json!([])
-        && preview[0]["groups"]
-            == json!([{
-                "team":"canary","node":"heartbeat","groupKey":KEY,
-                "labels":{"alertname":"AlertmanagerCanary","cluster":"kind"},
-                "receivers":{"canary":"verifier"}
-            }])
+pub struct History {
+    scenario: Scenario,
+    pub cycles: VecDeque<Cycle>,
 }
 
-#[derive(Default)]
+impl History {
+    pub fn begin(&mut self, probe: Probe) {
+        // Preserve missed deadlines even when nobody polled the verifier.
+        if let Some(previous) = self.cycles.front_mut() {
+            previous.check_deadlines(probe.start);
+        }
+        self.cycles.push_front(Cycle::new(probe));
+        self.cycles.truncate(HISTORY);
+    }
+
+    fn health(&self, now: DateTime<Utc>) -> &'static str {
+        if self.cycles.front().is_some_and(|c| {
+            now > c.started_at + TimeDelta::seconds(self.scenario.period() + DEADLINE)
+        }) {
+            return "failed";
+        }
+        for cycle in &self.cycles {
+            if cycle.error.is_some() {
+                return "failed";
+            }
+            if cycle.completed().is_some() {
+                return "healthy";
+            }
+        }
+        "starting"
+    }
+
+    fn last_success(&self) -> Option<DateTime<Utc>> {
+        self.cycles.iter().find_map(Cycle::completed)
+    }
+}
+
 pub struct Monitor {
-    pub cycles: VecDeque<Cycle>,
+    histories: [History; ALL.len()],
     pub kafka_error: bool,
     pub assigned: bool,
 }
 
+impl Default for Monitor {
+    fn default() -> Self {
+        Self {
+            histories: ALL.map(|scenario| History {
+                scenario,
+                cycles: VecDeque::new(),
+            }),
+            kafka_error: false,
+            assigned: false,
+        }
+    }
+}
+
 impl Monitor {
-    pub fn begin(&mut self, cycle: Cycle) {
-        self.cycles.push_front(cycle);
-        self.cycles.truncate(HISTORY);
+    pub fn history(&mut self, scenario: Scenario) -> &mut History {
+        self.histories
+            .iter_mut()
+            .find(|h| h.scenario == scenario)
+            .unwrap()
     }
 
     pub fn record(&mut self, key: Option<&[u8]>, event: &Notification, now: DateTime<Utc>) {
-        for alert in &event.alerts {
-            let Some(id) = alert
-                .labels
-                .get("canary_id")
-                .or_else(|| event.common_labels.get("canary_id"))
-                .and_then(|s| Uuid::parse_str(s).ok())
-            else {
-                continue;
-            };
-            if let Some(cycle) = self.cycles.iter_mut().find(|c| c.id == id) {
-                cycle.observe(key, event, now);
+        // One Kafka record may contain many members sharing the same ID.
+        let ids: HashSet<_> = std::iter::once(&event.common_labels)
+            .chain(event.alerts.iter().map(|a| &a.labels))
+            .filter_map(|labels| labels.get("canary_id")?.parse::<Uuid>().ok())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for cycle in self.histories.iter_mut().flat_map(|h| &mut h.cycles) {
+            if ids.contains(&cycle.id)
+                && let Err(reason) = cycle.observe(key, event, now)
+            {
+                cycle.error.get_or_insert(reason);
             }
         }
     }
 
     fn health(&mut self, now: DateTime<Utc>) -> &'static str {
-        let mut health = "starting";
-        for cycle in &mut self.cycles {
-            cycle.check_deadline(now);
+        for history in &mut self.histories {
+            if let Some(cycle) = history.cycles.front_mut() {
+                cycle.check_deadlines(now);
+            }
         }
-        if let Some(last) = self
-            .cycles
-            .iter()
-            .find(|c| c.error.is_some() || c.resolved_ms.is_some())
-        {
-            health = if last.error.is_some() {
-                "failed"
-            } else {
-                "healthy"
-            };
+        if self.kafka_error || self.histories.iter().any(|h| h.health(now) == "failed") {
+            "failed"
+        } else if self.histories.iter().all(|h| h.health(now) == "healthy") {
+            "healthy"
+        } else {
+            "starting"
         }
-        if self.kafka_error
-            || self.cycles.front().is_some_and(|c| {
-                now > c.started_at + TimeDelta::seconds(PERIOD + DEADLINE)
-                    || (c.resolve_at.is_none()
-                        && now > c.started_at + TimeDelta::seconds(HOLD + DEADLINE))
-            })
-        {
-            health = "failed";
-        }
-        health
     }
 
     pub fn metrics(&mut self, now: DateTime<Utc>) -> String {
+        use std::fmt::Write;
         let healthy = u8::from(self.health(now) == "healthy");
-        let last = self
-            .cycles
-            .iter()
-            .find_map(|c| {
-                if c.error.is_some() {
-                    return None;
-                }
-                Some((c.resolve_at? + TimeDelta::milliseconds(c.resolved_ms?)).timestamp())
-            })
-            .unwrap_or(0);
-        format!(
-            "alertmanager_canary_healthy {healthy}\nalertmanager_canary_last_success_timestamp_seconds {last}\n"
-        )
+        let last = |h: &History| h.last_success().map_or(0, |t| t.timestamp());
+        let oldest = self.histories.iter().map(last).min().unwrap_or(0);
+        let mut metrics = format!(
+            "alertmanager_canary_healthy {healthy}\nalertmanager_canary_last_success_timestamp_seconds {oldest}\n"
+        );
+        for h in &self.histories {
+            let name = h.scenario.node();
+            let ok = u8::from(!self.kafka_error && h.health(now) == "healthy");
+            writeln!(
+                metrics,
+                "alertmanager_canary_scenario_healthy{{scenario=\"{name}\"}} {ok}"
+            )
+            .unwrap();
+            writeln!(metrics, "alertmanager_canary_scenario_last_success_timestamp_seconds{{scenario=\"{name}\"}} {}", last(h)).unwrap();
+        }
+        metrics
     }
 
     pub fn snapshot(&mut self, now: DateTime<Utc>) -> Value {
         let health = self.health(now);
-        json!({"health":health, "kafkaError":self.kafka_error, "cycles":self.cycles,
-            "intervalSeconds":PERIOD,"resolveAfterSeconds":HOLD,"deadlineSeconds":DEADLINE})
+        let scenarios: Vec<_> = self
+            .histories
+            .iter()
+            .map(|h| {
+                json!({
+                    "name":h.scenario.node(), "intervalSeconds":h.scenario.period(),
+                    "health":h.health(now),"lastSuccess":h.last_success(),"cycles":h.cycles,
+                })
+            })
+            .collect();
+        let heartbeat: Vec<_> = self.histories[0]
+            .cycles
+            .iter()
+            .map(Cycle::heartbeat)
+            .collect();
+        json!({"health":health,"kafkaError":self.kafka_error,"scenarios":scenarios,
+            "cycles":heartbeat,"intervalSeconds":Scenario::Heartbeat.period(),
+            "resolveAfterSeconds":HOLD,"deadlineSeconds":DEADLINE})
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn firing(c: &Cycle) -> Notification {
-        serde_json::from_value(json!({
-            "version":4,"epoch":Uuid::new_v4(),"sequence":1,"createdAt":c.started_at,
-            "groupKey":KEY,"team":"canary","node":"heartbeat","receivers":{"canary":"verifier"},
-            "commonLabels":c.payload()[0]["labels"], "commonAnnotations":{},
-            "groupLabels":{"alertname":"AlertmanagerCanary","cluster":"kind"},
-            "alerts":[{"labels":{},"annotations":{},"startsAt":c.payload()[0]["startsAt"],
-                "endsAt":c.payload()[0]["endsAt"],"status":"firing","fingerprint":"test","generatorURL":""}],
-            "status":"firing","firingCount":1,"resolvedCount":0,"truncatedAlerts":0,"externalURL":""
-        })).unwrap()
-    }
-
-    fn resolve(event: &mut Notification, end: DateTime<Utc>) {
-        event.status = Status::Resolved;
-        event.alerts[0].ends_at = end;
-        event.alerts[0].status = Status::Resolved;
-        event.firing_count = 0;
-        event.resolved_count = 1;
-        event.id.sequence += 1;
-    }
-
-    #[test]
-    fn requires_two_ordered_records_and_distinguishes_replays() {
-        let now = Utc::now();
-        let mut m = Monitor::default();
-        m.begin(Cycle::new(now));
-        let key = Some(KEY.as_bytes());
-        let mut event = firing(&m.cycles[0]);
-        event.created_at = now + TimeDelta::milliseconds(4985);
-        m.record(key, &firing(&Cycle::new(now)), now);
-        assert!(m.cycles[0].firing_ms.is_none());
-        m.record(key, &event, now + TimeDelta::seconds(5));
-        m.record(key, &event, now + TimeDelta::seconds(6));
-        assert_eq!(m.cycles[0].replays, 1);
-        assert_eq!(m.cycles[0].firing_ms, Some(5000));
-        assert_eq!(m.cycles[0].firing_after_flush_ms, Some(15));
-        assert_eq!(m.snapshot(now)["health"], "starting");
-        let end = now + TimeDelta::seconds(HOLD);
-        m.cycles[0].resolve_at = Some(end);
-        resolve(&mut event, end);
-        event.created_at = end + TimeDelta::milliseconds(2980);
-        m.record(key, &event, end + TimeDelta::seconds(3));
-        assert_eq!(m.cycles[0].resolved_ms, Some(3000));
-        assert_eq!(m.cycles[0].resolved_after_flush_ms, Some(20));
-        assert_eq!(m.snapshot(end)["health"], "healthy");
-        assert!(m.metrics(end).contains("alertmanager_canary_healthy 1"));
-        assert_eq!(m.snapshot(end + TimeDelta::minutes(4))["health"], "failed");
-        event.id.sequence += 1;
-        m.record(key, &event, end + TimeDelta::seconds(6));
-        assert_eq!(m.snapshot(end)["health"], "failed");
-    }
-
-    #[test]
-    fn missing_late_misrouted_or_out_of_order_records_fail() {
-        let now = Utc::now();
-        let key = Some(KEY.as_bytes());
-        for case in ["missing", "late", "route", "order", "key", "unresolved"] {
-            let mut m = Monitor::default();
-            m.begin(Cycle::new(now));
-            let mut event = firing(&m.cycles[0]);
-            let late = now + TimeDelta::seconds(DEADLINE + 1);
-            match case {
-                "missing" => (),
-                "late" => m.record(key, &event, late),
-                "route" => {
-                    event
-                        .receivers
-                        .insert("slack".to_owned(), "unexpected".into());
-                    m.record(key, &event, now);
-                }
-                "order" => {
-                    resolve(&mut event, now);
-                    m.record(key, &event, now);
-                }
-                "key" => m.record(None, &event, now),
-                _ => {
-                    m.record(key, &event, now);
-                    m.cycles[0].resolve_at = Some(now);
-                }
-            }
-            assert_eq!(m.snapshot(late)["health"], "failed", "{case}");
-        }
-    }
-
-    #[test]
-    fn refuses_additional_routes_and_selector_errors() {
-        let mut preview = json!([{"groups":[{"team":"canary","node":"heartbeat","groupKey":KEY,
-            "labels":{"alertname":"AlertmanagerCanary","cluster":"kind"},
-            "receivers":{"canary":"verifier"}}],"selectorErrors":[]}]);
-        assert!(safe_route(&preview));
-        preview[0]["selectorErrors"] = json!(["bad selector"]);
-        assert!(!safe_route(&preview));
-        preview[0]["selectorErrors"] = json!([]);
-        preview[0]["groups"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"team":"ops"}));
-        assert!(!safe_route(&preview));
-    }
-}
+mod tests;

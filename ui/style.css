@@ -748,7 +748,32 @@ dd {
   background: var(--danger-surface);
 }
 .canary-history { overflow: auto; }
-.canary-history h2 { padding: 1rem 1.2rem; }
+.canary-scenario { margin-bottom: 0.7rem; }
+.canary-scenario summary { cursor: pointer; }
+.canary-row {
+  display: grid;
+  grid-template-columns: 1.25fr 0.9fr 1.4fr 1fr 1fr;
+  align-items: center;
+  gap: 0.8rem;
+  padding: 1rem 1.2rem;
+  font-variant-numeric: tabular-nums;
+}
+.canary-row::-webkit-details-marker { display: none; }
+.canary-row > :first-child { padding-inline-start: 1.1rem; position: relative; }
+.canary-row > :first-child::before { content: "▸"; color: var(--secondary); position: absolute; left: 0; }
+.canary-scenario[open] .canary-row > :first-child::before { content: "▾"; }
+.canary-row .canary-state { justify-self: start; }
+.canary-row small { display: block; color: var(--secondary); font-size: 0.83rem; }
+.canary-detail { padding: 1rem 1.2rem; border-top: 1px solid var(--border); }
+.canary-detail > p { color: var(--secondary); }
+.canary-detail summary { color: var(--accent); margin-top: 1rem; }
+.canary-cycle { margin-top: 1rem; font-size: 0.9rem; }
+.canary-cycle .canary-line { margin-bottom: 0.65rem; }
+@media (max-width: 56rem) {
+  .canary-row { grid-template-columns: 1fr 1fr; }
+  .canary-row > :first-child { grid-column: 1 / -1; }
+  .canary-row, .canary-detail { padding: 0.85rem; }
+}
 .canary-history table { width: 100%; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; }
 .canary-history :is(th, td) { padding: 0.75rem 1.2rem; border-top: 1px solid var(--border); }
 .canary-history th { background: var(--raised); color: var(--secondary); font-size: 0.85rem; }

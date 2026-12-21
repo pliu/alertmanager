@@ -30,7 +30,7 @@ This setup is for local development with loopback HTTP, public test credentials 
 
 ## ConfigMap loader
 
-Edit `examples/alertmanager.yml` and `examples/teams/<team>/alertmanager.yml`, then run `make kind_install`. The build-only `kind_config` helper validates the files and writes a Kubernetes List to `.kind/projected/configmaps.json`. The installer applies it with server-side apply before upgrading Helm. Each file has its own 1 MiB budget. Helm rollback and uninstall leave these example ConfigMaps alone. Helm manages the separate `rust-alertmanager-canary` ConfigMap with the verifier.
+Edit `examples/alertmanager.yml` and `examples/teams/<team>/alertmanager.yml`, then run `make kind_install`. The build-only `kind_config` helper validates the files and writes a Kubernetes List to `.kind/projected/configmaps.json`. The installer applies it with server-side apply before upgrading Helm. Each file has its own 1 MiB budget. Helm rollback and uninstall leave these example ConfigMaps alone. Helm manages the separate `rust-alertmanager-canary` and `rust-alertmanager-canary-peer` ConfigMaps with the verifier.
 
 The [config-sync sidecar](../../src/bin/config-sync.rs) watches ConfigMaps in the pod namespace labeled `alertmanager-config=rust-alertmanager`. Each must have exactly one text key.
 
@@ -68,15 +68,23 @@ Only the loader mounts the Kubernetes token. Its Role permits listing and watchi
 
 ## Continuous delivery check
 
-Open [Canary](http://127.0.0.1:8081/alertmanager/#/canary) to see the last 30 cycles. The [canary Deployment](chart/templates/canary.yaml) posts a real `AlertmanagerCanary` alert directly to Alertmanager every two minutes. It resolves the alert after 60 seconds. An explicit expiry at 110 seconds limits its lifetime if the sender stops. On startup, the sender waits up to 90 seconds for its Kafka partitions and route before starting checks.
+Open [Canary](http://127.0.0.1:8081/alertmanager/#/canary) and expand any scenario to compare expected and received notifications. The [canary Deployment](chart/templates/canary.yaml) submits real synthetic alerts directly to Alertmanager and verifies Kafka records independently of Prometheus. Verification ends at Kafka. It does not test downstream paging.
 
-The verifier checks both notifications on `alertmanager.notifications` against the cycle ID, expected route, Kafka key, receiver, member labels, timestamps and event order. Each phase has a 45-second deadline. Replays of the same notification ID are counted separately. This checks delivery through Kafka independently of Prometheus. It does not test downstream paging.
+| Scenario | Interval | Expected behavior |
+|---|---|---|
+| Basic delivery | 2 min | One firing alert resolves after 60 seconds. |
+| Grouping | 2 min | A and B fire together in one notification and resolve together after 60 seconds. |
+| Deduplication | 2 min | Identical submissions at 15 and 30 seconds produce no additional firing notifications before resolution at 60 seconds. |
+| Multi-team routing | 5 min | Both `canary` and `canary-peer` publish firing and resolution for the same alert, with separate Kafka keys. |
+| Partial resolution | 5 min | A and B fire together. Resolving only A at 60 seconds produces a mixed notification with B still firing. At 120 seconds only B resolves. |
+
+Each scenario waits up to 90 seconds on startup for its route and Kafka partitions. Alerts expire 50 seconds after their scheduled resolution if the sender stops. The verifier checks the cycle ID, expected route, Kafka key, receiver, exact member labels and states, timestamps and event order within each group. Each expected notification has a 45-second deadline. The deduplication check also requires delivery before its final refresh. A second publication fails the check. Replays of the same notification ID are counted separately.
 
 Total latency includes the route preview, ingestion and grouping. With `group_wait: 5s` and `group_interval: 15s`, the first flush is due around 5 seconds and the first flush after resolution around 65 seconds. **After flush** measures time from Alertmanager creating the notification to the verifier receiving it. The clocks on both hosts must agree for this breakdown to be useful.
 
-The [JSON results](http://127.0.0.1:8081/alertmanager/api/v2/canary) come directly from the verifier through the gateway. History resets on verifier restart. Its internal `/metrics` endpoint on port 9095 exposes health and the last success timestamp. The standalone Alertmanager binary has no verifier.
+The [JSON results](http://127.0.0.1:8081/alertmanager/api/v2/canary) come directly from the verifier through the gateway. The `scenarios` array contains up to 30 cycles per scenario. The top-level `cycles` field retains the basic delivery history. Success rates exclude pending checks. History resets on verifier restart. Its internal `/metrics` endpoint on port 9095 exposes [overall and per-scenario results](../../docs/observability.md#continuous-delivery-check-in-kind). The standalone Alertmanager binary has no verifier.
 
-Choose **Show synthetic** on [Alerts](http://127.0.0.1:8081/alertmanager/#/alerts) to include alerts labeled `synthetic="true"`. This only affects the UI. Before each POST the sender checks that the route preview selects only `canary/heartbeat` with receiver `canary: verifier`. Because routing can change between preview and ingestion, exclude synthetic traffic from any consumers that contact real recipients.
+Choose **Show synthetic** on [Alerts](http://127.0.0.1:8081/alertmanager/#/alerts) to include alerts labeled `synthetic="true"`. This only affects the UI. Before each POST the sender checks that every alert in the preview has exactly its expected canary routes and receiver `canary: verifier`. Because routing can change between preview and ingestion, exclude synthetic traffic from any consumers that contact real recipients.
 
 ## Working with the cluster
 

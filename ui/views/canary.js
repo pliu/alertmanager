@@ -2,31 +2,95 @@ import { html } from "../vendor/htm-preact.js";
 import { useApiResource } from "../api.js";
 import { LocalTime } from "../time.js";
 
+const scenarios = {
+  heartbeat: ["Basic delivery", "Verify one firing notification and its resolution."],
+  grouping: ["Grouping", "A and B must arrive together in one notification, then resolve together."],
+  deduplication: ["Deduplication", "Resubmit the same alert at 15 and 30 seconds. Only one firing notification should arrive before resolution."],
+  "multi-team": ["Multi-team routing", "Both teams must independently receive the firing alert and its resolution."],
+  "partial-resolution": ["Partial resolution", "Resolve A while B stays firing. The final notification should resolve only B."],
+};
+const titles = { healthy: "Healthy", starting: "Checking", failed: "Failed", unavailable: "Unavailable" };
+
 function latency(ms) {
   if (ms == null) return "—";
   return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
 }
 
-function timing(total, afterFlush) {
-  return html`<td>${latency(total)}${afterFlush != null && html`<small>${latency(afterFlush)} after flush</small>`}</td>`;
+function members(items) {
+  return items?.map(([name, status]) => name === "alert" ? status : `${name} ${status}`).join(", ") ?? "—";
 }
 
-function result(cycle) {
-  if (cycle.error) return "Failed";
-  if (cycle.resolvedMs != null) return "Verified";
-  if (cycle.resolveAt) return "Resolving";
-  return cycle.firingMs == null ? "Sending" : "Firing";
+function state(cycle) {
+  if (cycle.error) return "failed";
+  return cycle.checks.every(check => check.receivedAt) ? "healthy" : "starting";
+}
+
+function Cycle({ cycle, name }) {
+  const result = state(cycle);
+  return html`
+    <div class="canary-cycle">
+      <div class="canary-line">
+        <strong><${LocalTime} value=${cycle.startedAt} /></strong>
+        <span class="canary-state" data-health=${result}>${result === "healthy" ? "Verified" : titles[result]}</span>
+        ${name === "deduplication" && html`<span>${cycle.refreshes} of 2 refreshes</span>`}
+        ${cycle.replays > 0 && html`<span>Kafka replays · ${cycle.replays}</span>`}
+      </div>
+      ${cycle.error && html`<p class="error">${cycle.error}</p>`}
+      <div class="canary-history">
+        <table aria-label="Expected and received notifications">
+          <thead><tr><th>Phase</th><th>Expected</th><th>Received</th><th>Total</th><th>After flush</th></tr></thead>
+          <tbody>
+            ${cycle.checks.map(check => html`
+              <tr>
+                <td>${check.phase === "change" ? "Change" : check.phase === "firing" ? "Firing" : "Resolved"}
+                  ${name === "multi-team" && html`<small>${check.team}</small>`}</td>
+                <td>${members(check.expected)}</td>
+                <td>${check.actual ? members(check.actual) : check.sentAt ? cycle.error ? "Missing" : "Waiting" : "—"}</td>
+                <td>${latency(check.latencyMs)}</td><td>${latency(check.afterFlushMs)}</td>
+              </tr>`)}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+function Scenario({ scenario }) {
+  const { name, cycles, health, intervalSeconds, lastSuccess } = scenario;
+  const [label, description] = scenarios[name] ?? [name, ""];
+  const passed = cycles.filter(c => state(c) === "healthy").length;
+  const completed = passed + cycles.filter(c => c.error).length;
+  const lastFiring = cycles.find(c => c.checks.some(check => check.phase === "firing" && check.receivedAt));
+  const firing = lastFiring?.checks.filter(c => c.phase === "firing" && c.receivedAt) ?? [];
+  const slowest = firing.sort((a, b) => b.latencyMs - a.latencyMs)[0];
+  return html`
+    <details class="panel canary-scenario">
+      <summary class="canary-row">
+        <span><strong>${label}</strong><small>Every ${intervalSeconds / 60} min</small></span>
+        <span class="canary-state" data-health=${health}>${titles[health]}</span>
+        <span><small>Last verified</small>${lastSuccess ? html`<${LocalTime} value=${lastSuccess} />` : "—"}</span>
+        <span><small>Latest firing</small>${latency(slowest?.latencyMs)}
+          ${slowest?.afterFlushMs != null && html`<small>${latency(slowest.afterFlushMs)} after flush</small>`}</span>
+        <span><small>Success rate</small>${completed ? `${Math.round(100 * passed / completed)}% (${passed}/${completed})` : "—"}</span>
+      </summary>
+      <div class="canary-detail">
+        <p>${description}</p>
+        ${!cycles.length && html`<p>Waiting for the first check.</p>`}
+        ${cycles.length > 0 && html`<${Cycle} cycle=${cycles[0]} name=${name} />`}
+        ${cycles.length > 1 && html`<details>
+          <summary>Previous cycles (${cycles.length - 1})</summary>
+          ${cycles.slice(1).map(c => html`<${Cycle} key=${c.id} cycle=${c} name=${name} />`)}
+        </details>`}
+      </div>
+    </details>
+  `;
 }
 
 export function Canary() {
   const { data, loading, error, updatedAt } = useApiResource("canary", { interval: 5000, clearOnNotFound: true });
-  const cycles = data?.cycles ?? [];
-  const latest = cycles[0];
-  const passed = cycles.filter(c => result(c) === "Verified");
-  const failed = cycles.filter(c => c.error);
-  const last = passed[0];
   const health = error ? "unavailable" : data?.health;
-  const title = { healthy: "Healthy", starting: "Checking delivery", failed: "Check failed", unavailable: "Unavailable" };
+  const rows = data?.scenarios ?? [];
+  const healthy = rows.filter(s => s.health === "healthy").length;
   return html`
     <div class="page-heading">
       <h1>Canary</h1>
@@ -40,41 +104,15 @@ export function Canary() {
       <section class="panel canary-summary" aria-label="Delivery check">
         <div class="canary-line">
           <h2>Alertmanager → Kafka</h2>
-          <span role="status" class="canary-state" data-health=${health}>${title[health]}</span>
+          <span role="status" class="canary-state" data-health=${health}>${titles[health]}</span>
+          <span>${healthy} of ${rows.length} scenarios healthy</span>
         </div>
-        <p>A synthetic alert fires every ${data.intervalSeconds} seconds and resolves after ${data.resolveAfterSeconds} seconds.
-          Each event must reach the verifier within ${data.deadlineSeconds} seconds.</p>
-        <p>Totals include Alertmanager’s grouping delay. Time after flush covers publication to Kafka and receipt by the verifier.</p>
+        <p>Each notification must arrive within ${data.deadlineSeconds} seconds. Totals include grouping.
+          Time after flush covers publication to Kafka and receipt by the verifier.</p>
         ${data.kafkaError && html`<p class="error">The Kafka consumer is reconnecting.</p>`}
-        ${health === "failed" && failed.length > 0 && html`<p class="error">${failed[0].error}</p>`}
         <p class="canary-updated">${error ? "Last known results" : "Updated"} · <${LocalTime} value=${updatedAt} /></p>
       </section>
-      <dl class="overview status-overview" aria-label="Recent check results">
-        <div class="panel metric"><dt>Last verified</dt><dd>${last
-          ? html`<${LocalTime} value=${new Date(Date.parse(last.resolveAt) + last.resolvedMs).toISOString()} />`
-          : "No completed checks"}</dd></div>
-        <div class="panel metric"><dt>Verified cycles</dt><dd>${passed.length} of ${passed.length + failed.length} completed</dd></div>
-        <div class="panel metric"><dt>Latest firing after flush</dt><dd>${latency(latest?.firingAfterFlushMs)}</dd></div>
-      </dl>
-      <section class="panel canary-history">
-        <h2>Recent cycles</h2>
-        ${!cycles.length && html`<p class="empty">Waiting for the first check.</p>`}
-        ${cycles.length > 0 && html`
-          <table>
-            <thead><tr><th>Started</th><th>Firing</th><th>Resolved</th><th>Result</th></tr></thead>
-            <tbody>
-              ${cycles.map(c => html`<tr key=${c.id}>
-                <td><${LocalTime} value=${c.startedAt} /></td>
-                ${timing(c.firingMs, c.firingAfterFlushMs)}
-                ${timing(c.resolvedMs, c.resolvedAfterFlushMs)}
-                <td><span class="canary-state" data-health=${c.error ? "failed" : c.resolvedMs != null ? "healthy" : "pending"}>${result(c)}</span>
-                  ${c.error && html`<small>${c.error}</small>`}
-                  ${c.replays > 0 && html`<small>Kafka replays · ${c.replays}</small>`}</td>
-              </tr>`)}
-            </tbody>
-          </table>
-        `}
-      </section>
+      ${rows.map(s => html`<${Scenario} key=${s.name} scenario=${s} />`)}
     `}
   `;
 }

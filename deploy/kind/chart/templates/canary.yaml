@@ -16,6 +16,31 @@ data:
         - name: heartbeat
           selector: 'has(labels.synthetic) && labels.synthetic == "true" && has(labels.alertname) && labels.alertname == "AlertmanagerCanary"'
           receivers: {canary: verifier}
+        {{- range $node, $alert := dict "grouping" "CanaryGrouping" "deduplication" "CanaryDeduplication" "multi-team" "CanaryMultiTeam" "partial-resolution" "CanaryPartialResolution" }}
+        - name: {{ $node }}
+          selector: 'has(labels.synthetic) && labels.synthetic == "true" && has(labels.alertname) && labels.alertname == "{{ $alert }}" && has(labels.canary_id)'
+          group_by: [alertname, canary_id, cluster]
+          receivers: {canary: verifier}
+        {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rust-alertmanager-canary-peer
+  labels:
+    alertmanager-config: rust-alertmanager
+data:
+  team-canary-peer.yml: |
+    route:
+      name: peer
+      group_by: [alertname, canary_id, cluster]
+      group_wait: 5s
+      group_interval: 15s
+      repeat_interval: 10m
+      routes:
+        - name: multi-team
+          selector: 'has(labels.synthetic) && labels.synthetic == "true" && has(labels.alertname) && labels.alertname == "CanaryMultiTeam" && has(labels.canary_id)'
+          receivers: {canary: verifier}
 ---
 apiVersion: v1
 kind: Service

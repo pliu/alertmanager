@@ -99,7 +99,10 @@ The [notification log](modules/notify.md#decision) in redb holds the latest stat
 
 ### Continuous delivery check in kind
 
-The [canary](../deploy/kind/README.md#continuous-delivery-check) submits a synthetic alert directly to the ingestion API and checks both firing and resolution in Kafka. Its UI and JSON results work independently of Prometheus. Compare the total time with the time after the dispatcher's flush to distinguish grouping delays from publication and consumption delays. The canary exposes `alertmanager_canary_healthy` and `alertmanager_canary_last_success_timestamp_seconds` on its own metrics endpoint. Monitor scrape availability separately so a missing verifier is visible.
+The [canary](../deploy/kind/README.md#continuous-delivery-check) submits synthetic alerts directly to the ingestion API and checks basic delivery, grouping, deduplication, multi-team routing and partial resolution in Kafka. Its UI and JSON results work independently of Prometheus. Compare the total time with the time after the dispatcher's flush to distinguish grouping delays from publication and consumption delays.
+- `alertmanager_canary_healthy` is 1 when every scenario has a successful latest completed check, schedules are current and the consumer has no reported error.
+- `alertmanager_canary_last_success_timestamp_seconds` reports the oldest of the scenarios’ latest successes, or zero until every scenario has passed.
+- `alertmanager_canary_scenario_healthy` and `alertmanager_canary_scenario_last_success_timestamp_seconds` report the individual results by `scenario`. Allow for the five-minute schedule when checking freshness. Monitor scrape availability separately so a missing verifier is visible.
 
 ## Proposed additions
 
@@ -141,9 +144,9 @@ For production, run the verifier outside Alertmanager's failure domain and check
 
 Submit canary alerts through the normal ingestion endpoint. Keep expected routes, members and deadlines in a fixture reviewed independently of the router. Both the dry-run API and offline CLI share the production router. Comparing them can identify configuration drift, but a shared routing bug could make both agree on an incorrect result.
 
-1. Submit two alerts that should group together and a third that differs on a grouping label. Verify exact group keys, membership and independent team publications with the same destination.
+1. Extend the grouping check with a third alert that differs on a grouping label. Verify that it reaches a separate group.
 2. Exercise an unmatched alert, a suppressed alert and recovery after suppression. Use an isolated deployment for fallback or suppression tests that could reach real recipients.
-3. Refresh unchanged alerts and assert no extra delivery before the repeat window. Resolve them and verify the expected resolution payloads where enabled.
+3. Keep an unchanged alert firing long enough to verify the repeat interval and resolve it after the repeat.
 4. Record receipt time at the destination. Set deadlines from group timing and a defined delivery allowance. Track missing, late, duplicate and unexpected payloads separately.
 5. Alert through an independent channel on missed deadlines, a stale canary heartbeat or a failed recorder. A broken notification service cannot reliably report its own failure.
 

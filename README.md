@@ -30,7 +30,7 @@ The [example](examples/alertmanager.yml) publishes an unmatched alert after 30 s
 
 Run `make kind_create` for a separate [kind deployment](deploy/kind/README.md) based on `pliu/k8s-base`. Open [Rust Alertmanager](http://127.0.0.1:8081/alertmanager/) and [Prometheus](http://127.0.0.1:8081/prometheus/). The `config-sync` sidecar watches a general ConfigMap and one ConfigMap per team. Run `make kind_test` to check team updates without a restart and verify a Prometheus alert reaches Kafka.
 
-The [Canary tab](http://127.0.0.1:8081/alertmanager/#/canary) shows a [continuous delivery check](deploy/kind/README.md#continuous-delivery-check). A separate process sends alerts directly to Alertmanager and verifies both firing and resolved notifications in Kafka. On Alerts, choose **Show synthetic** to include these alerts and their counts.
+The [Canary tab](http://127.0.0.1:8081/alertmanager/#/canary) shows a [continuous delivery check](deploy/kind/README.md#continuous-delivery-check). A separate process sends alerts directly to Alertmanager and verifies basic delivery, grouping, deduplication, multi-team routing and partial resolution in Kafka. On Alerts, choose **Show synthetic** to include these alerts and their counts.
 
 ## Notification queue
 
