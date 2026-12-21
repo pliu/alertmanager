@@ -527,6 +527,29 @@ async fn reload_retries_an_interrupted_flush_immediately() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn activation_keeps_members_that_expire_while_a_route_is_being_restored() {
+    let (old, _, mut sent) = scripted(route(0, 30), [Step::SuccessAfter(3)]);
+    old.insert(alert("other", 1, 0, 60));
+    sent.recv().await.unwrap();
+    let mut restored = route(0, 30);
+    restored.name = "restored".into();
+    let (next, _, mut flushes) = staged(restored, []);
+    next.stage_from(&old, vec![alert("expires", 2, 0, 1)], EPOCH)
+        .await
+        .unwrap();
+    old.begin_drain(seconds(5));
+    next.activate(&old.finish_drain().await);
+    let check = flushes.recv().await.unwrap();
+    assert!(
+        check
+            .alerts
+            .iter()
+            .any(|a| a.revision == 2 && !a.is_firing(check.now))
+    );
+    next.stop(Duration::ZERO).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
     let (old, _, mut sent) = scripted(route(0, 30), [Step::SuccessAfter(3)]);
     old.publish(

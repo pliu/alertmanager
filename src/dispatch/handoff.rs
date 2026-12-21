@@ -33,8 +33,7 @@ impl Group {
 
     fn reconcile(&mut self, saved: Option<&Schedule>, now: DateTime<Utc>) -> bool {
         self.members.retain(|fp, member| {
-            !member.inherited
-                || member.alert.is_firing(now)
+            !member.inherited_resolution
                 || saved.is_some_and(|d| d.members.binary_search(fp).is_ok())
         });
         if self.members.is_empty() {
@@ -83,7 +82,10 @@ impl Dispatcher {
         // without holding the old dispatcher's group lock across worker tasks.
         let live = latest.into_values().filter(|a| a.is_firing(now)).collect();
         let batch = self.planner.plan(live).await?;
-        self.apply_batch(batch, now, true);
+        // A live alert can expire during drain. Its new target may owe a
+        // resolution from an earlier generation, even if absent in current.
+        // Let the durable history decide this on the first flush.
+        self.publish_at(batch, now);
         self.restore_pending(pending);
         Ok(())
     }
@@ -207,7 +209,7 @@ fn reconciliation_retains_only_pending_live_and_new_members_without_starting_tim
     group.insert(pending.clone(), true);
     let mut saved = group.schedule();
     group.insert(delivered.clone(), true);
-    group.insert(live.clone(), true);
+    group.insert(live.clone(), false);
     group.insert(new.clone(), false);
     saved.first = false;
     saved.next = Some(Instant::now() + Duration::from_secs(20));

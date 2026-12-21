@@ -95,8 +95,8 @@ type Alerts = BTreeMap<Fingerprint, Arc<Alert>>;
 
 struct Member {
     alert: Arc<Alert>,
-    // A replay can have an old revision but be new to this particular group.
-    inherited: bool,
+    // Only ended members restored to their original branch can be retired by its drain.
+    inherited_resolution: bool,
 }
 
 struct Group {
@@ -109,14 +109,20 @@ struct Group {
 }
 
 impl Group {
-    fn insert(&mut self, alert: Arc<Alert>, inherited: bool) {
+    fn insert(&mut self, alert: Arc<Alert>, inherited_resolution: bool) {
         let fp = alert.labels.fingerprint();
         if self
             .members
             .get(&fp)
             .is_none_or(|old| old.alert.revision < alert.revision)
         {
-            self.members.insert(fp, Member { alert, inherited });
+            self.members.insert(
+                fp,
+                Member {
+                    alert,
+                    inherited_resolution,
+                },
+            );
         }
     }
 
@@ -210,10 +216,6 @@ impl Dispatcher {
     }
 
     pub(crate) fn publish_at(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
-        self.apply_batch(batch, now, false);
-    }
-
-    fn apply_batch(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>, inherited: bool) {
         self.planner.cache_routes(&batch, now);
         let mut groups = self.state.groups();
         let running = match *self.mode.borrow() {
@@ -244,7 +246,7 @@ impl Dispatcher {
                         Arc::make_mut(&mut member).starts_at = start;
                     }
                 }
-                group.insert(member, inherited);
+                group.insert(member, false);
                 if running
                     && let Some(wake) = &group.initial_wake
                     && group.overdue(&alert, now)
