@@ -2,7 +2,7 @@
 use super::{
     Config, ConfigError, Problem, TeamId, compile_general,
     source::{Discovery, Source, discover},
-    teams::{compile_team, parse_team, rebind},
+    teams::{compile_team, diagnose_team, rebind},
     yaml,
 };
 use sha2::{Digest, Sha256};
@@ -83,11 +83,11 @@ impl Snapshot {
             Ok(config) => config,
             Err(error) => {
                 let mut error = at(path, error);
-                // Startup also diagnoses independent team schema errors.
+                // Startup also diagnoses independent team errors.
                 if previous.is_none()
                     && let Some(scan) = self.teams
                 {
-                    error.problems.extend(check_schemas(scan));
+                    error.problems.extend(diagnose_teams(scan));
                 }
                 return Err(error);
             }
@@ -119,7 +119,7 @@ fn discover_teams(path: &Path, base: &Path, dir: &str) -> Result<Discovery, Conf
     Ok(scan)
 }
 
-fn check_schemas(scan: Result<Discovery, ConfigError>) -> Vec<Problem> {
+fn diagnose_teams(scan: Result<Discovery, ConfigError>) -> Vec<Problem> {
     let scan = match scan {
         Ok(scan) => scan,
         Err(error) => return error.problems,
@@ -133,12 +133,7 @@ fn check_schemas(scan: Result<Discovery, ConfigError>) -> Vec<Problem> {
             }
             Ok(yaml) => yaml,
         };
-        let errors = match parse_team(&yaml) {
-            Ok((_, check)) => ConfigError {
-                problems: check.problems,
-            },
-            Err(error) => error,
-        };
+        let errors = diagnose_team(&yaml);
         problems.extend(at(&source.path, errors).problems);
     }
     problems

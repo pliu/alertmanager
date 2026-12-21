@@ -14,7 +14,23 @@ pub struct Watcher {
 
 impl Watcher {
     pub fn start(path: &Path) -> Result<(Config, Self), ConfigError> {
-        let attempted = Snapshot::read(path, None);
+        // A projected volume can switch generations between any two file
+        // reads. Require matching observations before serving the first one.
+        let mut attempted = Snapshot::read(path, None);
+        for retry in 0..3 {
+            let current = Snapshot::read(path, Some(&attempted));
+            if current == attempted {
+                break;
+            }
+            if retry == 2 {
+                return Err(super::Problem::new(
+                    path.display().to_string(),
+                    "configuration kept changing during startup",
+                )
+                .into());
+            }
+            attempted = current;
+        }
         let config = attempted.clone().select(None)?;
         Ok((
             config,

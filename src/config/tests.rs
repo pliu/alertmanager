@@ -605,3 +605,17 @@ fn rejects_duplicate_interval_references_in_each_list() {
         ],
     );
 }
+
+#[test]
+fn invalid_general_still_reports_independent_team_errors() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("alertmanager.yml");
+    fs::write(&path, "teams_dir: .\nroute: {}").unwrap();
+    fs::write(dir.path().join("team-ops.yml"),
+        "owner_groups: [ops, ops]\nroute: {name: root, routes: [{name: page, selector: '(', mute_time_intervals: [business]}]}").unwrap();
+    let errors = load(&path).unwrap_err().to_string();
+    for expected in ["route.name", "owner_groups[1]", "routes[0].selector"] {
+        assert!(errors.contains(expected), "{errors}");
+    }
+    assert!(!errors.contains("undefined time interval"));
+}

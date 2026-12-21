@@ -2,22 +2,4 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: rust-alertmanager
-data:
-  alertmanager.yml: |
-    {{- $general := required "provide general with --set-file" .Values.general | fromYaml }}
-    {{- $_ := set $general "teams_dir" "." }}
-    {{- if not (hasKey $general "owner_groups") }}
-    {{- $_ := set $general "owner_groups" (list "team-b") }}
-    {{- end }}
-    {{- $general | toYaml | nindent 4 }}
-  {{- range $team, $config := required "provide team files with --set-file" .Values.teams }}
-  team-{{ $team }}.yml: |
-    {{- if not (hasKey (fromYaml $config) "owner_groups") }}
-    {{- if eq $team "payments" }}
-    owner_groups: [team-a]
-    {{- else if eq $team "platform" }}
-    owner_groups: [team-b]
-    {{- end }}
-    {{- end }}
-    {{- $config | nindent 4 }}
-  {{- end }}
+data: {{ required "provide validated kind configuration" .Values.files | toJson }}

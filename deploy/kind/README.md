@@ -11,7 +11,7 @@ Open [Alertmanager](http://127.0.0.1:8081/alertmanager/) and [Prometheus](http:/
 
 [Cluster setup](cluster.sh) checks out a pinned base in `.kind/k8s-base` and reuses its two-node layout, image mirrors, local registry and Envoy gateway. It skips the base's Go Alertmanager, logging and example images. The cluster is named `alertmanager`. Its kubeconfig lives in `.kind/kubeconfig`, separate from the default kubectl context and the `agenty` cluster.
 
-[Installation](install.sh) installs the base [Dex chart](dex.sh), registers a dedicated Alertmanager client, builds the Rust image, validates the example configuration with the bundled amtool and publishes an image tagged by its content ID to the base registry on localhost:5001. The [local Helm chart](chart/) installs one Rust Alertmanager and one Apache Kafka broker in `monitoring`. [Prometheus overrides](prometheus.yaml) extend the base monitoring values, keep kube-state-metrics and the base rules, disable the Alertmanager subchart, and set the sole API v2 target to `rust-alertmanager.monitoring.svc:9093/alertmanager/api/v2/alerts`.
+[Installation](install.sh) installs the base [Dex chart](dex.sh), registers a dedicated Alertmanager client, builds the Rust image, uses the [Rust projector](../../examples/kind_config.rs) to validate the source and the exact flat ConfigMap files and publishes an image tagged by its content ID to the base registry on localhost:5001. The [local Helm chart](chart/) installs one Rust Alertmanager and one Apache Kafka broker in `monitoring`. [Prometheus overrides](prometheus.yaml) extend the base monitoring values, keep kube-state-metrics and the base rules, disable the Alertmanager subchart, and set the sole API v2 target to `rust-alertmanager.monitoring.svc:9093/alertmanager/api/v2/alerts`.
 
 ## Optional sign-in
 
@@ -22,7 +22,7 @@ Open [Alertmanager](http://127.0.0.1:8081/alertmanager/) using the exact loopbac
 | `test1` | `password1` | `developers`, `team-a` | Payments |
 | `test2` | `password2` | `developers`, `team-b` | Platform and the general fallback |
 
-The chart supplies these example owner groups only where the corresponding YAML files omit `owner_groups`. Override `owner_groups` at the top level of a team file and run `make kind_install` to change the [policy](../../docs/team-routing.md#team-permissions). Set `admin_groups` in the general file to grant global admin rights. Use Sign out to switch accounts.
+The projector supplies these example owner groups only where the corresponding YAML files omit `owner_groups`. Override `owner_groups` at the top level of a team file and run `make kind_install` to change the [policy](../../docs/team-routing.md#team-permissions). Set `admin_groups` in the general file to grant global admin rights. Use Sign out to switch accounts.
 
 Envoy forwards the original `/alertmanager/` path to an OAuth2 Proxy sidecar on port 9093. The proxy handles login, the authorization code flow and the session cookie. Rust listens on pod loopback at port 9094 and checks permissions. The client secret and cookie key live in Kubernetes Secrets. Login sessions last up to one hour. Sign in again to pick up a change to Dex group membership.
 

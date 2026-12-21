@@ -223,3 +223,35 @@ async fn proxy_redirects_the_bare_prefix_and_returns_json_for_browser_rejections
         "Forbidden"
     );
 }
+
+#[tokio::test]
+async fn standalone_scrapes_follow_reloaded_ownership() {
+    let site = Site::new();
+    let standalone = server::routes(site.app.clone());
+    for (owned, expected) in [(false, StatusCode::OK), (true, StatusCode::UNAUTHORIZED)] {
+        for (file, text) in [
+            ("alertmanager.yml", GENERAL),
+            ("teams/ops/alertmanager.yml", OPS),
+            ("teams/web/alertmanager.yml", WEB),
+        ] {
+            let text = text
+                .lines()
+                .filter(|line| !line.contains("_groups:"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(site.files.path().join(file), text).unwrap();
+        }
+        if owned {
+            fs::write(site.files.path().join("teams/ops/alertmanager.yml"), OPS).unwrap();
+        }
+        site.app.reload().await.unwrap();
+        for (router, status) in [(&standalone, expected), (&site.router, StatusCode::OK)] {
+            let response = router
+                .clone()
+                .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+    }
+}

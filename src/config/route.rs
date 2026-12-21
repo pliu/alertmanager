@@ -185,7 +185,7 @@ pub(super) fn compile_tree(
     }
     Compiler {
         names: BTreeSet::new(),
-        intervals,
+        intervals: Some(intervals),
         validation,
     }
     .route(node, &RouteOptions::default(), true)
@@ -194,7 +194,7 @@ pub(super) fn compile_tree(
 pub(super) fn compile_team(
     node: &Node<'_>,
     parent: &RouteOptions,
-    intervals: &BTreeMap<String, TimeInterval>,
+    intervals: Option<&BTreeMap<String, TimeInterval>>,
     validation: &mut Validation,
 ) -> RouteConfig {
     let mut compiler = Compiler {
@@ -213,7 +213,7 @@ pub(super) fn compile_team(
 
 struct Compiler<'a> {
     names: BTreeSet<String>,
-    intervals: &'a BTreeMap<String, TimeInterval>,
+    intervals: Option<&'a BTreeMap<String, TimeInterval>>,
     validation: &'a mut Validation,
 }
 
@@ -340,7 +340,7 @@ impl Compiler<'_> {
                         .problem(entry.path, "duplicate time interval reference");
                     return None;
                 }
-                self.intervals.get(name).cloned().or_else(|| {
+                self.intervals?.get(name).cloned().or_else(|| {
                     self.validation
                         .problem(entry.path, "undefined time interval");
                     None

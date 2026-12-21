@@ -18,7 +18,7 @@ pub struct Team {
     pub(super) version: [u8; 32],
 }
 
-pub(super) fn parse_team(yaml: &str) -> Result<(Value, Validation), ConfigError> {
+fn parse_team(yaml: &str) -> Result<(Value, Validation), ConfigError> {
     let value = yaml::TEAM.read(yaml)?;
     let mut check = Validation {
         problems: yaml::TEAM.check(&value)?,
@@ -34,6 +34,27 @@ pub(super) fn parse_team(yaml: &str) -> Result<(Value, Validation), ConfigError>
         );
     }
     Ok((value, check))
+}
+
+// Report independent errors even when general defaults are unavailable.
+// Interval names can only be resolved after the general config compiles.
+pub(super) fn diagnose_team(yaml: &str) -> ConfigError {
+    let (value, mut check) = match parse_team(yaml) {
+        Ok(parsed) => parsed,
+        Err(error) => return error,
+    };
+    check.groups(&yaml::Node::root(&value), "owner_groups");
+    if let Some(route) = value.get("route") {
+        route::compile_team(
+            &yaml::Node::route(route),
+            &Default::default(),
+            None,
+            &mut check,
+        );
+    }
+    ConfigError {
+        problems: check.problems,
+    }
 }
 
 pub(super) fn compile_team(
@@ -74,7 +95,7 @@ fn bind(
     let root = route::compile_team(
         &route,
         &base.route.options,
-        &base.time_intervals,
+        Some(&base.time_intervals),
         &mut check,
     );
     if !check.problems.is_empty() {
