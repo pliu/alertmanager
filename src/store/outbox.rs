@@ -1,4 +1,4 @@
-//! Only the index lives in memory on disk-backed deployments. A slow broker
+//! Only the index lives in memory. A slow broker
 //! must not keep every pending notification's alert payload in RAM.
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -40,7 +40,6 @@ struct Item {
     ready: Instant,
     id: NotificationId,
     created_at: DateTime<Utc>,
-    memory: Option<Arc<Notification>>,
 }
 
 #[derive(Debug, Default)]
@@ -53,7 +52,7 @@ pub(super) struct Index {
 }
 
 impl Index {
-    pub(super) fn push(&mut self, event: Notification, memory: bool) {
+    pub(super) fn push(&mut self, event: Notification) {
         let key: Arc<str> = event.group_key.as_str().into();
         let group = self.groups.entry(key.clone()).or_default();
         let ready = Instant::now();
@@ -64,7 +63,6 @@ impl Index {
             ready,
             id: event.id,
             created_at: event.created_at,
-            memory: memory.then(|| Arc::new(event)),
         });
         self.count += 1;
     }
@@ -147,20 +145,17 @@ impl Outbox for Store {
         skip: &HashSet<NotificationId>,
         limit: usize,
     ) -> Result<(Vec<Arc<Notification>>, Option<Instant>), StoreError> {
-        if self.inner.disk.is_none() {
-            return self.inner.read_heads(None, skip, limit);
-        }
         let store = self.inner.clone();
         let excluded = skip.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let disk = store.disk.as_ref().unwrap().read().unwrap();
+            let disk = store.disk.read().unwrap();
             if disk.needs_reopen {
                 return None;
             }
             // An acknowledgement can remove a selected row before begin_read.
             // Retry under the writer to distinguish this race from corruption.
             store
-                .read_heads(disk.database.as_ref(), &excluded, limit)
+                .read_heads(disk.database.as_ref()?, &excluded, limit)
                 .ok()
         })
         .await
@@ -189,7 +184,7 @@ type Heads = (Vec<Arc<Notification>>, Option<Instant>);
 impl super::StoreInner {
     fn read_heads(
         &self,
-        db: Option<&redb::Database>,
+        db: &redb::Database,
         skip: &HashSet<NotificationId>,
         limit: usize,
     ) -> Result<Heads, StoreError> {
@@ -210,14 +205,9 @@ impl super::StoreInner {
                 true
             })
             .take(limit);
-        let events = match db {
-            Some(db) => {
-                let keys: Vec<_> = selected.map(|item| item.id).collect();
-                drop(state);
-                disk::read_events(db, keys.into_iter())?
-            }
-            None => selected.map(|item| item.memory.clone().unwrap()).collect(),
-        };
+        let keys: Vec<_> = selected.map(|item| item.id).collect();
+        drop(state);
+        let events = disk::read_events(db, keys.into_iter())?;
         Ok((events, wake))
     }
 }

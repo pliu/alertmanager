@@ -25,7 +25,7 @@ pub(super) const INIT_PREFIX: &str = ".state.redb-init-";
 
 #[derive(Debug)]
 pub(super) struct Disk {
-    path: PathBuf,
+    path: Option<PathBuf>,
     pub(super) database: Option<Database>,
     pub(super) needs_reopen: bool,
 }
@@ -33,7 +33,7 @@ pub(super) struct Disk {
 impl Disk {
     pub(super) fn new(path: PathBuf, database: Database) -> Self {
         Self {
-            path,
+            path: Some(path),
             database: Some(database),
             needs_reopen: false,
         }
@@ -44,13 +44,33 @@ impl Disk {
 
         // Keep the file locked until the retry. If reopen fails, the next
         // writer retries recovery without using the poisoned handle.
+        let Some(path) = &self.path else {
+            // No file to reopen. A real backend error is terminal here.
+            return Err(StoreError::Io("in-memory database failed".into()));
+        };
         drop(self.database.take());
-        let database = open_database(&self.path).map_err(open_error)?;
+        let database = open_database(path).map_err(open_error)?;
         let state = load(&database)?;
         self.database = Some(database);
         self.needs_reopen = false;
         Ok(state)
     }
+}
+
+pub(super) fn in_memory() -> Result<(Disk, State), StoreError> {
+    let database = Database::builder()
+        .create_with_backend(redb::backends::InMemoryBackend::new())
+        .map_err(io_error)?;
+    initialize(&database)?;
+    let state = load(&database)?;
+    Ok((
+        Disk {
+            path: None,
+            database: Some(database),
+            needs_reopen: false,
+        },
+        state,
+    ))
 }
 
 pub(super) fn open(data_dir: &Path) -> Result<(Disk, State), StoreError> {
@@ -274,7 +294,7 @@ pub(super) fn load(database: &Database) -> Result<State, StoreError> {
                 "outbox identity inconsistent with sequence or producer cursor",
             ));
         }
-        state.outbox.push(event, false);
+        state.outbox.push(event);
     }
     Ok(state)
 }
@@ -311,17 +331,19 @@ pub(super) fn write_silence(database: &Database, silence: &Silence) -> Result<()
 
 pub(super) fn write<'a>(
     database: &Database,
-    writes: impl IntoIterator<Item = &'a NotificationEntry>,
+    writes: impl ExactSizeIterator<Item = &'a NotificationEntry>,
     pending: &[Notification],
     acknowledged: impl ExactSizeIterator<Item = u64>,
 ) -> Result<(), StoreError> {
     let tx = begin_write(database)?;
-    for record in writes {
-        let json = encode(record)?;
-        tx.open_table(NOTIFICATIONS)
-            .map_err(io_error)?
-            .insert(record.group_key.as_str(), json.as_slice())
-            .map_err(io_error)?;
+    if writes.len() > 0 {
+        let mut table = tx.open_table(NOTIFICATIONS).map_err(io_error)?;
+        for record in writes {
+            let json = encode(record)?;
+            table
+                .insert(record.group_key.as_str(), json.as_slice())
+                .map_err(io_error)?;
+        }
     }
     if !pending.is_empty() || acknowledged.len() > 0 {
         let mut outbox = tx.open_table(OUTBOX).map_err(io_error)?;

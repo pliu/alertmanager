@@ -301,7 +301,7 @@ async fn cancelling_callers_keeps_disk_and_memory_in_sync() {
 
 async fn close_disk(store: &Store) {
     let _guard = store.inner.writer.lock().await;
-    let mut disk = store.inner.disk.as_ref().unwrap().write().unwrap();
+    let mut disk = store.inner.disk.write().unwrap();
     disk.database.take().unwrap().close().unwrap();
 }
 
@@ -310,8 +310,6 @@ pub(crate) async fn pause_disk_writes(store: &Store) -> redb::WriteTransaction {
     store
         .inner
         .disk
-        .as_ref()
-        .unwrap()
         .read()
         .unwrap()
         .database
@@ -392,13 +390,8 @@ fn store_with_sync_fault(data_dir: &Path) -> (Store, Arc<AtomicUsize>) {
             fail_on_sync: fail_on_sync.clone(),
         })
         .unwrap();
-    let store = Store {
-        inner: Arc::new(StoreInner {
-            state: RwLock::new(disk::load(&database).unwrap()),
-            disk: Some(RwLock::new(disk::Disk::new(path, database))),
-            ..StoreInner::default()
-        }),
-    };
+    let state = disk::load(&database).unwrap();
+    let store = Store::new(disk::Disk::new(path, database), state);
     (store, fail_on_sync)
 }
 
@@ -966,8 +959,14 @@ async fn recovery_preserves_backoff_for_the_same_head_only() {
     // up must not transfer the old head's deadline to its successor.
     {
         let _guard = store.inner.writer.lock().await;
-        let mut disk = store.inner.disk.as_ref().unwrap().write().unwrap();
-        disk::write(disk.database.as_ref().unwrap(), &[], &[], [1].into_iter()).unwrap();
+        let mut disk = store.inner.disk.write().unwrap();
+        disk::write(
+            disk.database.as_ref().unwrap(),
+            std::iter::empty(),
+            &[],
+            [1].into_iter(),
+        )
+        .unwrap();
         disk.needs_reopen = true;
     }
     let (events, wake) = store.heads(&Default::default(), 5).await.unwrap();
@@ -981,7 +980,7 @@ async fn failed_reopen_reports_the_original_error_to_every_batch_member() {
     let store = Store::open(dir.path()).unwrap();
     let guard = store.inner.writer.lock().await;
     {
-        let mut disk = store.inner.disk.as_ref().unwrap().write().unwrap();
+        let mut disk = store.inner.disk.write().unwrap();
         let tx = disk.database.as_ref().unwrap().begin_write().unwrap();
         tx.open_table(disk::META)
             .unwrap()

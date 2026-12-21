@@ -100,7 +100,7 @@ impl StoreInner {
 
     fn flush_batch(
         &self,
-        db: Option<&redb::Database>,
+        db: &redb::Database,
         requests: impl Iterator<Item = (Write, Reply)>,
     ) -> Result<(), StoreError> {
         let mut batch = Batch::default();
@@ -173,18 +173,16 @@ impl Batch {
         Ok(())
     }
 
-    fn commit(self, store: &StoreInner, db: Option<&redb::Database>) -> Result<(), StoreError> {
+    fn commit(self, store: &StoreInner, db: &redb::Database) -> Result<(), StoreError> {
         if self.histories.is_empty() && self.acknowledged.is_empty() {
             return Ok(());
         }
-        if let Some(db) = db {
-            disk::write(
-                db,
-                self.histories.values(),
-                &self.events,
-                self.acknowledged.values().copied(),
-            )?;
-        }
+        disk::write(
+            db,
+            self.histories.values(),
+            &self.events,
+            self.acknowledged.values().copied(),
+        )?;
         let mut state = store.state.write().unwrap();
         for key in self.acknowledged.keys() {
             state.outbox.pop(key);
@@ -192,7 +190,7 @@ impl Batch {
         let changed = !self.events.is_empty();
         for event in self.events {
             state.producer.last = event.id.sequence;
-            state.outbox.push(event, db.is_none());
+            state.outbox.push(event);
         }
         state.notifications.extend(
             self.histories

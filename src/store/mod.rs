@@ -156,24 +156,38 @@ pub trait StateStore: SilenceStore + NotificationLog {
     async fn purge(&self, now: DateTime<Utc>) -> Result<usize, StoreError>;
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Store {
     inner: Arc<StoreInner>,
 }
 
+impl Default for Store {
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
 impl Store {
     pub fn in_memory() -> Self {
-        Self::default()
+        let (disk, state) = disk::in_memory().expect("initialize in-memory redb");
+        Self::new(disk, state)
     }
+
     pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
         let (disk, state) = disk::open(data_dir)?;
-        Ok(Self {
+        Ok(Self::new(disk, state))
+    }
+
+    fn new(disk: disk::Disk, state: State) -> Self {
+        Self {
             inner: Arc::new(StoreInner {
                 state: RwLock::new(state),
-                disk: Some(RwLock::new(disk)),
-                ..StoreInner::default()
+                disk: RwLock::new(disk),
+                batch: Default::default(),
+                changed: Default::default(),
+                writer: Default::default(),
             }),
-        })
+        }
     }
 }
 
@@ -362,24 +376,20 @@ impl State {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct StoreInner {
     batch: std::sync::Mutex<batch::Queue>,
     changed: tokio::sync::Notify,
     state: RwLock<State>,
     writer: Arc<Mutex<()>>,
     // Ordinary redb reads and writes share the handle. Only recovery replaces it.
-    disk: Option<RwLock<disk::Disk>>,
+    disk: RwLock<disk::Disk>,
 }
 
 impl StoreInner {
     async fn settle(self: &Arc<Self>) -> Result<(), StoreError> {
         let guard = self.writer.clone().lock_owned().await;
-        if self
-            .disk
-            .as_ref()
-            .is_some_and(|slot| slot.read().unwrap().needs_reopen)
-        {
+        if self.disk.read().unwrap().needs_reopen {
             self.update_locked(guard, |_, db| db.map(|_| ())).await?;
         }
         Ok(())
@@ -387,7 +397,7 @@ impl StoreInner {
 
     async fn update<T: Send + 'static>(
         self: &Arc<Self>,
-        operation: impl FnOnce(&Self, Option<&redb::Database>) -> Result<T, StoreError> + Send + 'static,
+        operation: impl FnOnce(&Self, &redb::Database) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, StoreError> {
         let guard = self.writer.clone().lock_owned().await;
         self.update_locked(guard, move |store, db| operation(store, db?))
@@ -397,18 +407,10 @@ impl StoreInner {
     async fn update_locked<T: Send + 'static>(
         self: &Arc<Self>,
         guard: tokio::sync::OwnedMutexGuard<()>,
-        operation: impl FnOnce(
-            &Self,
-            Result<Option<&redb::Database>, StoreError>,
-        ) -> Result<T, StoreError>
+        operation: impl FnOnce(&Self, Result<&redb::Database, StoreError>) -> Result<T, StoreError>
         + Send
         + 'static,
     ) -> Result<T, StoreError> {
-        if self.disk.is_none() {
-            let _guard = guard;
-            return operation(self, Ok(None));
-        }
-
         // Once scheduled, the blocking work owns the lock through both the
         // disk commit and memory update, even if the caller drops the future.
         let store = self.clone();
@@ -416,7 +418,7 @@ impl StoreInner {
             // Drop the worker's store reference before releasing the writer lock.
             let _guard = guard;
             let store = store;
-            let slot = store.disk.as_ref().unwrap();
+            let slot = &store.disk;
             if slot.read().unwrap().needs_reopen {
                 let mut disk = slot.write().unwrap();
                 let persisted = match disk.recover() {
@@ -429,7 +431,7 @@ impl StoreInner {
             }
             let disk = slot.read().unwrap();
             let database = disk.database.as_ref().expect("recovered database is open");
-            let result = operation(&store, Ok(Some(database)));
+            let result = operation(&store, Ok(database));
             if matches!(&result, Err(StoreError::Io(_))) {
                 drop(disk);
                 slot.write().unwrap().needs_reopen = true;
@@ -441,25 +443,15 @@ impl StoreInner {
         .map_err(|error| StoreError::Io(error.to_string()))?
     }
 
-    fn write_silence(
-        &self,
-        database: Option<&redb::Database>,
-        record: Silence,
-    ) -> Result<(), StoreError> {
-        if let Some(database) = database {
-            disk::write_silence(database, &record)?;
-        }
+    fn write_silence(&self, database: &redb::Database, record: Silence) -> Result<(), StoreError> {
+        disk::write_silence(database, &record)?;
         let mut state = self.state.write().unwrap();
         state.silences.insert(record.id, Arc::new(record));
         state.silence_revision += 1;
         Ok(())
     }
 
-    fn purge(
-        &self,
-        database: Option<&redb::Database>,
-        now: DateTime<Utc>,
-    ) -> Result<usize, StoreError> {
+    fn purge(&self, database: &redb::Database, now: DateTime<Utc>) -> Result<usize, StoreError> {
         let (silences, notifications) = {
             let state = self.state.read().unwrap();
             let silences: Vec<_> = state
@@ -480,9 +472,7 @@ impl StoreInner {
         if count == 0 {
             return Ok(0);
         }
-        if let Some(database) = database {
-            disk::delete(database, &silences, &notifications)?;
-        }
+        disk::delete(database, &silences, &notifications)?;
         let mut state = self.state.write().unwrap();
         state.silence_revision += silences.len() as u64;
         for id in silences {
