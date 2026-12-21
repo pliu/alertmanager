@@ -1,4 +1,6 @@
 import { html, render, useLayoutEffect, useState } from "./vendor/htm-preact.js";
+import { Access } from "./access.js";
+import { useApiResource } from "./api.js";
 import { TeamSelect } from "./components/team-select.js";
 import { Alerts } from "./views/alerts.js";
 import { SilenceForm } from "./views/silence-form.js";
@@ -6,7 +8,19 @@ import { silenceAddress } from "./routes.js";
 import { Silence, Silences } from "./views/silences.js";
 import { Status } from "./views/status.js";
 
+const guest = { user: null, writable: [], admin: false };
+
 function App() {
+  const { data, error } = useApiResource("access");
+  // The proxy returns 401 from the identity endpoint for a guest.
+  // Public views must keep working while login is unavailable.
+  const access = error ? guest : (data ?? guest);
+  return html`<${Access.Provider} value=${access}>
+    <${Workspace} key=${JSON.stringify(access)} user=${access.user} login=${error?.status === 401} />
+  </${Access.Provider}>`;
+}
+
+function Workspace({ user, login }) {
   const [address, setAddress] = useState(() => location.hash);
   useLayoutEffect(() => {
     const readAddress = () => setAddress(location.hash);
@@ -91,6 +105,8 @@ function App() {
           <a href=${"#/alerts" + teamSearch} aria-current=${path === "/alerts" ? "page" : null}>Alerts</a>
           <a href=${"#/silences" + teamSearch} aria-current=${path === "/silences" || path.startsWith("/silences/") ? "page" : null}>Silences</a>
           <a href=${"#/status" + teamSearch} aria-current=${path === "/status" ? "page" : null}>Status</a>
+          ${login && html`<a href=${"./oauth2/start?rd=" + encodeURIComponent(location.pathname + location.hash)}>Sign in</a>`}
+          ${user && html`<a href=${"./oauth2/sign_out?rd=" + encodeURIComponent(location.pathname)}>Sign out (${user})</a>`}
         </nav>
         ${(path === "/alerts" || path === "/status" || path === "/silences") && html`
           <label class="team-picker"><span>Team</span>

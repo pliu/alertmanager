@@ -38,7 +38,7 @@ route:
 | Routing tree, grouping, repeat and resolved notifications | Direct delivery to integrations |
 | Silences, inhibition, mute and active time intervals | Custom templates and an embedded durable broker |
 | Silences and notification log kept across restarts | Clustering and state replication |
-| HTTP API, `amtool` command-line tool, web UI | Authentication and TLS on the server; use a reverse proxy |
+| HTTP API, `amtool`, web UI and team authorization | Embedded identity provider or TLS termination |
 
 Clients that read or write silences or pass filters in matcher form do not work with this version. That includes the original `amtool`, the original UI and Grafana's silence editor. Prometheus only posts alerts, so it works unchanged.
 
@@ -51,6 +51,7 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 | [selector](modules/selector.md) | Compiles and evaluates CEL expressions over labels |
 | [labels](modules/alerts.md) | Canonical labels, fingerprints and CEL label maps |
 | [alerts](modules/alerts.md) | Alert revisions and the in-memory alert store |
+| [auth](../src/auth.rs) | Reads identity from the trusted proxy and resolves access against a configuration snapshot |
 | [team](../src/team.rs) | Team IDs, fallback ownership and team filters |
 | [config](modules/config.md) | Loads general and team files and compiles the routing trees and time intervals |
 | [store](modules/store.md) | Persists silences, notification history and the local outbox |

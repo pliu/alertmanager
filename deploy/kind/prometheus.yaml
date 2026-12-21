@@ -6,6 +6,7 @@ server:
     evaluation_interval: 15s
   alertmanagers:
     - api_version: v2
+      path_prefix: /alertmanager
       static_configs:
         - targets: ["rust-alertmanager.monitoring.svc:9093"]
 

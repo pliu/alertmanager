@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::auth::{Access, Principal};
 use crate::pipeline::App;
 use crate::time::rfc3339_millis;
 
@@ -24,6 +25,7 @@ const MAX_BODY: usize = 10 * 1024 * 1024;
 
 pub fn router(app: Arc<App>) -> Router {
     let v2 = Router::new()
+        .route("/access", get(access))
         .route("/alerts", get(alerts::list).post(alerts::receive))
         .route("/alerts/groups", get(alerts::groups))
         .route("/alerts/dry-run", post(alerts::dry_run))
@@ -69,6 +71,14 @@ async fn read_json_body(request: Request) -> Result<Bytes, ApiError> {
             ApiError::bad_request("could not read request body")
         }
     })
+}
+
+async fn access(
+    State(app): State<Arc<App>>,
+    principal: Principal,
+) -> Result<Json<Access>, ApiError> {
+    let config = app.incoming_config().await;
+    Ok(Json(principal.access(&config)?))
 }
 
 async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {

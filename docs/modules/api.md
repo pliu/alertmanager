@@ -23,6 +23,7 @@ pub fn router(app: Arc<App>) -> axum::Router;
 | `GET /api/v2/silence/{id}` | Get a silence | 200, silence |
 | `DELETE /api/v2/silence/{id}` | End a silence | 200, empty |
 | `GET /api/v2/receivers` | List distinct receiver map keys across group-producing nodes | 200, `[{"name": "..."}]` |
+| `GET /api/v2/access` | Current identity, admin flag and scopes where the user can manage silences | 200, object |
 | `GET /api/v2/teams` | List active team IDs in sorted order, including retained teams | 200, array of strings |
 | `GET /api/v2/routes` | List qualified names of nodes that can deliver groups, including idle nodes | 200, e.g. `["shared/fallback", "payments/checkout"]` |
 | `GET /api/v2/status` | Version, start time and configuration | 200, status |
@@ -32,6 +33,16 @@ The paths and most of the JSON are those of the original API. The differences ar
 - A silence has `selector` (a string) instead of `matchers`.
 - The `filter` query parameter for alerts and groups is a CEL selector. Silences have no `filter`.
 - Silences have no `annotations`, and receivers and routes have no `labels`.
+
+### Permissions
+
+In [proxy mode](server.md#authentication), alert ingestion, dry runs and all data queries are public. Only silence changes and the session endpoint require login under `/api/v2`. `GET /api/v2/access` returns the current user's [permissions](../team-routing.md#team-permissions). For example, the first kind demo account receives the following response.
+
+```json
+{"user":"test1","admin":false,"writable":["payments"]}
+```
+
+The alert list returns each alert once. Group views can include that same alert under several nodes. The UI treats a 401 from `/access` as a guest session and continues loading public data.
 
 ### Receiving alerts
 
@@ -136,10 +147,10 @@ For `/alerts/groups`, receiver filtering checks the group’s node. Each group u
 
 ### Querying firing groups
 
-List current firing groups for the payments team in kind. Omit `team` to include all teams and the fallback. Add `&node=checkout` to select one node.
+List current firing groups for the payments team on a standalone development server. In kind, [view these groups](http://127.0.0.1:8081/alertmanager/#/alerts?team=payments). Omit `team` to include all teams and the fallback. Add `&node=checkout` to select one node.
 
 ```sh
-curl -fsS 'http://127.0.0.1:8081/alertmanager/api/v2/alerts/groups?team=payments' |
+curl -fsS 'http://127.0.0.1:9093/api/v2/alerts/groups?team=payments' |
   jq '.[] | {groupKey, node, firing: (.alerts | length)}'
 ```
 
@@ -161,7 +172,7 @@ Request:
 }
 ```
 
-`team` is required on create and edit. Specify a configured team ID or `shared` for the general fallback. Missing, malformed and unknown owners on creation return HTTP 400. Existing records remain readable and can be ended by ID after their team is removed.
+`team` is required on create and edit. Specify a configured team ID or `shared` for the general fallback. Missing, malformed and unknown owners on creation return HTTP 400. Everyone can view silences after team removal. Only admins can edit or end them. In proxy mode creation uses the authenticated identity and edits preserve the original creator regardless of the submitted `createdBy`.
 
 `startsAt` is optional, and an empty `id` counts as absent. The rules are in [silences](silences.md). An edit keeps the ID. Only `endsAt` and `comment` may change. Resend the original `team`, `selector` and `createdBy`. If supplied, `startsAt` must match. A change to these fields returns HTTP 400. Editing an expired record returns HTTP 409. Include the prior `updatedAt` as `expectedUpdatedAt` to reject concurrent edits with HTTP 409.
 
@@ -182,7 +193,7 @@ A returned silence has the same fields plus `updatedAt` and `"status": {"state":
 
 `uptime` is the start time, as in the original. `original` is the effective configuration with secrets redacted. This combined view cannot be loaded as an input file.
 
-`GET /status?team=payments` limits `config.original` to that team's effective route tree, including the node maps and referenced time intervals. `team=shared` returns the general configuration including the fallback map. The reload report remains global. `config.teams` describes the configuration in use, including any retained, skipped or removed teams. If a later reload failed, `config.rejectedReloadErrors` contains that attempt’s diagnostics. These supersede `config.teams.errors` when displaying current failures and disappear after an accepted reload. An unknown team has no groups and returns HTTP 404 on the status endpoint. These filters do not restrict access to other teams.
+`GET /status?team=payments` limits `config.original` to that team's effective route tree, including the node maps and referenced time intervals. `team=shared` returns the general configuration including the fallback map. The reload report is global. `config.teams` describes the configuration in use, including any retained, skipped or removed teams. If a later reload failed, `config.rejectedReloadErrors` contains that attempt’s diagnostics. These supersede `config.teams.errors` when displaying current failures and disappear after an accepted reload. An unknown team has no groups and returns HTTP 404 on the status endpoint.
 
 ## Interactions
 
@@ -198,7 +209,9 @@ An error response has a JSON string as its body, as in the original, for example
 | Status | Cause |
 |---|---|
 | 400 | Invalid JSON, parameter, selector, alert, silence or silence ID format |
-| 404 | No such silence or path |
+| 401 | Login required |
+| 403 | Insufficient permission or rejected cross-origin write |
+| 404 | Unknown silence, team configuration or path |
 | 409 | The silence has expired or the supplied version is stale |
 | 405 | Wrong method |
 | 413 | Body larger than 10 MiB |
@@ -213,4 +226,4 @@ Silence requests must contain one JSON object. Unknown fields, including `matche
 - Each request uses one `now` and one pipeline, even if a reload happens in between.
 - Filters that fail at runtime for an alert leave that alert out.
 - There are no CORS headers. Together with the required content type, this keeps other websites from changing silences through a user's browser.
-- There is no authentication. Anyone who can reach the port can create silences.
+- Use a trusted authentication proxy to enforce [team permissions](../team-routing.md#team-permissions).

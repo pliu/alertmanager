@@ -2,7 +2,7 @@
 
 This single-instance server accepts Prometheus alerts, routes and groups them, applies silences and inhibition, and publishes immutable notifications to a queue. It includes an embedded web UI and a matching `amtool` CLI.
 
-Routes, inhibition rules, silences and filters use [CEL](https://cel.dev) expressions. Convert matcher-based configurations and use the bundled CLI for silences. The current scope excludes clustering, templates, direct delivery and server-side authentication or TLS. Keep the server on a trusted network or configure an authenticated reverse proxy.
+Routes, inhibition rules, silences and filters use [CEL](https://cel.dev) expressions. Convert matcher-based configurations and use the bundled CLI for silences. The [kind deployment](deploy/kind/README.md) uses Dex and OAuth2 Proxy for login. Rust enforces [team permissions](docs/team-routing.md#team-permissions). The standalone example has no login or restrictions. Keep it on a trusted network.
 
 ## Run locally
 
@@ -121,7 +121,7 @@ amtool silence query --team payments
 amtool alert query --team payments --silenced
 ```
 
-The owner comes from routing, independently of any `team` label on the alert. The server rejects new silences for unknown teams. Removing a team leaves its silences visible until normal retention removes them. Restoring that team ID reactivates any applicable silence still within its time window. Team selection does not enforce access control.
+The owner comes from routing, independently of any `team` label on the alert. The server rejects new silences for unknown teams. Removing a team leaves its silences visible until normal retention removes them. Restoring that team ID reactivates any applicable silence still within its time window. Anyone who can reach the server can view alerts, groups, silences and configuration. With `--auth-proxy`, managing silences requires a signed-in owner or administrator.
 
 ### Switching from a single file
 
@@ -133,7 +133,7 @@ The owner comes from routing, independently of any `team` label on the alert. Th
 ## Operations
 
 - Use `GET /-/ready` for readiness, `GET /metrics` for Prometheus and `POST /-/reload` or `SIGHUP` for configuration reloads. A clean reload returns an empty HTTP 200. A partial reload returns HTTP 200 with a JSON report of applied, retained, skipped and removed teams and errors. Review `config.teams` in `GET /api/v2/status` or the UI. A partial or rejected reload sets `alertmanager_config_last_reload_successful` to 0. HTTP 400 leaves the old pipeline running. Status includes `config.rejectedReloadErrors` alongside the active team report until the next accepted reload. The Status page shows the latest errors above the active configuration. Select **All teams** to see the full list. A reload interrupted by shutdown returns HTTP 503 and leaves the validation metrics unchanged. A failed routing worker during preflight also returns HTTP 503 and marks the reload unsuccessful.
-- Restrict reload access at the reverse proxy. The server accepts command-line POSTs without an Origin header. It rejects foreign browser origins and cross-site fetches with HTTP 403. These checks do not authenticate a client.
+- In proxy mode, HTTP reloads require membership in `admin_groups`. Protect the reload endpoint in standalone mode. The server accepts command-line POSTs without an Origin header. It rejects foreign browser origins and cross-site fetches with HTTP 403. These checks do not authenticate a client.
 - A firing alert older than `group_wait` triggers an immediate first flush, even if it joins a waiting group. Reload preserves the running `group_interval` for unchanged groups. An interrupted flush gets an immediate check. During reload, alert submissions and reads use the validated replacement configuration while the old dispatcher finishes local flushes with up to five seconds of grace. Queue acknowledgement is independent of this handoff. Alerts go directly into the replacement groups. Their timers start after the handoff and time already spent waiting counts toward `group_wait`.
 - Only the end time and comment of an active or pending silence can be edited. Use **Copy to new silence** to change its team, selector, start or creator. The original remains in effect until it ends or you expire it. Edits to expired silences return HTTP 409. The UI and CLI send `expectedUpdatedAt` to detect concurrent edits. API clients can do the same with the last `updatedAt` value.
 - Before upgrading, remove `global.max_groups` and `global.max_reload_buffer_alerts`. Both are rejected as unknown settings. There is no hard limit on live groups. Monitor `alertmanager_dispatcher_aggregation_groups` and process memory, especially if many teams group by all labels.

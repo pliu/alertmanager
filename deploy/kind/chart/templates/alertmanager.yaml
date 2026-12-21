@@ -32,19 +32,68 @@ spec:
           image: {{ .Values.image }}
           args:
             - --config-file=/etc/alertmanager/alertmanager.yml
+            - --auth-proxy
+            - --listen-address=127.0.0.1:9094
             - --data-dir=/data
             - --external-url={{ .Values.externalURL }}
             - --kafka-brokers=kafka.{{ .Release.Namespace }}.svc:9092
-          ports:
-            - {name: http, containerPort: 9093}
-          readinessProbe:
-            httpGet: {path: /-/ready, port: http}
-            periodSeconds: 3
-          livenessProbe:
-            httpGet: {path: /-/healthy, port: http}
           volumeMounts:
             - {name: data, mountPath: /data}
             - {name: config, mountPath: /etc/alertmanager, readOnly: true}
+        - name: oauth2-proxy
+          image: {{ .Values.proxyImage }}
+          securityContext:
+            runAsUser: 10002
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          env:
+            - name: OAUTH2_PROXY_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: {name: dex-client-alertmanager, key: client-secret}
+            - name: OAUTH2_PROXY_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef: {name: alertmanager-login, key: cookie-secret}
+          args:
+            - --http-address=0.0.0.0:9093
+            - --upstream=http://127.0.0.1:9094/
+            - --provider=oidc
+            - --client-id=alertmanager
+            - --proxy-prefix=/alertmanager/oauth2
+            - --redirect-url={{ .Values.externalURL }}oauth2/callback
+            - --oidc-issuer-url={{ trimSuffix "/alertmanager/" .Values.externalURL }}/agenty-idp
+            - --skip-oidc-discovery=true
+            - --login-url={{ trimSuffix "/alertmanager/" .Values.externalURL }}/agenty-idp/auth
+            - --redeem-url=http://dex.dex.svc:5556/agenty-idp/token
+            - --oidc-jwks-url=http://dex.dex.svc:5556/agenty-idp/keys
+            - --scope=openid profile email groups
+            - --code-challenge-method=S256
+            - --insecure-oidc-skip-nonce=false
+            - --email-domain=*
+            - --skip-provider-button=true
+            - --pass-basic-auth=false
+            - --pass-user-headers=true
+            - --skip-auth-strip-headers=true
+            - --cookie-name=_alertmanager
+            - --cookie-path=/alertmanager/
+            - --cookie-secure=false
+            - --cookie-samesite=lax
+            - --cookie-expire=1h
+            - --request-logging=false
+            - --api-route=^/alertmanager/(api/|-/)
+            # Keep the access endpoint authenticated so the UI can check for a session.
+            {{- range $method := list "GET" "HEAD" }}
+            - --skip-auth-route={{ $method }}=^/alertmanager/($|ui/.*$|api/v2/(alerts(/groups)?|silences|silence/[^/]+|receivers|routes|teams|status)$)
+            {{- end }}
+            - --skip-auth-route=POST=^/alertmanager/api/v2/alerts(/dry-run)?$
+            - --skip-auth-route=GET=^/alertmanager/-/(ready|healthy)$
+            - --skip-auth-route=GET=^/metrics$
+          ports:
+            - {name: http, containerPort: 9093}
+          readinessProbe:
+            httpGet: {path: /alertmanager/-/ready, port: http}
+            periodSeconds: 3
+          livenessProbe:
+            httpGet: {path: /alertmanager/-/healthy, port: http}
       volumes:
         - name: config
           configMap:
@@ -80,8 +129,8 @@ spec:
     - matches:
         - path: {type: PathPrefix, value: /alertmanager/}
       filters:
-        - type: URLRewrite
-          urlRewrite:
-            path: {type: ReplacePrefixMatch, replacePrefixMatch: /}
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: [X-Forwarded-Email, X-Forwarded-User, X-Forwarded-Groups, X-Forwarded-Preferred-Username, X-Auth-Request-Redirect]
       backendRefs:
         - {name: rust-alertmanager, port: 9093}

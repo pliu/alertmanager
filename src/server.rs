@@ -1,3 +1,4 @@
+use crate::auth::{Principal, TrustedProxy};
 use crate::pipeline::{App, ReloadError};
 use axum::Router as HttpRouter;
 use axum::extract::State;
@@ -15,10 +16,24 @@ pub fn routes(app: Arc<App>) -> HttpRouter {
         .route("/-/healthy", get(|| async { StatusCode::OK }))
         .route("/-/ready", get(ready))
         .route("/-/reload", post(reload))
-        .route("/metrics", get(scrape))
+        .route("/metrics", get(authorized_scrape))
         .with_state(app.clone())
         .merge(crate::api::router(app))
         .merge(crate::ui::router())
+}
+
+/// Only expose this router on a private listener behind an authenticating proxy.
+pub fn proxy_routes(app: Arc<App>, prefix: &str) -> HttpRouter {
+    let routes = routes(app.clone()).layer(axum::Extension(TrustedProxy));
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        routes
+    } else {
+        HttpRouter::new()
+            .route("/metrics", get(scrape))
+            .with_state(app)
+            .nest_service(prefix, routes)
+    }
 }
 
 async fn ready(State(app): State<Arc<App>>) -> StatusCode {
@@ -31,7 +46,7 @@ async fn ready(State(app): State<Arc<App>>) -> StatusCode {
 
 // Allow non-browser administrative clients. Reject browser submissions
 // from other sites, including form posts that need no CORS preflight.
-fn allowed_reload(headers: &HeaderMap) -> bool {
+pub(crate) fn same_origin(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site")
         && site != "same-origin"
         && site != "none"
@@ -54,8 +69,14 @@ fn allowed_reload(headers: &HeaderMap) -> bool {
     })
 }
 
-async fn reload(State(app): State<Arc<App>>, headers: HeaderMap) -> impl IntoResponse {
-    if !allowed_reload(&headers) {
+async fn reload(State(app): State<Arc<App>>, principal: Principal, headers: HeaderMap) -> Response {
+    let config = app.incoming_config().await;
+    match principal.access(&config) {
+        Ok(access) if access.admin => (),
+        Ok(_) => return StatusCode::FORBIDDEN.into_response(),
+        Err(code) => return code.into_response(),
+    }
+    if !same_origin(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin reload rejected").into_response();
     }
     match app.reload().await {
@@ -83,6 +104,15 @@ async fn reload(State(app): State<Arc<App>>, headers: HeaderMap) -> impl IntoRes
 
 fn single_line(text: &str) -> String {
     text.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+async fn authorized_scrape(state: State<Arc<App>>, principal: Principal) -> Response {
+    let config = state.incoming_config().await;
+    match principal.access(&config) {
+        Ok(access) if access.admin => scrape(state).await,
+        Ok(_) => StatusCode::FORBIDDEN.into_response(),
+        Err(code) => code.into_response(),
+    }
 }
 
 async fn scrape(State(app): State<Arc<App>>) -> Response {

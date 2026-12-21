@@ -41,6 +41,9 @@ struct Flags {
     listen_address: SocketAddr,
     #[arg(long, value_parser = external_url)]
     external_url: Option<Url>,
+    /// Trust OAuth2 Proxy headers on a loopback listener and serve at the external URL path.
+    #[arg(long)]
+    auth_proxy: bool,
     #[arg(long, value_enum, default_value = "info")]
     log_level: LogLevel,
     #[arg(long, value_enum, default_value = "text")]
@@ -130,6 +133,8 @@ fn init_logs(flags: &Flags, writer: impl for<'a> MakeWriter<'a> + Send + Sync + 
 
 #[derive(Debug, thiserror::Error)]
 enum ServerError {
+    #[error("--auth-proxy requires a loopback --listen-address")]
+    ProxyListener,
     #[error("cannot configure process signals: {0}")]
     Signals(io::Error),
     #[error(transparent)]
@@ -214,6 +219,9 @@ async fn run(flags: Flags) -> Result<(), ServerError> {
     };
     tokio::pin!(output);
     let mut signals = signals::Signals::new().map_err(ServerError::Signals)?;
+    if flags.auth_proxy && !flags.listen_address.ip().is_loopback() {
+        return Err(ServerError::ProxyListener);
+    }
     let config = config::load(&flags.config_file)?;
     pipeline::log_config_warnings(&config);
     let store = Arc::new(Store::open(&flags.data_dir)?);
@@ -233,6 +241,7 @@ async fn run(flags: Flags) -> Result<(), ServerError> {
     let external_url = flags
         .external_url
         .unwrap_or_else(|| default_external_url(address.port()));
+    let prefix = external_url.path().to_owned();
     let app = Arc::new(App::new(
         flags.config_file,
         config,
@@ -251,8 +260,13 @@ async fn run(flags: Flags) -> Result<(), ServerError> {
         _listening: listening,
     };
     let shutdown_app = app.clone();
+    let routes = if flags.auth_proxy {
+        server::proxy_routes(app.clone(), &prefix)
+    } else {
+        server::routes(app.clone())
+    };
     let mut http = Box::pin(
-        axum::serve(listener, server::routes(app.clone()))
+        axum::serve(listener, routes)
             .with_graceful_shutdown(async move { shutdown_app.wait_for_shutdown().await })
             .into_future(),
     );

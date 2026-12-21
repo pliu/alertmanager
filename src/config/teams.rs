@@ -4,11 +4,17 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct Team {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_groups: Option<std::collections::BTreeSet<String>>,
+    #[serde(flatten)]
     pub root: Arc<TeamRoot>,
+    #[serde(skip)]
     pub path: PathBuf,
+    #[serde(skip)]
     declaration: Arc<Value>,
+    #[serde(skip)]
     pub(super) version: [u8; 32],
 }
 
@@ -36,7 +42,8 @@ pub(super) fn compile_team(
     yaml: &str,
     base: &Config,
 ) -> Result<(Team, Vec<String>), ConfigError> {
-    let (mut value, check) = parse_team(yaml)?;
+    let (mut value, mut check) = parse_team(yaml)?;
+    let owners = check.groups(&yaml::Node::root(&value), "owner_groups");
     let Some(declaration) = value.get_mut("route") else {
         return Err(ConfigError {
             problems: check.problems,
@@ -46,6 +53,7 @@ pub(super) fn compile_team(
         id,
         path,
         Arc::new(std::mem::take(declaration)),
+        owners,
         Sha256::digest(yaml).into(),
         base,
         check,
@@ -57,6 +65,7 @@ fn bind(
     id: &TeamId,
     path: &Path,
     declaration: Arc<Value>,
+    owner_groups: Option<std::collections::BTreeSet<String>>,
     version: [u8; 32],
     base: &Config,
     mut check: Validation,
@@ -76,6 +85,7 @@ fn bind(
     Ok((
         Team {
             root: root.into_team(id),
+            owner_groups,
             path: path.to_owned(),
             version,
             declaration,
@@ -94,6 +104,7 @@ pub(super) fn rebind(
         id,
         &old.path,
         old.declaration.clone(),
+        old.owner_groups.clone(),
         old.version,
         base,
         Validation {

@@ -35,6 +35,8 @@ pub struct Global {
 
 #[derive(Debug)]
 pub struct Config {
+    pub(crate) admin_groups: Option<BTreeSet<String>>,
+    pub(crate) owner_groups: Option<BTreeSet<String>>,
     pub global: Global,
     pub route: std::sync::Arc<RouteConfig>,
     pub teams: BTreeMap<TeamId, Team>,
@@ -132,6 +134,8 @@ fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> 
     };
     let root = Node::root(value);
     validation.required(&root, "teams_dir");
+    let admin_groups = validation.groups(&root, "admin_groups");
+    let owner_groups = validation.groups(&root, "owner_groups");
     let resolve_timeout = root.get("global").map_or(DEFAULT_RESOLVE, |global| {
         validation.duration(&global, "resolve_timeout", DEFAULT_RESOLVE, false)
     });
@@ -186,6 +190,8 @@ fn compile_general(value: &serde_yaml_ng::Value) -> Result<Config, ConfigError> 
         });
     }
     Ok(Config {
+        owner_groups,
+        admin_groups,
         global: Global {
             resolve_timeout,
             max_notification_bytes,
@@ -214,6 +220,23 @@ struct Validation {
 }
 
 impl Validation {
+    fn groups(&mut self, node: &Node<'_>, key: &str) -> Option<BTreeSet<String>> {
+        let list = node.get(key)?;
+        let mut groups = BTreeSet::new();
+        for item in list.items() {
+            let value = item.string().expect("validated group name");
+            if value.is_empty() || value.trim() != value || value.contains([',', '\n', '\r']) {
+                self.problem(
+                    item.path,
+                    "expected a nonempty group without commas or surrounding whitespace",
+                );
+            } else if !groups.insert(value.to_owned()) {
+                self.problem(item.path, "duplicate group");
+            }
+        }
+        Some(groups)
+    }
+
     fn problem(&mut self, path: impl Into<String>, message: impl Into<String>) {
         self.problems.push(Problem::new(path, message));
     }
@@ -306,13 +329,17 @@ impl Config {
         #[derive(Serialize)]
         struct Document<'a> {
             #[serde(skip_serializing_if = "Option::is_none")]
+            admin_groups: Option<&'a BTreeSet<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            owner_groups: Option<&'a BTreeSet<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             global: Option<&'a Global>,
             #[serde(skip_serializing_if = "Option::is_none")]
             route: Option<&'a RouteConfig>,
             #[serde(skip_serializing_if = "str::is_empty")]
             teams_dir: &'a str,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            teams: BTreeMap<&'a TeamId, &'a TeamRoot>,
+            teams: BTreeMap<&'a TeamId, &'a Team>,
             #[serde(skip_serializing_if = "Option::is_none")]
             inhibit_rules: Option<&'a [InhibitRule]>,
             time_intervals: Vec<&'a TimeInterval>,
@@ -331,15 +358,19 @@ impl Config {
                 }
             });
             Document {
+                admin_groups: None,
+                owner_groups: None,
                 global: None,
                 route: None,
                 teams_dir: "",
-                teams: BTreeMap::from([(id, team.root.as_ref())]),
+                teams: BTreeMap::from([(id, team)]),
                 inhibit_rules: None,
                 time_intervals: intervals.into_values().collect(),
             }
         } else {
             Document {
+                admin_groups: self.admin_groups.as_ref(),
+                owner_groups: self.owner_groups.as_ref(),
                 global: Some(&self.global),
                 route: Some(&self.route),
                 teams_dir: &self.teams_dir,
@@ -347,7 +378,6 @@ impl Config {
                     .teams
                     .iter()
                     .filter(|(id, _)| filter.matches(Some(id)))
-                    .map(|(id, t)| (id, t.root.as_ref()))
                     .collect(),
                 inhibit_rules: Some(&self.inhibit_rules),
                 time_intervals: self.time_intervals.values().collect(),

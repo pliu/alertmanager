@@ -1,3 +1,5 @@
+# OAuth2 Proxy v7.15.6, multi-platform image.
+proxyImage: quay.io/oauth2-proxy/oauth2-proxy@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
 image: localhost:5001/alertmanager-rust:dev
 externalURL: http://127.0.0.1:8081/alertmanager/
 # Apache Kafka 4.1.1 multi-platform index, served by the base Docker Hub mirror.

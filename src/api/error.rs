@@ -21,6 +21,12 @@ impl ApiError {
     }
 }
 
+impl From<StatusCode> for ApiError {
+    fn from(code: StatusCode) -> Self {
+        Self::new(code, code.canonical_reason().unwrap_or("request denied"))
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.0, Json(self.1)).into_response()

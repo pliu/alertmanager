@@ -46,6 +46,7 @@ pub struct SilenceRequest<T> {
     pub selector: String,
     pub starts_at: Option<T>,
     pub ends_at: T,
+    #[serde(default)]
     pub created_by: String,
     pub comment: String,
 }

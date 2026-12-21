@@ -1,6 +1,7 @@
 import { html, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
 import { requestApi, saveSilence } from "../api.js";
 import { calculateEnd, formatDuration, parseDuration } from "../duration.js";
+import { useAccess } from "../access.js";
 import { TeamSelect } from "../components/team-select.js";
 import { apiTime } from "../time.js";
 
@@ -80,9 +81,10 @@ function Field({ id, label, error, hint, children }) {
 }
 
 export function SilenceForm({ silence, initialTeam = "", stale = false, selector: prefill = "", comment: initialComment = "", onSaved }) {
+  const { canSilence, user, admin } = useAccess();
   const [team, setTeam] = useState(silence?.team ?? initialTeam);
   const [selector, setSelector] = useState(silence?.selector ?? prefill);
-  const [createdBy, setCreatedBy] = useState(() => silence?.createdBy ?? rememberedCreator());
+  const [createdBy, setCreatedBy] = useState(() => silence?.createdBy ?? user ?? rememberedCreator());
   const [comment, setComment] = useState(silence?.comment ?? initialComment);
   const [timing, setTiming] = useState(() => initialTiming(silence));
   const [preview, setPreview] = useState({});
@@ -200,13 +202,17 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
       setSaveError({ ...error, field });
       return;
     }
-    rememberCreator(createdBy);
+    if (!user) rememberCreator(createdBy);
     onSaved(data.silenceID);
   }
 
   function fieldError(name) {
     const timingField = name === "start" || name === "duration" || name === "end";
     return ((submitted || timingField) && errors[name]) || (saveError?.field === name ? saveError.message : null);
+  }
+
+  if (!canSilence(team) && !(silence && admin)) {
+    return html`<p role="alert">You cannot manage silences for this team.</p>`;
   }
 
   return html`
@@ -264,7 +270,7 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
           onInput=${event => changeTiming("end", event.currentTarget.value)} />`}
       </${Field}>
       <${Field} id="silence-creator" label="Creator" error=${fieldError("creator")}>
-        ${attributes => html`<input ...${attributes} type="text" required readOnly=${!!silence} value=${createdBy}
+        ${attributes => html`<input ...${attributes} type="text" required readOnly=${!!silence || !!user} value=${createdBy}
           onInput=${event => setCreatedBy(event.currentTarget.value)} />`}
       </${Field}>
       <${Field} id="silence-comment" label="Comment" error=${fieldError("comment")}>

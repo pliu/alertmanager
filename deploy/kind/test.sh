@@ -6,8 +6,17 @@ test "$(kubectl config current-context)" = kind-alertmanager
 address=$(docker port alertmanager-worker 30000/tcp)
 url="http://$address"
 curl -fsS "$url/prometheus/api/v1/alertmanagers" | jq -e '
-    [.data.activeAlertmanagers[].url] == ["http://rust-alertmanager.monitoring.svc:9093/api/v2/alerts"]
+    [.data.activeAlertmanagers[].url] == ["http://rust-alertmanager.monitoring.svc:9093/alertmanager/api/v2/alerts"]
 ' >/dev/null
+# Public views and alert ingestion work without a session. Writes stay protected.
+api="$url/alertmanager/api/v2"
+for path in alerts alerts/groups silences receivers teams routes status; do
+    test "$(curl -sS -o /dev/null -w '%{http_code}' "$api/$path")" = 200
+done
+test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$api/silences")" = 401
+test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$url/alertmanager/-/reload")" = 401
+test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '[]' "$api/alerts")" = 200
+test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '[]' "$api/alerts/dry-run")" = 200
 topic=alertmanager.notifications
 kafka() {
     kubectl -n monitoring exec kafka-0 -- "/opt/kafka/bin/kafka-$1.sh" \
@@ -28,7 +37,7 @@ YAML
 trap 'kubectl -n monitoring delete configmap "$name" --ignore-not-found' EXIT
 echo "Waiting for Prometheus to send $name to Rust Alertmanager"
 for attempt in {1..36}; do
-    if curl -fsS "$url/alertmanager/api/v2/alerts" | jq -e --arg name "$name" \
+    if curl -fsS "$api/alerts" | jq -e --arg name "$name" \
         'any(.[]; .labels.configmap == $name and .labels.alertname == "AlertmanagerKindTest")' >/dev/null; then
         break
     fi

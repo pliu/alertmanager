@@ -39,6 +39,7 @@ The general `route` supplies grouping and timing defaults. Its receiver map appl
 
 ```yaml
 # teams/payments/alertmanager.yml
+owner_groups: [payments-oncall, payments-leads]
 route:
   name: payments
   group_wait: 5s
@@ -102,7 +103,15 @@ For a critical checkout alert the `checkout` group publishes one event containin
 | Route and group IDs | Use `team/<id>/<node>` or `shared/<fallback>`, then append the sorted group labels to form the [group key](modules/dispatch.md#groups). Node position, selectors and receiver maps do not enter the key. |
 | Notification log | Track membership committed to the outbox per group. Changing a receiver map preserves timers and history. Pending snapshots retain their original map. The next group decision uses the new map, even if the next event is a resolution. |
 
-The directory layout supports per-team code review and ownership rules. It assumes trusted configuration authors. Every team can match any alert, and queue subscribers can see notifications across teams. Keep credentials in consumers and check destination permissions there. This design provides no tenant access control.
+The directory layout supports per-team code review and ownership rules. It assumes trusted configuration authors. Every team can match any alert, and queue subscribers can see notifications across teams. Keep credentials in consumers and check destination permissions there. The UI and API expose alerts and configuration to anyone with network access.
+
+## Team permissions
+
+Viewing alerts, groups, silences, dry runs and effective configuration requires no login. The same alert can appear in several teams' groups. Each team manages only its own silences.
+
+In [proxy mode](modules/server.md#authentication), sign in to create, edit or end a silence. Set `owner_groups` alongside `route` in a team file. Membership in any listed group grants permission for that team. Matching is case sensitive. Omitted or empty lists leave writes to admins. Empty names, surrounding whitespace, commas and duplicate entries in a list are rejected.
+
+The general file's `owner_groups` controls only the `shared` fallback. Its optional `admin_groups` grants permission to manage all silences, including those of removed teams, and trigger HTTP reloads. Neither setting grants permission to edit files through the API. An invalid team reload retains its last working permissions with the routing tree. Removing a team leaves its silences visible until expiry and retention cleanup.
 
 ## Reload and recovery
 
@@ -149,4 +158,4 @@ Use the same configuration-aware router constructor in `PipelineResources::build
 - Validate the full configuration tree in CI on every team change. Deploy a complete version of the directory before triggering reload. Keep the last working files available for rollback. Retained declarations are process-local and cannot repair a bad deployment after restart.
 - Moving from a single tree to team mode changes route identities. Active incidents may notify once again. Compare route-test output for representative alerts before switching. Rolling back to a single-file deployment requires restoring the previous binary and files. Avoid reusing a team ID for an unrelated team while old records are retained.
 - Group count and selector work can grow with team count. For example, 10,000 distinct alert label sets matching ten teams can create 100,000 groups when every team groups by all labels. Monitor live groups and process memory during normal traffic and reloads. A single team can exhaust the memory available to all teams.
-- This work does not add per-team quotas, access control, durable alert ingestion, clustering or independent reload endpoints.
+- This work does not add per-team quotas, durable alert ingestion, clustering or independent reload endpoints.

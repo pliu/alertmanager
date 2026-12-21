@@ -4,6 +4,8 @@
 
 The `amtool` command-line tool, to query alerts, manage silences and check configuration files.
 
+The CLI does not perform an interactive Dex login. All queries, `alert add` and offline commands work with the kind setup. Sign in through the UI to manage silences there.
+
 ## Interface
 
 ```text

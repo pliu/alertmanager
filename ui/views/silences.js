@@ -1,4 +1,5 @@
 import { html, useState } from "../vendor/htm-preact.js";
+import { useAccess } from "../access.js";
 import { requestApi, useApiResource } from "../api.js";
 import { SilenceForm } from "./silence-form.js";
 import { newSilenceAddress, silenceAddress } from "../routes.js";
@@ -7,6 +8,7 @@ import { LocalTime } from "../time.js";
 const states = { active: "Active", pending: "Pending", expired: "Expired" };
 
 function SilenceCard({ silence, onEnd, detail = false }) {
+  const { canSilence, admin } = useAccess();
   const { id, selector, comment, createdBy, startsAt, endsAt, status: { state } } = silence;
   const [ending, setEnding] = useState(false);
   const [error, setError] = useState(null);
@@ -38,7 +40,7 @@ function SilenceCard({ silence, onEnd, detail = false }) {
         <dt>End</dt><dd><${LocalTime} value=${endsAt} /></dd>
         ${detail && html`<dt>Silence ID</dt><dd><code>${id}</code></dd>`}
       </dl>
-      <div class="silence-actions">
+      ${(admin || canSilence(silence.team)) && html`<div class="silence-actions">
         ${state === "expired"
           ? html`<a class="button button-small" href=${newSilenceAddress(silence)}>Create again</a>`
           : html`
@@ -47,7 +49,7 @@ function SilenceCard({ silence, onEnd, detail = false }) {
             <button class="button button-small danger" type="button" disabled=${ending}
               onClick=${end}>${ending ? "Ending…" : "End silence"}</button>
           `}
-      </div>
+      </div>`}
       <div role="alert">${error && html`<p class="error">${error.message}</p>`}</div>
     </article>
   `;
@@ -66,6 +68,7 @@ export function Silences({ state, team }) {
 }
 
 function SilenceList({ selected, team }) {
+  const { canSilence } = useAccess();
   const query = new URLSearchParams(Object.keys(states).map(state => [state, state === selected]));
   if (team) query.set("team", team);
   const { data, error, loading, reload } = useApiResource(`silences?${query}`);
@@ -73,7 +76,7 @@ function SilenceList({ selected, team }) {
   return html`
     <div class="page-heading">
       <h1>Silences</h1>
-      <a class="button apply" href=${newSilenceAddress({ team })}>New silence</a>
+      ${canSilence(team) && html`<a class="button apply" href=${newSilenceAddress({ team })}>New silence</a>`}
     </div>
     <nav class="tabs" aria-label="Silence state">
         ${Object.entries(states).map(([state, label]) => html`

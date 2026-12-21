@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::auth::Principal;
 use crate::pipeline::App;
 use crate::silences::{SilenceError, SilenceInput, SilenceState, state};
 use crate::store::Silence;
@@ -52,10 +53,30 @@ impl SilenceRequest<Timestamp> {
 
 pub(super) async fn set(
     State(app): State<Arc<App>>,
+    principal: Principal,
     request: Request,
 ) -> Result<Json<SilenceResult>, ApiError> {
     let body = read_json_body(request).await?;
-    let (input, expected) = SilenceRequest::parse(&body)?;
+    let (mut input, expected) = SilenceRequest::parse(&body)?;
+    let config = app.incoming_config().await;
+    let access = principal.access(&config)?;
+    if let Some(id) = input.id {
+        let existing = app
+            .silences()
+            .get(id)
+            .ok_or_else(|| silence_error(SilenceError::NotFound))?;
+        if !access.owns(&existing.team) {
+            return Err(StatusCode::FORBIDDEN.into());
+        }
+        if access.user.is_some() {
+            input.created_by = existing.created_by.clone();
+        }
+    } else if let Some(user) = &access.user {
+        input.created_by = user.clone();
+    }
+    if !access.owns(&input.team) {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
     let id = app
         .set_silence(input, expected)
         .await
@@ -79,12 +100,20 @@ pub(super) async fn get(
 
 pub(super) async fn expire(
     State(app): State<Arc<App>>,
+    principal: Principal,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<StatusCode, ApiError> {
-    app.silences()
-        .expire(path_id(path)?)
-        .await
-        .map_err(silence_error)?;
+    let id = path_id(path)?;
+    let config = app.incoming_config().await;
+    let access = principal.access(&config)?;
+    let existing = app
+        .silences()
+        .get(id)
+        .ok_or_else(|| silence_error(SilenceError::NotFound))?;
+    if !access.owns(&existing.team) {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    app.silences().expire(id).await.map_err(silence_error)?;
     Ok(StatusCode::OK)
 }
 

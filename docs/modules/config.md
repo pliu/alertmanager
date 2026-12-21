@@ -6,6 +6,8 @@ Validates the general file and team trees and produces an immutable `Config` wit
 
 `config/load.rs` assembles the general file and selects team versions for startup and reload. `config/teams.rs` compiles each team and rebinds retained declarations to new defaults. Shared team identity and ownership types live in `src/team.rs`.
 
+The general file and each team file support [owner groups](../team-routing.md#team-permissions) at the top level. Only the general file accepts `admin_groups`. Group settings are part of the same validated generation as routing.
+
 ## Interface
 
 ```rust

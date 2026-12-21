@@ -1,4 +1,5 @@
 import { html, useLayoutEffect, useState } from "../vendor/htm-preact.js";
+import { useAccess } from "../access.js";
 import { alertsPath, visibleGroups, useApiResource } from "../api.js";
 import { joinConditions, labelCondition, selectorForLabels } from "../selector.js";
 import { newSilenceAddress, silenceAddress } from "../routes.js";
@@ -18,6 +19,7 @@ function Labels({ labels, onLabel }) {
 }
 
 function Alert({ alert, team, onLabel }) {
+  const { canSilence } = useAccess();
   const { state, silencedBy, inhibitedBy, mutedBy } = alert.status;
   const source = alert.generatorURL;
   const stateLabel = state === "suppressed"
@@ -29,7 +31,7 @@ function Alert({ alert, team, onLabel }) {
       <div class="alert-header">
         <h4>${alert.labels.instance || alert.labels.alertname || alert.fingerprint}</h4>
         <span class="state" data-state=${state}>${stateLabel}</span>
-        <a class="button button-small alert-action" href=${newSilenceAddress({ team, selector: selectorForLabels(alert.labels) })}>Silence alert</a>
+        ${canSilence(team) && html`<a class="button button-small alert-action" href=${newSilenceAddress({ team, selector: selectorForLabels(alert.labels) })}>Silence alert</a>`}
       </div>
       <${Labels} labels=${alert.labels} onLabel=${onLabel} />
       ${Object.keys(alert.annotations).length > 0 && html`
@@ -74,6 +76,7 @@ function age(milliseconds) {
 }
 
 function Group({ group, open, onToggle, onLabel, updatedAt }) {
+  const { canSilence } = useAccess();
   const count = group.alerts.length;
   const names = new Set();
   const severities = new Set();
@@ -108,7 +111,7 @@ function Group({ group, open, onToggle, onLabel, updatedAt }) {
               ${suppressed > 0 && ` · ${suppressed} suppressed`}
             </p>
           </div>
-          <a class="button button-small" href=${newSilenceAddress({ team: group.team ?? "shared", selector: selectorForLabels(group.labels) })}>Silence group</a>
+          ${canSilence(group.team ?? "shared") && html`<a class="button button-small" href=${newSilenceAddress({ team: group.team ?? "shared", selector: selectorForLabels(group.labels) })}>Silence group</a>`}
         </div>
         <${Labels} labels=${group.labels} onLabel=${onLabel} />
       </div>
@@ -145,6 +148,7 @@ function NodePicker({ team, node, onChange }) {
 }
 
 export function Alerts({ onApply, ...options }) {
+  const { canSilence } = useAccess();
   const { filter, team, node, silenced, inhibited } = options;
   const [draftFilter, setDraftFilter] = useState(filter);
   const [opened, setOpened] = useState(() => new Set());
@@ -193,7 +197,7 @@ export function Alerts({ onApply, ...options }) {
   return html`
     <div class="page-heading">
       <h1>Alerts</h1>
-      <a class="button apply" href=${newSilenceAddress({ team })}>New silence</a>
+      ${canSilence(team) && html`<a class="button apply" href=${newSilenceAddress({ team })}>New silence</a>`}
     </div>
     ${groups && updatedAt && html`
       <p class="freshness" data-stale=${String(Boolean(stale))} role="status">

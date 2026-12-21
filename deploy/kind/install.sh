@@ -5,6 +5,7 @@ export KUBECONFIG="$PWD/.kind/kubeconfig"
 test "$(kubectl config current-context)" = kind-alertmanager
 address=$(docker port alertmanager-worker 30000/tcp)
 base=.kind/k8s-base
+bash deploy/kind/dex.sh
 repo=localhost:5001/alertmanager-rust
 docker build -t "$repo:dev" .
 docker run --rm --network none --entrypoint /usr/local/bin/amtool \

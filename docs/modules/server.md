@@ -15,6 +15,7 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 | `--data-dir` | `data` | Folder for the store |
 | `--retention` | `120h` | Positive retention for expired silences and minimum retention for notification history. Each history write also covers twice the longer of the group and repeat intervals. |
 | `--listen-address` | `0.0.0.0:9093` | Address and port |
+| `--auth-proxy` | off | Trust the authenticating proxy on a loopback listener and mount the UI and API at the external URL path |
 | `--external-url` | `http://<hostname>:<port>` | Address of this server in notifications |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
 | `--log-format` | `text` | `text` or `json` |
@@ -28,6 +29,14 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 | `GET /-/ready` | 200 after startup, 503 during shutdown |
 | `POST /-/reload` | 200 on success, 400 for configuration errors, 403 for cross-origin browser requests, 503 during shutdown or on routing worker failure |
 | `GET /metrics` | Metrics in Prometheus text format |
+
+### Authentication
+
+The [kind chart](../../deploy/kind/README.md) uses [OAuth2 Proxy](https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview/) for OIDC login against Dex. Only the proxy listens on the pod network. Start Rust with `--auth-proxy --listen-address=127.0.0.1:9094` and set `--external-url` to the public URL, including its path. Preserve that path when forwarding. The proxy must remove client identity headers, supply a single verified `X-Forwarded-Email` and pass group names in `X-Forwarded-Groups` separated by commas. Only use group names without commas. Trust every process that can reach this loopback socket. Terminate TLS and use secure cookies outside local development.
+
+The server applies [team permissions](../team-routing.md#team-permissions) when creating, editing or ending silences. Alerts, groups, silences and configuration are publicly readable. Ingestion and routing dry runs also require no login. Protect ingestion with network controls if clients are untrusted. Health probes remain open. For a non-root mount, the unprefixed `/metrics` is for internal scrapers. The prefixed metrics and HTTP reload endpoints require admin rights. SIGHUP remains a local operation.
+
+Without `--auth-proxy`, forwarded identities are ignored. Standalone development with no configured group lists permits unrestricted access. Declaring any group list, including an empty one, disables unrestricted access to protected operations. Public queries continue to work. Silence changes and HTTP reload require a configured proxy.
 
 ```rust
 pub struct App {
@@ -82,7 +91,7 @@ Reload takes the generation lock exclusively for staging and activation. This ke
 
 A clean reload returns an empty HTTP 200. A partial reload returns HTTP 200 with the activated [team report](../team-routing.md#reload-and-recovery). Only a fully clean load sets the success gauge and advances the success timestamp. `ReloadError::Invalid` returns HTTP 400 and keeps the old pipeline. `ReloadError::Routing` returns HTTP 503, keeps the old pipeline and marks the reload unsuccessful. `ReloadError::ShuttingDown` returns HTTP 503. Shutdown leaves both validation gauges and the previous rejection report unchanged.
 
-A reload is started by `SIGHUP` or `POST /-/reload`. Reloads run one at a time. Command-line requests need no body or Origin. Browser requests must have a matching Origin authority when supplied, and fetch metadata must indicate same-origin or direct navigation. Restrict access at a trusted proxy.
+A reload is started by `SIGHUP` or `POST /-/reload`. Reloads run one at a time. Command-line requests need no body or Origin. Browser requests must have a matching Origin authority when supplied, and fetch metadata must indicate same-origin or direct navigation. In proxy mode the API also requires an administrator.
 
 ```mermaid
 sequenceDiagram

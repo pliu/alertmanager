@@ -20,9 +20,12 @@ pub(super) enum Shape {
 use Shape::*;
 
 const ROUTING: (&str, Shape) = ("route", Route);
-pub(super) const TEAM: Shape = Map(&[ROUTING]);
+const OWNERS: (&str, Shape) = ("owner_groups", List(&Text));
+pub(super) const TEAM: Shape = Map(&[OWNERS, ROUTING]);
 pub(super) const GENERAL: Shape = Map(&[
     ("teams_dir", Text),
+    ("admin_groups", List(&Text)),
+    OWNERS,
     (
         "global",
         Map(&[

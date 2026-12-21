@@ -32,6 +32,7 @@ export function useApiResource(path, { clearOnNotFound = false } = {}) {
 }
 
 async function responseError(response) {
+  if (response.status === 401) return { status: 401, message: "Sign in to continue." };
   const body = await response.json().catch(() => null);
   const message = typeof body === "string" ? body : `Server returned HTTP ${response.status}.`;
   return { status: response.status, message };
@@ -78,7 +79,7 @@ export function watchApiResource(path, setResult, clearOnNotFound = false) {
   }
 
   function reportError(error) {
-    if (clearOnNotFound && error.status === 404) {
+    if (error.status === 401 || error.status === 403 || (clearOnNotFound && error.status === 404)) {
       setResult({ data: null, error, loading: false });
       return;
     }
