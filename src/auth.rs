@@ -3,7 +3,11 @@
 use crate::{config::Config, team::Scope};
 use axum::{
     extract::FromRequestParts,
-    http::{Method, StatusCode, request::Parts},
+    http::{
+        HeaderMap, Method, StatusCode,
+        header::{HOST, ORIGIN},
+        request::Parts,
+    },
 };
 use std::collections::BTreeSet;
 
@@ -24,9 +28,7 @@ impl<S: Sync> FromRequestParts<S> for Principal {
             return Ok(Self::default());
         }
         let headers = &parts.headers;
-        if !matches!(parts.method, Method::GET | Method::HEAD)
-            && !crate::server::same_origin(headers)
-        {
+        if !matches!(parts.method, Method::GET | Method::HEAD) && !same_origin(headers) {
             return Err(StatusCode::FORBIDDEN);
         }
         let mut names = headers.get_all("x-forwarded-email").iter();
@@ -93,4 +95,29 @@ impl Access {
     pub fn owns(&self, team: &Scope) -> bool {
         self.admin || self.writable.contains(team)
     }
+}
+
+// Allow non-browser clients. Reject browser submissions
+// from other sites, including form posts that need no CORS preflight.
+fn same_origin(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site")
+        && site != "same-origin"
+        && site != "none"
+    {
+        return false;
+    }
+    let Some(origin) = headers.get(ORIGIN) else {
+        return true;
+    };
+    let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    ["http://", "https://"].iter().any(|scheme| {
+        origin
+            .strip_prefix(scheme)
+            .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+    })
 }

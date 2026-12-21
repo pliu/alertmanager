@@ -67,10 +67,10 @@ The project is one Cargo package (edition 2024) with a library and two binaries.
 | [api](modules/api.md) | HTTP API |
 | [ui](modules/ui.md) | Web UI, static files in `ui/` embedded in the server binary |
 | [cli](modules/cli.md) | The `amtool` binary, `src/bin/amtool/main.rs` |
-| [server](modules/server.md) | HTTP endpoints for readiness, reload and metrics |
+| [server](modules/server.md) | HTTP endpoints for readiness and metrics |
 | [metrics](modules/server.md#metrics) | Prometheus registry, publication counters and snapshot encoding |
 | [selector_diagnostics](../src/selector_diagnostics.rs) | Counts and rate-limits reports of CEL evaluation errors |
-| [alertmanager](../src/bin/alertmanager.rs) | Server startup, signals and shutdown |
+| [alertmanager](../src/bin/alertmanager.rs) | Server startup, configuration monitoring, signals and shutdown |
 
 ### Main dependencies
 

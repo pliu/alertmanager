@@ -153,9 +153,16 @@ async function check(page, base, root) {
   await fs.mkdir(path.join(root, "teams/broken"));
   await fs.mkdir(path.join(root, "teams/stray.bak"));
   await fs.appendFile(path.join(root, "teams/platform/alertmanager.yml"), "\n# updated platform routes\n");
-  const reload = await page.request.post(base + "/-/reload");
-  assert.equal(reload.status(), 200);
-  const report = await reload.json();
+  async function waitForConfig(matches) {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const { config } = await (await page.request.get(base + "/api/v2/status")).json();
+      if (matches(config)) return config;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error("Timed out waiting for automatic reload");
+  }
+  const { teams: report } = await waitForConfig(c => c.teams.skipped.includes("broken"));
   assert.deepEqual(report.applied, ["platform"]);
   assert.deepEqual(report.retained, ["payments"]);
   assert.deepEqual(report.skipped, ["broken"]);
@@ -183,7 +190,7 @@ async function check(page, base, root) {
   assert.equal(await owners.filter({ hasText: "Team payments" }).count(), 2);
   // A failed retry has different diagnostics from the last applied partial reload.
   await fs.rmdir(path.join(root, "teams/stray.bak"));
-  assert.equal((await page.request.post(base + "/-/reload")).status(), 400);
+  await waitForConfig(c => c.rejectedReloadErrors?.length);
   await page.goto(base + "/#/status");
   const rejected = page.getByRole("heading", { name: "Reload rejected" });
   await rejected.waitFor();
@@ -194,7 +201,7 @@ async function check(page, base, root) {
   await rejected.waitFor();
   await fs.rmdir(path.join(root, "teams/broken"));
   await fs.rename(path.join(root, "teams/payments"), path.join(root, "removed-payments"));
-  assert.equal((await page.request.post(base + "/-/reload")).status(), 200);
+  await waitForConfig(c => c.teams.removed.includes("payments"));
   await page.goto(base + "/#/status");
   await page.getByText(/Removed teams .*payments/).waitFor();
   assert.equal(await rejected.count(), 0);

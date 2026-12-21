@@ -517,8 +517,10 @@ time_intervals:
 
     clock.0.store(10, Ordering::Relaxed);
     fs::write(&config_file, "route: {name: fallback, receivers: {}}").unwrap();
-    let reload = request(&router, Method::POST, "/-/reload", "").await;
-    assert_eq!(reload.status(), StatusCode::BAD_REQUEST);
+    assert!(matches!(
+        app.reload().await,
+        Err(super::ReloadError::Invalid(_))
+    ));
     let failed_reload = Scrape::get(&router).await;
     let timestamp = "config_last_reload_success_timestamp_seconds";
     let success = "config_last_reload_successful";
@@ -543,7 +545,7 @@ time_intervals:
     }
 
     fs::write(&config_file, yaml).unwrap();
-    empty_ok(request(&router, Method::POST, "/-/reload", "").await).await;
+    app.reload().await.unwrap();
     let successful_reload = Scrape::get(&router).await;
     assert_eq!(
         failed_reload.samples["config_reload_preflight_duration_seconds_count"],
@@ -565,8 +567,10 @@ time_intervals:
     );
 
     app.shutdown().await;
-    let response = request(&router, Method::POST, "/-/reload", "").await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(matches!(
+        app.reload().await,
+        Err(super::ReloadError::ShuttingDown)
+    ));
     assert!(app.config_status().await.1.is_none());
     let stopped = Scrape::get(&router).await;
     for key in [success, timestamp] {

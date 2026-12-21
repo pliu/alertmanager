@@ -17,8 +17,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::Client;
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -310,7 +309,6 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
     let mut server = TestApp::start().await;
     let http = HttpServer::start(server::routes(server.app.clone())).await;
     let client = Client::builder().no_proxy().build().unwrap();
-    let reload = format!("{}/-/reload", http.url);
     server
         .app
         .ingest(vec![firing_alert("DatabaseDown")])
@@ -319,26 +317,7 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
     assert_eq!(server.deliver().await["status"], "firing");
 
     let original = server.app.active_pipeline().await;
-    for header in [
-        ("sec-fetch-site", "cross-site"),
-        ("origin", "https://elsewhere.example"),
-    ] {
-        assert_eq!(
-            client
-                .post(&reload)
-                .header(header.0, header.1)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::FORBIDDEN
-        );
-    }
-    assert!(Arc::ptr_eq(&original, &server.app.active_pipeline().await));
-    assert_eq!(
-        client.post(&reload).send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    server.app.reload().await.unwrap();
     let reloaded = server.app.active_pipeline().await;
     assert!(!Arc::ptr_eq(&original, &reloaded));
     assert_eq!(reloaded.groups().len(), 1);
@@ -361,10 +340,8 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
     )
     .unwrap();
     let error = config::load(&server.config_file).unwrap_err();
-    let response = client.post(&reload).send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = response.text().await.unwrap();
-    assert_eq!(body.lines().count(), error.problems.len());
+    let body = server.app.reload().await.unwrap_err().to_string();
+    assert_eq!(body, error.to_string());
     assert!(body.contains("route.routes: put routing branches"));
     assert!(body.contains("route.group_interval"));
     assert!(body.contains("invalid regular expression"));
@@ -386,10 +363,6 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        client.post(&reload).send().await.unwrap().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
 }
 
 #[tokio::test]
@@ -408,17 +381,7 @@ async fn server_and_cli_omit_unknown_config_values_from_diagnostics() {
     assert!(!diagnostic.contains("private-token"));
     let original = server.app.active_pipeline().await;
 
-    let http = HttpServer::start(server::routes(server.app.clone())).await;
-    let response = Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{}/-/reload", http.url))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = response.text().await.unwrap();
+    let body = server.app.reload().await.unwrap_err().to_string();
     assert_eq!(body.lines().count(), 1);
     assert!(body.contains("alertmanager.yml:receivers: "), "{body}");
     assert!(!body.contains("private-token"));
@@ -562,7 +525,7 @@ async fn ingestion_during_drain_merges_into_replacement_groups() {
 }
 
 #[tokio::test]
-async fn disconnected_reload_finishes_after_old_flush() {
+async fn cancelled_reload_waiter_does_not_interrupt_handoff() {
     let gate = Arc::new(Notify::new());
     let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
     let http = HttpServer::start(server::routes(server.app.clone())).await;
@@ -574,13 +537,8 @@ async fn disconnected_reload_finishes_after_old_flush() {
         .unwrap();
     assert_eq!(server.deliver().await["status"], "firing");
 
-    let mut connection = TcpStream::connect(http.url.strip_prefix("http://").unwrap())
-        .await
-        .unwrap();
-    connection
-        .write_all(b"POST /-/reload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
-        .await
-        .unwrap();
+    let app = server.app.clone();
+    let waiter = tokio::spawn(async move { app.reload().await });
     timeout(TEST_TIMEOUT, async {
         while !original.is_draining() {
             sleep(Duration::from_millis(1)).await;
@@ -589,7 +547,7 @@ async fn disconnected_reload_finishes_after_old_flush() {
     .await
     .expect("reload did not start");
 
-    drop(connection);
+    waiter.abort();
     let client = Client::builder().no_proxy().build().unwrap();
     for path in ["/api/v2/status", "/api/v2/alerts/groups", "/metrics"] {
         let response = timeout(

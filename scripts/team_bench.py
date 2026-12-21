@@ -8,7 +8,7 @@ import json
 import sys
 from pathlib import Path
 from statistics import median
-from time import monotonic
+from time import monotonic, sleep
 
 from alertmanager_check import (
     ALERTS, TIMEOUT, collect, quiet, request, resident_mib, server, timestamp,
@@ -18,15 +18,17 @@ from alertmanager_check import (
 def sample_reload(conn, path, pid):
     config = json.loads(path.read_text(encoding="utf-8"))
     config.setdefault("global", {})["resolve_timeout"] = "7m"
-    path.write_text(json.dumps(config), encoding="utf-8")
     before = resident_mib(pid)
     start = monotonic()
-    if request(conn, "POST", "/-/reload"):
-        raise RuntimeError("expected clean reload")
-    elapsed = monotonic() - start
-    status = json.loads(request(conn, "GET", "/api/v2/status"))
-    if "resolve_timeout: 7m" not in status["config"]["original"]:
+    path.write_text(json.dumps(config), encoding="utf-8")
+    while monotonic() - start < TIMEOUT:
+        status = json.loads(request(conn, "GET", "/api/v2/status"))
+        if "resolve_timeout: 7m" in status["config"]["original"]:
+            break
+        sleep(0.02)
+    else:
         raise RuntimeError("replacement was not activated")
+    elapsed = monotonic() - start
     return before, resident_mib(pid), round(elapsed * 1000, 2)
 
 

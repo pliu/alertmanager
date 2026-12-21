@@ -92,7 +92,7 @@ impl Site {
 }
 
 #[tokio::test]
-async fn anonymous_reads_include_every_matching_team_but_reload_requires_admin() {
+async fn anonymous_reads_include_every_matching_team_and_owners_can_check_access() {
     let site = Site::new();
     let alerts = json!([{"labels":{"alertname":"Both"}}]);
     site.ask(None, "POST", "/api/v2/alerts", alerts.clone(), 200)
@@ -128,9 +128,7 @@ async fn anonymous_reads_include_every_matching_team_but_reload_requires_admin()
         site.access("admins").await["writable"],
         json!(["shared", "ops", "web"])
     );
-    for (who, code) in [(None, 401), (Some("operators"), 403), (Some("admins"), 200)] {
-        site.ask(who, "POST", "/-/reload", Value::Null, code).await;
-    }
+    site.ask(None, "POST", "/-/reload", Value::Null, 404).await;
 }
 
 #[tokio::test]

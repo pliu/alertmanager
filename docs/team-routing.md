@@ -111,7 +111,7 @@ Viewing alerts, groups, silences, dry runs and effective configuration requires 
 
 In [proxy mode](modules/server.md#authentication), sign in to create, edit or end a silence. Set `owner_groups` alongside `route` in a team file. Membership in any listed group grants permission for that team. Matching is case sensitive. Omitted or empty lists leave writes to admins. Empty names, surrounding whitespace, commas and duplicate entries in a list are rejected.
 
-The general file's `owner_groups` controls only the `shared` fallback. Its optional `admin_groups` grants permission to manage all silences, including those of removed teams, and trigger HTTP reloads. Neither setting grants permission to edit files through the API. An invalid team reload retains its last working permissions with the routing tree. Removing a team leaves its silences visible until expiry and retention cleanup.
+The general file's `owner_groups` controls only the `shared` fallback. Its optional `admin_groups` grants permission to manage all silences, including those of removed teams, and to read the protected metrics endpoint. Neither setting grants permission to edit files through the API. An invalid team reload retains its last working permissions with the routing tree. Removing a team leaves its silences visible until expiry and retention cleanup.
 
 ## Reload and recovery
 
@@ -130,14 +130,14 @@ The general file's `owner_groups` controls only the `shared` fallback. Its optio
 
 Cache the last activated **declarations** in memory alongside compiled teams. Preserve which fields were omitted so a retained team can inherit new general defaults. Rebind its interval references against the candidate general configuration. If an old interval is now undefined, reject the combined candidate.
 
-Use this sequence for `SIGHUP` and `POST /-/reload`.
+The [file watcher](modules/server.md#reload) starts this sequence after a stable change.
 
 1. Discover files, compile the general settings, validate team candidates outside the ingestion lock. Collect errors with source paths such as `teams/payments/alertmanager.yml:route.routes[0].receivers.slack`. Redact values using existing rules.
 2. Assemble the selected versions. Compare selected source paths and YAML contents. Restoring a retained team to its previous YAML counts as recovery, even while another team remains invalid. Reject an unchanged partial configuration without draining when no team recovered or left the skipped list. Otherwise stage firing alerts and pending resolutions under the selected configuration. Only a successful preflight can start the staged handoff.
 3. Let the existing dispatcher drain. Ingestion and HTTP views use the staged configuration. Reconcile inherited revisions and preserve pending membership and deadlines by stable group key. An ended member still belongs to a surviving branch even when a change to an earlier sibling’s `continue` would stop a fresh match. Activate once and update the last working team versions only on success. Preserve the shutdown guard.
 4. Re-evaluate firing alerts on team additions and removals. A newly matching team can receive an immediate firing if the alert is already older than its wait. Unchanged teams retain cadence and deduplication. If no teams still match, fallback becomes eligible. Existing recipients can continue to believe an incident is firing after a route is removed. Plan route removals accordingly.
 
-Keep the current empty HTTP 200 for a clean reload. For a partial reload return HTTP 200 with a JSON summary containing `applied`, `retained`, `skipped`, `removed` and sanitized `errors`. An invalid configuration returns HTTP 400. Shutdown interrupts a reload with HTTP 503 and preserves the previous validation metrics. Status keeps the active report in `config.teams` and exposes the latest rejection in `config.rejectedReloadErrors` until the next accepted reload. If all edits failed and nothing changed, report HTTP 400 and keep serving the previous generation. Log the same outcomes for signals. Mark `alertmanager_config_last_reload_successful` as 1 only for a clean load and advance the last fully successful timestamp only then. Show per-team load status separately so operators know which edits are live.
+`GET /api/v2/status` keeps the active report in `config.teams` with `applied`, `retained`, `skipped`, `removed` and sanitized `errors`. It exposes the latest rejection in `config.rejectedReloadErrors` until the next accepted reload. Only a clean load sets `alertmanager_config_last_reload_successful` to 1 and advances the last fully successful timestamp. Shutdown preserves the previous validation metrics.
 
 ## Implementation boundaries
 
@@ -155,7 +155,7 @@ Use the same configuration-aware router constructor in `PipelineResources::build
 
 ## Rollout and limitations
 
-- Validate the full configuration tree in CI on every team change. Deploy a complete version of the directory before triggering reload. Keep the last working files available for rollback. Retained declarations are process-local and cannot repair a bad deployment after restart.
+- Validate the full configuration tree in CI on every team change. Publish a complete version of the directory atomically when possible. Keep the last working files available for rollback. Retained declarations are process-local and cannot repair a bad deployment after restart.
 - Moving from a single tree to team mode changes route identities. Active incidents may notify once again. Compare route-test output for representative alerts before switching. Rolling back to a single-file deployment requires restoring the previous binary and files. Avoid reusing a team ID for an unrelated team while old records are retained.
 - Group count and selector work can grow with team count. For example, 10,000 distinct alert label sets matching ten teams can create 100,000 groups when every team groups by all labels. Monitor live groups and process memory during normal traffic and reloads. A single team can exhaust the memory available to all teams.
 - This work does not add per-team quotas, durable alert ingestion, clustering or independent reload endpoints.

@@ -28,6 +28,7 @@ pub struct Delivery {
 }
 
 pub struct Harness {
+    log_offset: std::cell::Cell<usize>,
     child: Option<ServerProcess>,
     files: TempDir,
     client: Client,
@@ -41,6 +42,7 @@ impl Harness {
         let client = Client::builder().no_proxy().timeout(LIMIT).build().unwrap();
         let (_, deliveries) = mpsc::unbounded_channel();
         Self {
+            log_offset: Default::default(),
             child: None,
             files,
             client,
@@ -96,6 +98,7 @@ route:
             .open(&log_path)
             .unwrap();
         let log_offset = log.metadata().unwrap().len() as usize;
+        self.log_offset.set(log_offset);
         let mut child = Command::new(env!("CARGO_BIN_EXE_alertmanager"))
             .arg("--config-file")
             .arg(self.files.path().join("alertmanager.yml"))
@@ -162,6 +165,56 @@ route:
 
     pub fn delete(&self, path: &str) -> RequestBuilder {
         self.client.delete(format!("{}{path}", self.server_url))
+    }
+
+    // Status can already expose staged groups while the old generation drains.
+    // Wait for the activation log before asserting post-reload behavior.
+    pub async fn wait_for_reload(&self) -> Value {
+        let path = self.files.path().join("server.log");
+        timeout(LIMIT, async {
+            loop {
+                let log = fs::read(&path).unwrap();
+                for line in log[self.log_offset.get()..].split_inclusive(|b| *b == b'\n') {
+                    if !line.ends_with(b"\n") {
+                        break;
+                    }
+                    self.log_offset.set(self.log_offset.get() + line.len());
+                    let entry: Value = serde_json::from_slice(line).unwrap();
+                    if matches!(
+                        entry["fields"]["message"].as_str(),
+                        Some("configuration reloaded" | "configuration partially reloaded")
+                    ) {
+                        return expect_status(self.get("/api/v2/status"), StatusCode::OK)
+                            .await
+                            .json::<Value>()
+                            .await
+                            .unwrap()["config"]["teams"]
+                            .clone();
+                    }
+                }
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("configuration was not activated")
+    }
+
+    pub async fn wait_for_rejection(&self) -> Value {
+        timeout(LIMIT, async {
+            loop {
+                let status = expect_status(self.get("/api/v2/status"), StatusCode::OK)
+                    .await
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                if let Some(errors) = status["config"].get("rejectedReloadErrors") {
+                    return errors.clone();
+                }
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("configuration was not rejected")
     }
 
     pub async fn ingest(&self, alerts: &[Value]) {

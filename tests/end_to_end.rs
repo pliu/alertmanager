@@ -86,7 +86,7 @@ fn resolved(mut alert: Value, end: DateTime<Utc>) -> Value {
 async fn notification_budget_limits_details_but_preserves_live_groups_and_resolutions() {
     let mut server = start().await;
     server.configure(PRIMARY, NO_REPEAT, "global: {max_notification_bytes: 1200}");
-    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.wait_for_reload().await;
     let mut large = alert("large");
     large["annotations"] = json!({"summary": "東京".repeat(500)});
     let members = [large, alert("small")];
@@ -102,7 +102,7 @@ async fn notification_budget_limits_details_but_preserves_live_groups_and_resolu
     assert_eq!(live[0]["alerts"].as_array().unwrap().len(), 2);
 
     server.configure(PRIMARY, NO_REPEAT, "global: {max_notification_bytes: 8000}");
-    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.wait_for_reload().await;
     let end = Utc::now();
     server.ingest(&members.map(|a| resolved(a, end))).await;
     let resolved = expect_delivery(&mut server, PRIMARY, "resolved", &["large", "small"]).await;
@@ -196,7 +196,7 @@ async fn removing_and_restoring_a_team_preserves_silences_across_all_its_nodes()
         "route: {name: root, routes: [{name: main, selector: 'false'}]}",
     );
     server.remove_team("test");
-    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.wait_for_reload().await;
     let retained = get_json(&server, "/api/v2/silences?team=test").await;
     assert_eq!(retained[0]["id"], id);
     let metrics = expect_status(server.get("/metrics"), StatusCode::OK)
@@ -223,7 +223,7 @@ async fn removing_and_restoring_a_team_preserves_silences_across_all_its_nodes()
     - {name: second, selector: 'true'}
 "#,
     );
-    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.wait_for_reload().await;
     let groups = get_json(&server, "/api/v2/alerts/groups?team=test").await;
     let groups = groups.as_array().unwrap();
     assert_eq!(groups.len(), 2);
@@ -421,13 +421,13 @@ async fn selector_edits_preserve_history_but_renaming_a_node_starts_a_new_group(
         "test",
         "route: {name: root, routes: [{name: main, selector: 'has(labels.instance)', receivers: {slack: shared/primary}}]}",
     );
-    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.wait_for_reload().await;
     server.expect_quiet().await;
     server.write_team(
         "test",
         "route: {name: root, routes: [{name: renamed, selector: 'true', receivers: {slack: shared/primary}}]}",
     );
-    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.wait_for_reload().await;
     let groups = expect_status(
         server.get("/api/v2/alerts/groups?node=renamed"),
         StatusCode::OK,
@@ -494,16 +494,12 @@ async fn receiver_edits_apply_only_to_future_publications() {
     expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
 
     server.configure(REPLACEMENT, NO_REPEAT, "");
-    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.wait_for_reload().await;
     server.expect_quiet().await;
 
     // A rejected change must leave the last accepted destination and members intact.
     server.write_config("teams_dir: teams\nroute: {name: fallback, receivers: {slack: []}}\n");
-    let error = expect_status(server.post("/-/reload"), StatusCode::BAD_REQUEST)
-        .await
-        .text()
-        .await
-        .unwrap();
+    let error = server.wait_for_rejection().await.to_string();
     assert!(
         error.contains("route.receivers.slack") && error.contains("expected a string"),
         "{error}"
@@ -514,7 +510,7 @@ async fn receiver_edits_apply_only_to_future_publications() {
 
     // Changing destinations again must preserve the group's known firing set.
     server.configure("final", NO_REPEAT, "");
-    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.wait_for_reload().await;
     let end = Utc::now();
     server
         .ingest(&[
@@ -774,11 +770,7 @@ async fn reload_publishes_only_usable_edits_and_reports_active_versions() {
     server.write_team("new", "{}");
     server.write_team("ops", &local("new"));
     server.write_team("extra", &local("active"));
-    let report = expect_status(server.post("/-/reload"), StatusCode::OK)
-        .await
-        .json::<Value>()
-        .await
-        .unwrap();
+    let report = server.wait_for_reload().await;
     assert_eq!(report["applied"], json!(["extra", "ops"]));
     assert_eq!(report["retained"], json!(["payments"]));
     assert_eq!(report["skipped"], json!(["new"]));
@@ -789,7 +781,8 @@ async fn reload_publishes_only_usable_edits_and_reports_active_versions() {
     assert!(yaml.contains("slack: new") && yaml.contains("slack: old"));
     assert!(!partial.to_string().contains("broken-secret"));
     assert_eq!(metrics().await, (0.0, timestamp));
-    expect_status(server.post("/-/reload"), StatusCode::BAD_REQUEST).await;
+    server.write_team("payments", "route: [another-secret");
+    server.wait_for_rejection().await;
     let rejected = status().await;
     assert_eq!(rejected["teams"], partial["teams"]);
     assert_eq!(rejected["original"], partial["original"]);
@@ -798,8 +791,7 @@ async fn reload_publishes_only_usable_edits_and_reports_active_versions() {
     server.write_team("payments", &local("fixed"));
     server.write_team("new", &local("ready"));
     server.remove_team("extra");
-    let clean = expect_status(server.post("/-/reload"), StatusCode::OK).await;
-    assert!(clean.bytes().await.unwrap().is_empty());
+    assert_eq!(server.wait_for_reload().await["errors"], json!([]));
     assert!(status().await.get("rejectedReloadErrors").is_none());
     assert_eq!(status().await["teams"]["removed"], json!(["extra"]));
     assert_eq!(metrics().await.0, 1.0);
@@ -814,7 +806,7 @@ async fn adding_and_removing_a_team_keeps_sibling_history() {
         "new",
         "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: shared/primary}}]}",
     );
-    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.wait_for_reload().await;
     let added = expect_delivery(&mut server, PRIMARY, "firing", &["first"]).await;
     assert!(
         added.body["groupKey"]
@@ -824,7 +816,7 @@ async fn adding_and_removing_a_team_keeps_sibling_history() {
     );
     server.expect_quiet().await;
     server.remove_team("new");
-    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.wait_for_reload().await;
     server.ingest(&[alert("second")]).await;
     let next = expect_delivery(&mut server, PRIMARY, "firing", &["first", "second"]).await;
     assert!(
@@ -905,11 +897,7 @@ async fn example_team_routing_lifecycle() {
     server.write_team("payments", "route: [");
     let edited = platform.replace("#incidents", "new-log");
     server.write_team("platform", &edited);
-    let partial = expect_status(server.post("/-/reload"), StatusCode::OK)
-        .await
-        .json::<Value>()
-        .await
-        .unwrap();
+    let partial = server.wait_for_reload().await;
     assert_eq!(partial["retained"], json!(["payments"]));
     assert_eq!(partial["applied"], json!(["platform"]));
     assert!(!partial["errors"].as_array().unwrap().is_empty());
@@ -917,8 +905,7 @@ async fn example_team_routing_lifecycle() {
     server.ingest(std::slice::from_ref(&fresh)).await;
     check_calls(&mut server, "Fresh", "firing", "new-log").await;
     server.write_team("payments", &payments);
-    let repaired = expect_status(server.post("/-/reload"), StatusCode::OK).await;
-    assert!(repaired.bytes().await.unwrap().is_empty());
+    assert_eq!(server.wait_for_reload().await["errors"], json!([]));
     server.expect_quiet().await;
     server.stop().await;
     server.start().await;
@@ -966,7 +953,7 @@ async fn changing_continue_preserves_an_owed_sibling_resolution() {
     s.ingest(&[resolved(a, Utc::now())]).await;
     expect_delivery(&mut s, PRIMARY, "resolved", &["a"]).await;
     s.write_team("test", &team.replace("continue: true", "continue: false"));
-    expect_status(s.post("/-/reload"), StatusCode::OK).await;
+    s.wait_for_reload().await;
     tokio::time::timeout(
         Duration::from_secs(2),
         expect_delivery(&mut s, PRIMARY, "resolved", &["a"]),
@@ -1005,17 +992,13 @@ async fn repaired_team_uses_its_new_directory_during_partial_reload() {
         .unwrap();
     }
     s.write_config(&general.replace(": teams", ": new"));
-    expect_status(s.post("/-/reload"), StatusCode::OK).await;
+    s.wait_for_reload().await;
     std::fs::write(
         new.join("first/alertmanager.yml"),
         team.replace("name: main", "name: repaired"),
     )
     .unwrap();
-    let report = expect_status(s.post("/-/reload"), StatusCode::OK)
-        .await
-        .json::<Value>()
-        .await
-        .unwrap();
+    let report = s.wait_for_reload().await;
     assert_eq!(report["retained"], json!(["second"]));
     s.ingest(&[alert("x")]).await;
     let event = s.next_delivery().await.body;
@@ -1054,6 +1037,6 @@ async fn equivalent_team_directory_paths_preserve_notification_history() {
     );
     server.expect_quiet().await;
     server.write_config(&general.replace(": teams", ": ./teams"));
-    expect_status(server.post("/-/reload"), StatusCode::OK).await;
+    server.wait_for_reload().await;
     server.expect_quiet().await;
 }

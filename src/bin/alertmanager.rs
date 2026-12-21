@@ -222,7 +222,7 @@ async fn run(flags: Flags) -> Result<(), ServerError> {
     if flags.auth_proxy && !flags.listen_address.ip().is_loopback() {
         return Err(ServerError::ProxyListener);
     }
-    let config = config::load(&flags.config_file)?;
+    let (config, watcher) = config::Watcher::start(&flags.config_file)?;
     pipeline::log_config_warnings(&config);
     let store = Arc::new(Store::open(&flags.data_dir)?);
     let listen_error = |source| ServerError::Listen {
@@ -275,7 +275,8 @@ async fn run(flags: Flags) -> Result<(), ServerError> {
     let mut http_done = false;
     let result = tokio::select! {
         biased;
-        result = signals.wait(&app) => result.map_err(ServerError::Signals),
+        result = signals.wait() => result.map_err(ServerError::Signals),
+        () = app.watch_config(watcher) => Ok(()),
         result = &mut http => {
             http_done = true;
             result.map_err(ServerError::Http)
@@ -341,7 +342,6 @@ mod signals {
     pub struct Signals {
         terminate: Signal,
         interrupt: Signal,
-        hangup: Signal,
     }
 
     impl Signals {
@@ -355,21 +355,13 @@ mod signals {
             Ok(Self {
                 terminate: signal(SignalKind::terminate())?,
                 interrupt: signal(SignalKind::interrupt())?,
-                hangup: signal(SignalKind::hangup())?,
             })
         }
 
-        pub async fn wait(&mut self, app: &Arc<App>) -> io::Result<()> {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = self.terminate.recv() => return Ok(()),
-                    _ = self.interrupt.recv() => return Ok(()),
-                    _ = self.hangup.recv() => {
-                        let app = app.clone();
-                        tokio::spawn(async move { let _ = app.reload().await; });
-                    }
-                }
+        pub async fn wait(&mut self) -> io::Result<()> {
+            tokio::select! {
+                _ = self.terminate.recv() => Ok(()),
+                _ = self.interrupt.recv() => Ok(()),
             }
         }
     }
@@ -386,7 +378,7 @@ mod signals {
             Ok(Self)
         }
 
-        pub async fn wait(&mut self, _: &Arc<App>) -> io::Result<()> {
+        pub async fn wait(&mut self) -> io::Result<()> {
             tokio::signal::ctrl_c().await
         }
     }

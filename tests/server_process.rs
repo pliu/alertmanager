@@ -158,7 +158,7 @@ mod unix {
     }
 
     #[tokio::test]
-    async fn health_readiness_reload_signal_and_clean_termination() {
+    async fn health_readiness_automatic_reload_and_clean_termination() {
         let files = ProcessFiles::new(CONFIG);
         let (mut server, log, line) = start(&files).await;
         let fields: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -180,7 +180,6 @@ mod unix {
         );
 
         fs::write(&files.config, INVALID_CONFIG).unwrap();
-        server.signal("HUP");
         wait_for_log(&log, "configuration reload failed").await;
         assert_eq!(
             client.get(&ready).send().await.unwrap().status(),
@@ -190,7 +189,6 @@ mod unix {
         let bad = files._dir.path().join("teams/broken");
         fs::create_dir(&bad).unwrap();
         fs::write(&files.config, format!("{CONFIG}# general update\n")).unwrap();
-        server.signal("HUP");
         wait_for_log(&log, "configuration partially reloaded").await;
         let status: serde_json::Value = client
             .get(format!("http://{address}/api/v2/status"))
@@ -206,7 +204,6 @@ mod unix {
         );
         fs::remove_dir(bad).unwrap();
         fs::write(&files.config, CONFIG).unwrap();
-        server.signal("HUP");
         wait_for_log(&log, "configuration reloaded").await;
         assert_eq!(
             client.get(&ready).send().await.unwrap().status(),
@@ -281,7 +278,7 @@ mod unix {
         let files = ProcessFiles::new(CONFIG);
         let (mut server, log, _) = start(&files).await;
 
-        // Keep a reload in progress by holding its configuration file open without EOF.
+        // Keep a configuration poll in progress by holding its configuration file open without EOF.
         fs::remove_file(&files.config).unwrap();
         assert!(
             Command::new("mkfifo")
@@ -300,7 +297,6 @@ mod unix {
                 .spawn()
                 .unwrap(),
         );
-        server.signal("HUP");
         timeout(Duration::from_secs(8), async {
             while !opened.exists() {
                 sleep(Duration::from_millis(10)).await;

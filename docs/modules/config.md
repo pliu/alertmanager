@@ -4,7 +4,7 @@
 
 Validates the general file and team trees and produces an immutable `Config` with compiled selectors. The router and active groups share these nodes. Nodes own their time-window checks. Reload retains the last valid declaration for an invalid team and recompiles it against the new general defaults and named intervals.
 
-`config/load.rs` assembles the general file and selects team versions for startup and reload. `config/teams.rs` compiles each team and rebinds retained declarations to new defaults. Shared team identity and ownership types live in `src/team.rs`.
+`config/watch.rs` detects stable changes to the raw files, including reversions after a failed reload. `config/load.rs` assembles the general file and selects team versions for startup and reload. `config/teams.rs` compiles each team and rebinds retained declarations to new defaults. Shared team identity and ownership types live in `src/team.rs`.
 
 The general file and each team file support [owner groups](../team-routing.md#team-permissions) at the top level. Only the general file accepts `admin_groups`. Group settings are part of the same validated generation as routing.
 
@@ -118,7 +118,7 @@ route:
 
 ## Interactions
 
-- `server` uses `load` at startup and `reload` with the active config on reload, and logs `warnings`.
+- The server initializes `Watcher` from the strict startup snapshot and logs `warnings`. Each stable change is validated against the active configuration.
 - `cli` uses `load` for `check-config` and `config routes test`, so that results agree with the server.
 - `dispatch`, `inhibition` and `notify` are built from `Config`. Each route holds the validated calendar references. The effective YAML lists their names.
 - Each node can supply a `receivers` map. The queue, API and UI expose its values. Keep credentials in the consuming module.

@@ -27,16 +27,15 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 | `/api/v2/*` | [API](api.md) |
 | `GET /-/healthy` | 200 while the process runs |
 | `GET /-/ready` | 200 after startup, 503 during shutdown |
-| `POST /-/reload` | 200 on success, 400 for configuration errors, 403 for cross-origin browser requests, 503 during shutdown or on routing worker failure |
 | `GET /metrics` | Metrics in Prometheus text format |
 
 ### Authentication
 
 The [kind chart](../../deploy/kind/README.md) uses [OAuth2 Proxy](https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview/) for OIDC login against Dex. Only the proxy listens on the pod network. Start Rust with `--auth-proxy --listen-address=127.0.0.1:9094` and set `--external-url` to the public URL, including its path. Preserve that path when forwarding. The proxy must remove client identity headers, supply a single verified `X-Forwarded-Email` and pass group names in `X-Forwarded-Groups` separated by commas. Only use group names without commas. Trust every process that can reach this loopback socket. Terminate TLS and use secure cookies outside local development.
 
-The server applies [team permissions](../team-routing.md#team-permissions) when creating, editing or ending silences. Alerts, groups, silences and configuration are publicly readable. Ingestion and routing dry runs also require no login. Protect ingestion with network controls if clients are untrusted. Health probes remain open. For a non-root mount, the unprefixed `/metrics` is for internal scrapers. The prefixed metrics and HTTP reload endpoints require admin rights. SIGHUP remains a local operation.
+The server applies [team permissions](../team-routing.md#team-permissions) when creating, editing or ending silences. Alerts, groups, silences and configuration are publicly readable. Ingestion and routing dry runs also require no login. Protect ingestion with network controls if clients are untrusted. Health probes remain open. For a non-root mount, the unprefixed `/metrics` is for internal scrapers. The prefixed metrics endpoint requires admin rights.
 
-Without `--auth-proxy`, forwarded identities are ignored. Standalone development with no configured group lists permits unrestricted access. Declaring any group list, including an empty one, disables unrestricted access to protected operations. Public queries continue to work. Silence changes and HTTP reload require a configured proxy.
+Without `--auth-proxy`, forwarded identities are ignored. Standalone development with no configured group lists permits unrestricted access. Declaring any group list, including an empty one, disables unrestricted access to protected operations. Public queries continue to work. With group lists configured, silence changes require a configured proxy.
 
 ```rust
 pub struct App {
@@ -89,9 +88,9 @@ Reload takes the generation lock exclusively for staging and activation. This ke
 
 ### Reload
 
-A clean reload returns an empty HTTP 200. A partial reload returns HTTP 200 with the activated [team report](../team-routing.md#reload-and-recovery). Only a fully clean load sets the success gauge and advances the success timestamp. `ReloadError::Invalid` returns HTTP 400 and keeps the old pipeline. `ReloadError::Routing` returns HTTP 503, keeps the old pipeline and marks the reload unsuccessful. `ReloadError::ShuttingDown` returns HTTP 503. Shutdown leaves both validation gauges and the previous rejection report unchanged.
+The server polls the general file and discovered team files once per second on a blocking worker. When their contents, names or read errors change, it waits 200 ms and checks again. Two matching reads trigger a reload of those exact bytes. The server processes one reload at a time. Related edits that take longer than this to publish can trigger separate reloads. Deploy a complete directory atomically where possible.
 
-A reload is started by `SIGHUP` or `POST /-/reload`. Reloads run one at a time. Command-line requests need no body or Origin. Browser requests must have a matching Origin authority when supplied, and fetch metadata must indicate same-origin or direct navigation. In proxy mode the API also requires an administrator.
+Only a fully clean load sets the success gauge and advances the success timestamp. A partial reload exposes the activated [team report](../team-routing.md#reload-and-recovery). Invalid configurations leave the old pipeline active until files change again. Routing worker failures also preserve the active pipeline and trigger a retry. Shutdown leaves validation gauges and the previous rejection report unchanged.
 
 ```mermaid
 sequenceDiagram
