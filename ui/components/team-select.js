@@ -4,7 +4,7 @@ import { useAccess } from "../access.js";
 
 export function TeamSelect({ team, onChange, required = false, ...attributes }) {
   const { writable } = useAccess();
-  const { data, error } = useApiResource("teams");
+  const { data, error } = useApiResource(required ? null : "teams");
   const teams = required ? writable : ["shared", ...(data ?? [])];
   return html`
     <select ...${attributes} required=${required} value=${team} onChange=${event => onChange(event.currentTarget.value)}>

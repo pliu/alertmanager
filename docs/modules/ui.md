@@ -34,7 +34,7 @@ Plain HTML, CSS and JavaScript modules, with Preact and HTM from one file that i
 
 ### Team selection
 
-Alerts and Status share a team selector in the header. The selection travels in the URL and stays active when moving directly between those views. All teams is the default. General fallback selects unmatched groups on Alerts and the general configuration on Status. The picker lists all teams, including retained teams and teams with no firing alerts. Guests can browse every view and choose **Sign in** to manage silences. The UI refreshes permissions from `GET /api/v2/access` and shows silence actions for owners and admins. The creation form lists only writable teams.
+Alerts and Status share a team selector in the header. The selection travels in the URL and stays active when moving directly between those views. All teams is the default. General fallback selects unmatched groups on Alerts and the general configuration on Status. The picker lists all teams, including retained teams and teams with no firing alerts. Guests can browse every view and choose **Sign in** to manage silences. The UI refreshes permissions from `GET /api/v2/access` and shows silence actions for owners and admins. The creation form lists only writable teams. Permission refreshes preserve drafts and expanded groups for the same user. Temporary access errors pause writes until the next successful refresh.
 
 The Routing node picker uses `GET /api/v2/routes` with the selected team. All nodes shows groups from the whole team and is restored whenever the team changes. A single node shows only direct groups, excluding descendants. The URL stores the qualified node name. All teams shows qualified names in the picker to distinguish identically named nodes.
 
@@ -53,7 +53,7 @@ A team selection limits the alert groups and their totals to that routing tree. 
 ### Silences
 
 - The list can be filtered by team and shows team, selector, creator, comment, and start and end time. Edit allows changing the end time or duration and comment. Copy to new silence opens a separate draft with the same selector and comment. Ending asks for confirmation. Expired silences have "Create again" instead, which opens a new silence with the same selector and comment.
-- The form requires an owner. Copying preselects the original owner, which is editable in the new draft. The form also has selector, start, duration or end, creator and comment. The default is now, for 2 hours. Changing the duration changes the end, and the reverse. With Dex the server supplies the creator from the signed-in identity. Only standalone mode remembers a manually entered creator in local storage.
+- The form requires an owner. If still writable, copying preselects the original owner, which is editable in the new draft. The form also has selector, start, duration or end, creator and comment. The default is now, for 2 hours. Changing the duration changes the end, and the reverse. With Dex the server supplies the creator from the signed-in identity. Only standalone mode remembers a manually entered creator in local storage.
 - Only clicking "Preview matches" requests current matches using `GET /api/v2/alerts?team=...&filter=...`. Changing the team or selector cancels any pending preview and clears the previous results. It shows the number and the first 20 alerts, or the selector error. Saving does not require a preview.
 - Errors while saving are shown in the form, and the input is kept. After saving, the silence with the returned ID is shown.
 

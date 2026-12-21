@@ -68,6 +68,7 @@ export async function saveSilence(body, signal) {
 }
 
 export function watchApiResource(path, setResult, clearOnNotFound = false) {
+  if (path == null) return;
   let timer;
   let request;
   let deadline;

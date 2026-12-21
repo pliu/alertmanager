@@ -14,9 +14,9 @@ function App() {
   const { data, error } = useApiResource("access");
   // The proxy returns 401 from the identity endpoint for a guest.
   // Public views must keep working while login is unavailable.
-  const access = error ? guest : (data ?? guest);
+  const access = { ...(data ?? guest), uncertain: Boolean(error && data) };
   return html`<${Access.Provider} value=${access}>
-    <${Workspace} key=${JSON.stringify(access)} user=${access.user} login=${error?.status === 401} />
+    <${Workspace} key=${access.user} user=${access.user} login=${error?.status === 401} />
   </${Access.Provider}>`;
 }
 

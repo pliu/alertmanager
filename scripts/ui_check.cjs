@@ -109,6 +109,23 @@ async function check(page, base, root) {
   await matches.waitFor({ state: "detached" });
   await page.fill("#silence-creator", "browser test");
   await page.fill("#silence-comment", "Maintenance");
+  async function refreshAccess() {
+    const response = page.waitForResponse("**/api/v2/access");
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await response;
+  }
+  const access = "**/api/v2/access";
+  await page.route(access, route => route.fulfill({ status: 503 }));
+  await refreshAccess();
+  await page.waitForSelector('button[type="submit"]:disabled');
+  assert.equal(await page.inputValue("#silence-comment"), "Maintenance");
+  await page.unroute(access);
+  await page.route(access, route => route.fulfill({ json: { user: null, admin: true, writable: ["payments"] } }));
+  await refreshAccess();
+  await page.waitForSelector('button[type="submit"]:enabled');
+  assert.equal(await page.inputValue("#silence-comment"), "Maintenance");
+  await page.unroute(access);
+  await refreshAccess();
   await page.click('button[type="submit"]');
   await page.locator(".silence-card").getByText("payments", { exact: true }).waitFor();
   await page.getByRole("link", { name: "Copy to new silence" }).click();
@@ -205,6 +222,13 @@ async function check(page, base, root) {
   await page.goto(base + "/#/status");
   await page.getByText(/Removed teams .*payments/).waitFor();
   assert.equal(await rejected.count(), 0);
+  await refreshAccess();
+  await page.goto(base + "/#/silences/" + id);
+  await page.getByRole("link", { name: "Create again" }).click();
+  await page.locator("#silence-team").waitFor();
+  assert.equal(await page.inputValue("#silence-team"), "");
+  assert.equal(await page.inputValue("#silence-comment"), "Maintenance");
+  assert.equal(await selector.inputValue(), prefill);
   assert.deepEqual(errors, []);
 }
 

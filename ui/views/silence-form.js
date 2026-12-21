@@ -81,7 +81,7 @@ function Field({ id, label, error, hint, children }) {
 }
 
 export function SilenceForm({ silence, initialTeam = "", stale = false, selector: prefill = "", comment: initialComment = "", onSaved }) {
-  const { canSilence, user, admin } = useAccess();
+  const { canSilence, user, admin, uncertain } = useAccess();
   const [team, setTeam] = useState(silence?.team ?? initialTeam);
   const [selector, setSelector] = useState(silence?.selector ?? prefill);
   const [createdBy, setCreatedBy] = useState(() => silence?.createdBy ?? user ?? rememberedCreator());
@@ -164,7 +164,7 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
 
   async function save(event) {
     event.preventDefault();
-    if (saveRequest.current || stale) return;
+    if (saveRequest.current || stale || uncertain) return;
     setSubmitted(true);
     setSaveError(null);
 
@@ -218,6 +218,7 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
   return html`
     <div class="page-heading"><h1>${silence ? "Edit silence" : "New silence"}</h1></div>
     ${stale && html`<p class="error" role="alert">This silence has changed or ended. Copy your draft before reloading or creating a new silence.</p>`}
+    ${uncertain && html`<p role="alert">Cannot verify permissions. Saving is paused until access refreshes.</p>`}
     <form class="panel silence-form" ref=${form} noValidate onSubmit=${save}>
       ${silence && html`<p>Only the end time and comment can change. Create a new silence for a different team, selector or start time.</p>`}
       <${Field} id="silence-team" label="Team" error=${fieldError("team")}
@@ -280,7 +281,7 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
       <div>
         <div class="silence-actions form-actions">
           <a class="button" href=${silence ? `#/silences/${encodeURIComponent(silence.id)}` : "#/silences"}>Cancel</a>
-          <button type="submit" class="button apply" disabled=${saving || stale}>${saving ? "Saving…" : "Save silence"}</button>
+          <button type="submit" class="button apply" disabled=${saving || stale || uncertain}>${saving ? "Saving…" : "Save silence"}</button>
         </div>
         <div role="alert">${saveError && !saveError.field && html`<p class="error">${saveError.message}</p>`}</div>
       </div>

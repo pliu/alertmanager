@@ -8,14 +8,15 @@ import { LocalTime } from "../time.js";
 const states = { active: "Active", pending: "Pending", expired: "Expired" };
 
 function SilenceCard({ silence, onEnd, detail = false }) {
-  const { canSilence, admin } = useAccess();
+  const { canSilence, admin, uncertain } = useAccess();
   const { id, selector, comment, createdBy, startsAt, endsAt, status: { state } } = silence;
   const [ending, setEnding] = useState(false);
   const [error, setError] = useState(null);
   const address = silenceAddress(id);
+  const copy = newSilenceAddress({ team: canSilence(silence.team) ? silence.team : "", selector, comment });
 
   async function end() {
-    if (ending || !window.confirm("End this silence now?")) return;
+    if (uncertain || ending || !window.confirm("End this silence now?")) return;
     setEnding(true);
     setError(null);
     const result = await requestApi(`silence/${encodeURIComponent(id)}`, { method: "DELETE" });
@@ -42,11 +43,11 @@ function SilenceCard({ silence, onEnd, detail = false }) {
       </dl>
       ${(admin || canSilence(silence.team)) && html`<div class="silence-actions">
         ${state === "expired"
-          ? html`<a class="button button-small" href=${newSilenceAddress(silence)}>Create again</a>`
+          ? html`<a class="button button-small" href=${copy}>Create again</a>`
           : html`
             <a class="button button-small" href=${`${address}/edit`}>Edit</a>
-            <a class="button button-small" href=${newSilenceAddress(silence)}>Copy to new silence</a>
-            <button class="button button-small danger" type="button" disabled=${ending}
+            <a class="button button-small" href=${copy}>Copy to new silence</a>
+            <button class="button button-small danger" type="button" disabled=${ending || uncertain}
               onClick=${end}>${ending ? "Ending…" : "End silence"}</button>
           `}
       </div>`}
