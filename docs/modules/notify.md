@@ -79,7 +79,7 @@ Each committed firing records its start for that group. A replay ending before t
 
 ### Notification byte budget
 
-`global.max_notification_bytes` is a positive integer in the general file. It defaults to 15,000,000 bytes per compact UTF-8 JSON value, including the envelope, escaping, counts and separators. Leave room for the Kafka key and framing below the producer and broker limits. The stdout line terminator is outside this budget. Reload changes the budget for new snapshots only.
+`global.max_notification_bytes` is a positive integer in the general file. It defaults to 15,000,000 bytes per compact UTF-8 JSON value, including the envelope, escaping, counts and separators. Kafka additionally caps the JSON value at 16 MiB minus the UTF-8 group key length and 1 KiB for framing. Configure a lower value budget with room for keys and framing if the broker or topic has a smaller limit. Existing outbox records are immutable. The stdout line terminator is outside this budget. Reload changes the budget for new snapshots only.
 
 Sizing reserves 20 digits for the sequence because the writer assigns it at commit. A shorter sequence leaves up to 19 bytes unused.
 

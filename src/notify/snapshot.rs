@@ -12,7 +12,7 @@ pub(super) enum SnapshotError {
     #[error("cannot size notification: {0}")]
     Encoding(#[from] serde_json::Error),
     #[error(
-        "minimal notification requires {bytes} bytes, exceeding global.max_notification_bytes={limit}"
+        "minimal notification requires {bytes} bytes, exceeding effective max_notification_bytes={limit} after queue overhead"
     )]
     TooLarge { bytes: usize, limit: usize },
 }

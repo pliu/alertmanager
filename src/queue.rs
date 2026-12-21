@@ -15,6 +15,11 @@ use async_trait::async_trait;
 /// Every retry, including after a restart, uses the same ID and payload.
 #[async_trait]
 pub trait NotificationQueue: Send + Sync {
+    /// Combined key and value budget after transport framing, if bounded.
+    fn record_budget(&self) -> Option<usize> {
+        None
+    }
+
     async fn publish(&self, event: Arc<Notification>) -> Result<(), PublishError>;
 }
 

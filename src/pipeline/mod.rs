@@ -65,6 +65,7 @@ struct PipelineResources {
     clock: Arc<dyn Clock>,
     external_url: Url,
     retention: Duration,
+    record_budget: Option<usize>,
 }
 
 impl App {
@@ -89,6 +90,7 @@ impl App {
             metrics.reporter.clone(),
         ));
         let (stop_publisher, stop) = tokio::sync::oneshot::channel();
+        let record_budget = queue.record_budget();
         let publisher = tokio::spawn(crate::publisher::run(
             store.outbox(),
             queue,
@@ -104,6 +106,7 @@ impl App {
             clock,
             external_url,
             retention,
+            record_budget,
         });
         let pipeline = resources.build(config);
         pipeline.dispatcher.activate(&Default::default());
@@ -181,7 +184,10 @@ impl PipelineResources {
             self.external_url.clone(),
             self.retention,
             self.metrics.flushes.clone(),
-            config.global.max_notification_bytes,
+            crate::notify::Budget {
+                value: config.global.max_notification_bytes,
+                record: self.record_budget,
+            },
         )
     }
 

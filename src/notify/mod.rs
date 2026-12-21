@@ -16,6 +16,19 @@ use async_trait::async_trait;
 use transition::{Change, transition};
 use url::Url;
 
+pub(crate) struct Budget {
+    pub value: usize,
+    pub record: Option<usize>,
+}
+
+impl Budget {
+    fn for_key(&self, key: &str) -> usize {
+        self.record.map_or(self.value, |limit| {
+            self.value.min(limit.saturating_sub(key.len()))
+        })
+    }
+}
+
 pub(crate) struct Notifier {
     flushes: crate::metrics::FlushMetrics,
     silences: Arc<Silences>,
@@ -23,7 +36,7 @@ pub(crate) struct Notifier {
     clock: Arc<dyn Clock>,
     external_url: String,
     retention: Duration,
-    max_notification_bytes: usize,
+    budget: Budget,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,7 +73,7 @@ impl Notifier {
         external_url: Url,
         retention: Duration,
         flushes: crate::metrics::FlushMetrics,
-        max_notification_bytes: usize,
+        budget: Budget,
     ) -> Self {
         Self {
             flushes,
@@ -69,7 +82,7 @@ impl Notifier {
             clock,
             external_url: normalize_external_url(&external_url),
             retention,
-            max_notification_bytes,
+            budget,
         }
     }
     async fn classify(&self, flush: &Flush) -> FlushAlerts {
@@ -158,7 +171,7 @@ impl Notifier {
                 flush,
                 outgoing,
                 &self.external_url,
-                self.max_notification_bytes,
+                self.budget.for_key(&flush.group_key),
             )?)
         };
         let outcome = match event.as_ref().map(|event| event.status) {

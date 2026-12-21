@@ -11,6 +11,10 @@ use confluent_kafka::{
 use std::{sync::Arc, time::Duration};
 use tokio::sync::OnceCell;
 
+const REQUEST_BYTES: usize = 16 * 1024 * 1024;
+// Leave room for the topic, request header, batch and record metadata.
+const FRAMING_ALLOWANCE: usize = 1024;
+
 type Client = KafkaProducer<String, Vec<u8>>;
 
 pub struct KafkaQueue {
@@ -54,6 +58,7 @@ impl KafkaQueue {
 }
 
 fn build_client(brokers: &str) -> Result<Client, Error> {
+    let max_request = REQUEST_BYTES.to_string();
     let properties = [
         ("bootstrap.servers", brokers),
         ("client.id", "alertmanager"),
@@ -68,7 +73,7 @@ fn build_client(brokers: &str) -> Result<Client, Error> {
         ("max.block.ms", "5000"),
         ("request.timeout.ms", "10000"),
         ("delivery.timeout.ms", "20000"),
-        ("max.request.size", "16777216"),
+        ("max.request.size", max_request.as_str()),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value.to_owned()))
@@ -82,6 +87,10 @@ fn build_client(brokers: &str) -> Result<Client, Error> {
 
 #[async_trait]
 impl NotificationQueue for KafkaQueue {
+    fn record_budget(&self) -> Option<usize> {
+        Some(REQUEST_BYTES - FRAMING_ALLOWANCE)
+    }
+
     async fn publish(&self, event: Arc<Notification>) -> Result<(), PublishError> {
         let producer = self.producer.get_or_try_init(|| self.connect()).await?;
         deliver(producer, &self.topic, &event).await

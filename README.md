@@ -44,7 +44,7 @@ target/release/alertmanager --config-file examples/alertmanager.yml \
 
 [Notification event version 4](docs/modules/notify.md#event-version-4) stores shared labels and annotations once. Consumers merge `commonLabels` and `commonAnnotations` with each alert's `labels` and `annotations` to recover each included alert.
 
-Set `global.max_notification_bytes` in the general file to limit the JSON value of each new notification. The default is 15,000,000 bytes. Large groups still produce one event. Use `status`, `firingCount` and `resolvedCount` for group state, and check `truncatedAlerts` for omitted details. The [firing groups API](docs/modules/api.md#querying-firing-groups) returns current members without truncation.
+Set `global.max_notification_bytes` in the general file to limit the JSON value of each new notification. The default is 15,000,000 bytes. Kafka also reserves space for the record key and framing within its 16 MiB producer request limit. Large groups still produce one event. Use `status`, `firingCount` and `resolvedCount` for group state, and check `truncatedAlerts` for omitted details. The [firing groups API](docs/modules/api.md#querying-firing-groups) returns current members without truncation.
 
 A group commits its notification and deduplication history together in a redb **transactional outbox**. A process-wide publisher sends pending events in order per `groupKey`. If publication fails, it retries the same snapshot and `(epoch, sequence)` pair with backoff. It removes the event only after queue acknowledgement. A restart resumes pending work even if the route has since been removed.
 

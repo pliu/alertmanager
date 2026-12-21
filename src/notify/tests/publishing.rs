@@ -19,8 +19,34 @@ fn notifier(store: Arc<Store>) -> Notifier {
         URL.parse().unwrap(),
         REPEAT,
         Metrics::new().flushes,
-        15_000_000,
+        crate::notify::Budget {
+            value: 15_000_000,
+            record: None,
+        },
     )
+}
+
+#[tokio::test]
+async fn queue_budget_counts_key_bytes_before_committing() {
+    let store = Arc::new(Store::in_memory());
+    let mut publisher = notifier(store.clone());
+    let group = || {
+        let mut g = flush(vec![alert("n", 0, 100)], at(1));
+        g.group_key = "界".repeat(100);
+        g.group_labels.insert("big".into(), "x".repeat(1000));
+        g
+    };
+    let key = group().group_key;
+    publisher.budget.record = Some(200);
+    assert!(publisher.flush(group()).await.is_err());
+    assert!(store.notification(&key).is_none());
+    assert_eq!(store.stats().pending, 0);
+    publisher.budget.record = Some(1100);
+    publisher.flush(group()).await.unwrap();
+    let (events, _) = store.heads(&Default::default(), 1).await.unwrap();
+    let event = &events[0];
+    assert_eq!(event.truncated_alerts, 1);
+    assert!(serde_json::to_vec(event.as_ref()).unwrap().len() + key.len() <= 1100);
 }
 
 #[tokio::test]
@@ -491,13 +517,13 @@ async fn truncated_summary_tracks_every_firing_and_resolves_the_whole_group() {
         .into();
     let group = || flush(members.clone(), at(0));
     let key = group().group_key;
-    publisher.max_notification_bytes = 1;
+    publisher.budget.value = 1;
     let error = publisher.flush(group()).await.unwrap_err();
     assert!(error.to_string().contains("max_notification_bytes"));
     assert_eq!(store.stats().pending, 0);
     assert!(store.notification(&key).is_none());
 
-    publisher.max_notification_bytes = 600;
+    publisher.budget.value = 600;
     publisher.flush(group()).await.unwrap();
     assert_eq!(
         store
