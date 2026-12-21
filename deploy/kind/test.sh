@@ -14,7 +14,7 @@ for path in alerts alerts/groups silences receivers teams routes status; do
     test "$(curl -sS -o /dev/null -w '%{http_code}' "$api/$path")" = 200
 done
 test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$api/silences")" = 401
-test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$url/alertmanager/-/reload")" = 401
+test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$url/alertmanager/-/reload")" = 404
 test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '[]' "$api/alerts")" = 200
 test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '[]' "$api/alerts/dry-run")" = 200
 topic=alertmanager.notifications

@@ -56,22 +56,30 @@ pub fn discover(base: &Path, directory: &str) -> Result<Discovery, ConfigError> 
         }
         // Support projected configuration directories, retaining the link name as ID.
         let kind = fs::metadata(entry.path()).map_err(scan_error)?.file_type();
-        if kind.is_file() {
-            continue;
-        }
-        if !kind.is_dir() {
+        let (raw_id, path) = if kind.is_dir() {
+            (name.to_str(), entry.path().join("alertmanager.yml"))
+        } else if kind.is_file() {
+            // ConfigMap keys cannot contain slashes. A flat file keeps the
+            // complete team roster out of the pod's volume specification.
+            let Some(id) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("team-")?.strip_suffix(".yml"))
+            else {
+                continue;
+            };
+            (Some(id), entry.path())
+        } else {
             return Err(Problem::new(
                 "teams_dir",
                 format!(
-                    "expected a real team directory at {}",
+                    "expected a team directory or file at {}",
                     entry.path().display()
                 ),
             )
             .into());
-        }
-        let id = match name
-            .to_str()
-            .ok_or("team directory name is not UTF-8")
+        };
+        let id = match raw_id
+            .ok_or("team name is not UTF-8")
             .and_then(TeamId::parse)
         {
             Ok(id) => id,
@@ -80,11 +88,18 @@ pub fn discover(base: &Path, directory: &str) -> Result<Discovery, ConfigError> 
                 continue;
             }
         };
-        teams.insert(id, Source::read(entry.path().join("alertmanager.yml")));
+        if teams.contains_key(&id) {
+            return Err(Problem::new(
+                "teams_dir",
+                format!("duplicate configuration for team {id}"),
+            )
+            .into());
+        }
+        teams.insert(id, Source::read(path));
     }
     invalid_names.sort_by(|a, b| a.message.cmp(&b.message));
     if teams.is_empty() {
-        invalid_names.push(Problem::new("teams_dir", "no team directories found"));
+        invalid_names.push(Problem::new("teams_dir", "no team configurations found"));
         return Err(ConfigError {
             problems: invalid_names,
         });
@@ -98,6 +113,27 @@ pub fn discover(base: &Path, directory: &str) -> Result<Discovery, ConfigError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flat_files_use_the_same_team_namespace_as_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        fs::write(base.join("alertmanager.yml"), "general").unwrap();
+        fs::write(base.join("team-payments.yml"), "payments").unwrap();
+        fs::write(base.join("team-payments.yml.tmp"), "ignored").unwrap();
+        let scan = discover(base, ".").unwrap();
+        assert_eq!(scan.teams.len(), 1);
+        let id = TeamId::parse("payments").unwrap();
+        assert_eq!(scan.teams[&id].yaml.as_deref().unwrap(), "payments");
+        fs::create_dir(base.join("payments")).unwrap();
+        assert!(
+            discover(base, ".")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("duplicate")
+        );
+    }
+
     #[test]
     fn discovery_reads_a_fresh_ordered_snapshot_with_local_errors() {
         let tmp = tempfile::tempdir().unwrap();
@@ -125,7 +161,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("no team directories")
+                .contains("no team configurations")
         );
         fs::create_dir(dir.join("zulu")).unwrap();
         fs::create_dir(dir.join("alpha")).unwrap();

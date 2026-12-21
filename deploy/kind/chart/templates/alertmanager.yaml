@@ -22,8 +22,6 @@ spec:
   template:
     metadata:
       labels: {app: rust-alertmanager}
-      annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       securityContext: {fsGroup: 10001, runAsNonRoot: true}
@@ -31,7 +29,8 @@ spec:
         - name: alertmanager
           image: {{ .Values.image }}
           args:
-            - --config-file=/etc/alertmanager/alertmanager.yml
+            # Read the complete projected generation, including new and removed keys.
+            - --config-file=/etc/alertmanager/..data/alertmanager.yml
             - --auth-proxy
             - --listen-address=127.0.0.1:9094
             - --data-dir=/data
@@ -85,7 +84,7 @@ spec:
             - --skip-auth-route={{ $method }}=^/alertmanager/($|ui/.*$|api/v2/(alerts(/groups)?|silences|silence/[^/]+|receivers|routes|teams|status)$)
             {{- end }}
             - --skip-auth-route=POST=^/alertmanager/api/v2/alerts(/dry-run)?$
-            - --skip-auth-route=GET=^/alertmanager/-/(ready|healthy)$
+            - --skip-auth-route=^/alertmanager/-/
             - --skip-auth-route=GET=^/metrics$
           ports:
             - {name: http, containerPort: 9093}
@@ -98,13 +97,6 @@ spec:
         - name: config
           configMap:
             name: rust-alertmanager
-            items:
-              - key: alertmanager.yml
-                path: alertmanager.yml
-              {{- range $team, $_ := .Values.teams }}
-              - key: team-{{ $team }}
-                path: teams/{{ $team }}/alertmanager.yml
-              {{- end }}
   volumeClaimTemplates:
     - metadata: {name: data}
       spec:

@@ -417,7 +417,7 @@ route:
             reload(&path, &first)
                 .unwrap_err()
                 .to_string()
-                .contains("no team directories")
+                .contains("no team configurations")
         );
     }
 

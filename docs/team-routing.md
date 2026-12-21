@@ -97,8 +97,8 @@ For a critical checkout alert the `checkout` group publishes one event containin
 
 | Concern | Rule |
 |---|---|
-| Discovery | Resolve `teams_dir` relative to the general file. Inspect each immediate non-hidden team directory for exactly `alertmanager.yml`. No recursive includes or central list. |
-| Team ID | Use the directory name. Require `[a-z][a-z0-9_-]*` and reserve `shared`. Keep a stable ID across edits. Directory enumeration order never enters a key. |
+| Discovery | Resolve `teams_dir` relative to the general file. Read `<team>/alertmanager.yml` or `team-<team>.yml` directly inside it. The flat form supports ConfigMap keys. Duplicate IDs reject the whole configuration. Hidden entries are ignored. |
+| Team ID | Use the directory name or the ID inside a flat filename. Require `[a-z][a-z0-9_-]*` and reserve `shared`. Keep a stable ID across edits. Directory enumeration order never enters a key. |
 | Receiver map | Include the matching node’s map in group and dry-run responses and in each queue event. Use team and node in publication metrics. |
 | Route and group IDs | Use `team/<id>/<node>` or `shared/<fallback>`, then append the sorted group labels to form the [group key](modules/dispatch.md#groups). Node position, selectors and receiver maps do not enter the key. |
 | Notification log | Track membership committed to the outbox per group. Changing a receiver map preserves timers and history. Pending snapshots retain their original map. The next group decision uses the new map, even if the next event is a resolution. |

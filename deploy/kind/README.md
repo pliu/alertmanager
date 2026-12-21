@@ -28,12 +28,17 @@ Envoy forwards the original `/alertmanager/` path to an OAuth2 Proxy sidecar on 
 
 This setup is for local development with loopback HTTP, public test credentials and open alert ingestion. Prometheus, the internal metrics endpoint and Kafka have separate access paths outside the team policy.
 
+## Configuration projection
+
+Keep writing teams under `examples/teams/<team>/alertmanager.yml`. Helm packages the entire configuration in one ConfigMap with `teams_dir: .` and one `team-<team>.yml` key per team. The pod mounts the whole volume. Alertmanager reads through the `..data` symlink so it sees the projected file list when kubelet switches generations. No team names or configuration checksum appear in the pod template.
+
 ## Working with the cluster
 
 The Rust image requires `state.redb` format 5. A volume from an earlier format prevents startup. Drain pending events with the old image and preserve the volume before switching to fresh storage. See the [storage notes](../../README.md) for the impact on silences and history.
 
-- Run `make kind_install` after changing Rust, the embedded UI, [general configuration](../../examples/alertmanager.yml) or [team files](../../examples/teams/). The example directory is projected from a ConfigMap. Changes roll the single Rust pod, so keep secrets out of these files. Pending events and notification history survive the rollout. In-memory alerts depend on Prometheus resending them.
-- Run `make kind_test` with the example routing. It creates a temporary ConfigMap, waits for Prometheus to fire `AlertmanagerKindTest` through kube-state-metrics, checks that reads and ingestion are public, verifies that anonymous silence changes and reloads are rejected and reads the new Kafka record. It checks that the key matches `groupKey` and the payload selects `payments/checkout`. Cleanup removes the ConfigMap. Normal resolution and group timers still apply. These are real events on the development topic.
+- Run `make kind_install` after changing Rust, the embedded UI, [general configuration](../../examples/alertmanager.yml) or [team files](../../examples/teams/). Image or pod template changes roll the single pod. Configuration-only changes, including adding and removing teams, update the ConfigMap in place.
+- Allow time for kubelet to project the ConfigMap after Helm finishes. Alertmanager checks the mounted files every second and confirms changes after 200 ms. Check [Status](http://127.0.0.1:8081/alertmanager/#/status) for applied, retained, skipped and removed teams or a rejected configuration. Keep secrets out of these public files.
+- Run `make kind_test` with the example routing. It creates a temporary ConfigMap, waits for Prometheus to fire `AlertmanagerKindTest` through kube-state-metrics, checks that reads and ingestion are public, verifies that anonymous silence changes require login and the removed reload endpoint returns 404 and reads the new Kafka record. It checks that the key matches `groupKey` and the payload selects `payments/checkout`. Cleanup removes the ConfigMap. Normal resolution and group timers still apply. These are real events on the development topic.
 - Check [the active Prometheus target](http://127.0.0.1:8081/prometheus/api/v1/alertmanagers) and [the pending outbox count](http://127.0.0.1:8081/prometheus/api/v1/query?query=alertmanager_outbox_pending). A growing `alertmanager_outbox_pending` means delivery to the queue is falling behind.
 
 ```sh

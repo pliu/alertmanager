@@ -4,13 +4,14 @@ metadata:
   name: rust-alertmanager
 data:
   alertmanager.yml: |
-    {{- $general := required "provide general with --set-file" .Values.general }}
-    {{- if not (hasKey (fromYaml $general) "owner_groups") }}
-    owner_groups: [team-b]
+    {{- $general := required "provide general with --set-file" .Values.general | fromYaml }}
+    {{- $_ := set $general "teams_dir" "." }}
+    {{- if not (hasKey $general "owner_groups") }}
+    {{- $_ := set $general "owner_groups" (list "team-b") }}
     {{- end }}
-    {{- $general | nindent 4 }}
+    {{- $general | toYaml | nindent 4 }}
   {{- range $team, $config := required "provide team files with --set-file" .Values.teams }}
-  team-{{ $team }}: |
+  team-{{ $team }}.yml: |
     {{- if not (hasKey (fromYaml $config) "owner_groups") }}
     {{- if eq $team "payments" }}
     owner_groups: [team-a]
