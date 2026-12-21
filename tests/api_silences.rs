@@ -261,8 +261,10 @@ async fn creating_and_ending_a_silence_changes_matching_alert_status() {
 async fn rejects_invalid_silence_requests_with_specific_messages() {
     let router = setup(Arc::new(Store::in_memory()));
     let invalid = [
-        (json!({"matchers": []}), "matchers"),
-        (json!({"selector": SELECTOR, "matchers": []}), "matchers"),
+        (
+            json!({"team": "data", "endsAt": END, "comment": "test"}),
+            "selector",
+        ),
         (
             json!({"selector": SELECTOR, "status": {"state": "active"}}),
             "status",

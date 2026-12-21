@@ -22,22 +22,17 @@ pub const GROUP_INTERVAL: Duration = Duration::from_millis(200);
 const LIMIT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-#[derive(Debug)]
-pub struct Delivery {
-    pub body: Value,
-}
-
 pub struct Harness {
     log_offset: std::cell::Cell<usize>,
     child: Option<ServerProcess>,
     files: TempDir,
     client: Client,
     pub server_url: String,
-    deliveries: mpsc::UnboundedReceiver<Delivery>,
+    deliveries: mpsc::UnboundedReceiver<Value>,
 }
 
 impl Harness {
-    pub async fn new() -> Self {
+    pub fn new() -> Self {
         let files = tempfile::tempdir().unwrap();
         let client = Client::builder().no_proxy().timeout(LIMIT).build().unwrap();
         let (_, deliveries) = mpsc::unbounded_channel();
@@ -121,7 +116,7 @@ route:
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let body = serde_json::from_str(&line.unwrap()).unwrap();
-                if sender.send(Delivery { body }).is_err() {
+                if sender.send(body).is_err() {
                     break;
                 }
             }
@@ -221,7 +216,7 @@ route:
         expect_status(self.post(ALERTS).json(alerts), StatusCode::OK).await;
     }
 
-    pub async fn next_delivery(&mut self) -> Delivery {
+    pub async fn next_delivery(&mut self) -> Value {
         timeout(LIMIT, self.deliveries.recv())
             .await
             .expect("no queue publication before the deadline")

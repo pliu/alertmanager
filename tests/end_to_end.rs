@@ -7,14 +7,14 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
-use harness::{ALERTS, Delivery, GROUP_INTERVAL, Harness, SILENCE, SILENCES, expect_status};
+use harness::{ALERTS, GROUP_INTERVAL, Harness, SILENCE, SILENCES, expect_status};
 
 const PRIMARY: &str = "primary";
 const REPLACEMENT: &str = "replacement";
 const NO_REPEAT: Duration = Duration::from_secs(60);
 
 async fn start() -> Harness {
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     server.configure(PRIMARY, NO_REPEAT, "");
     server.start().await;
     server
@@ -29,9 +29,8 @@ async fn expect_delivery(
     receiver: &str,
     status: &str,
     instances: &[&str],
-) -> Delivery {
-    let delivery = server.next_delivery().await;
-    let body = &delivery.body;
+) -> Value {
+    let body = server.next_delivery().await;
     assert_eq!(body["receivers"]["slack"], format!("shared/{receiver}"));
     assert_eq!(body["version"], 4);
     assert_eq!(body["status"], status);
@@ -49,7 +48,7 @@ async fn expect_delivery(
         .collect();
     actual_instances.sort_unstable();
     assert_eq!(actual_instances, instances, "{body}");
-    delivery
+    body
 }
 
 async fn get_json(server: &Harness, path: &str) -> Value {
@@ -84,21 +83,21 @@ fn resolved(mut alert: Value, end: DateTime<Utc>) -> Value {
 
 #[tokio::test]
 async fn notification_budget_limits_details_but_preserves_live_groups_and_resolutions() {
-    let mut server = start().await;
+    let mut server = Harness::new();
     server.configure(PRIMARY, NO_REPEAT, "global: {max_notification_bytes: 1200}");
-    server.wait_for_reload().await;
+    server.start().await;
     let mut large = alert("large");
     large["annotations"] = json!({"summary": "東京".repeat(500)});
     let members = [large, alert("small")];
     server.ingest(&members).await;
     let firing = expect_delivery(&mut server, PRIMARY, "firing", &["small"]).await;
-    assert_eq!(firing.body["firingCount"], 2);
-    assert_eq!(firing.body["resolvedCount"], 0);
-    assert_eq!(firing.body["truncatedAlerts"], 1);
-    assert!(serde_json::to_vec(&firing.body).unwrap().len() <= 1200);
+    assert_eq!(firing["firingCount"], 2);
+    assert_eq!(firing["resolvedCount"], 0);
+    assert_eq!(firing["truncatedAlerts"], 1);
+    assert!(serde_json::to_vec(&firing).unwrap().len() <= 1200);
 
     let live = get_json(&server, "/api/v2/alerts/groups?team=test&node=main").await;
-    assert_eq!(live[0]["groupKey"], firing.body["groupKey"]);
+    assert_eq!(live[0]["groupKey"], firing["groupKey"]);
     assert_eq!(live[0]["alerts"].as_array().unwrap().len(), 2);
 
     server.configure(PRIMARY, NO_REPEAT, "global: {max_notification_bytes: 8000}");
@@ -106,10 +105,10 @@ async fn notification_budget_limits_details_but_preserves_live_groups_and_resolu
     let end = Utc::now();
     server.ingest(&members.map(|a| resolved(a, end))).await;
     let resolved = expect_delivery(&mut server, PRIMARY, "resolved", &["large", "small"]).await;
-    assert_eq!(resolved.body["groupKey"], firing.body["groupKey"]);
-    assert_eq!(resolved.body["firingCount"], 0);
-    assert_eq!(resolved.body["resolvedCount"], 2);
-    assert_eq!(resolved.body["truncatedAlerts"], 0);
+    assert_eq!(resolved["groupKey"], firing["groupKey"]);
+    assert_eq!(resolved["firingCount"], 0);
+    assert_eq!(resolved["resolvedCount"], 2);
+    assert_eq!(resolved["truncatedAlerts"], 0);
 }
 
 #[tokio::test]
@@ -118,18 +117,15 @@ async fn groups_two_alerts_and_reports_their_resolution() {
     let alerts = [alert("node-1"), alert("node-2")];
     server.ingest(&alerts).await;
     let firing = expect_delivery(&mut server, PRIMARY, "firing", &["node-1", "node-2"]).await;
-    assert_eq!(
-        firing.body["commonLabels"],
-        json!({"alertname": "InstanceDown"})
-    );
+    assert_eq!(firing["commonLabels"], json!({"alertname": "InstanceDown"}));
 
     let end = Utc::now();
     server
         .ingest(&alerts.map(|alert| resolved(alert, end)))
         .await;
     let ended = expect_delivery(&mut server, PRIMARY, "resolved", &["node-1", "node-2"]).await;
-    assert_eq!(ended.body["groupKey"], firing.body["groupKey"]);
-    for alert in ended.body["alerts"].as_array().unwrap() {
+    assert_eq!(ended["groupKey"], firing["groupKey"]);
+    for alert in ended["alerts"].as_array().unwrap() {
         assert_eq!(
             alert["endsAt"],
             end.to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -139,7 +135,7 @@ async fn groups_two_alerts_and_reports_their_resolution() {
 
 #[tokio::test]
 async fn repeats_a_firing_notification_without_resubmission() {
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     let repeat_interval = 6 * GROUP_INTERVAL;
     server.configure(PRIMARY, repeat_interval, "");
     server.start().await;
@@ -152,12 +148,12 @@ async fn repeats_a_firing_notification_without_resubmission() {
         submitted.elapsed() >= repeat_interval,
         "notification repeated too soon"
     );
-    assert!(first.body.get("id").is_none());
-    let epoch = first.body["epoch"].as_str().unwrap();
+    assert!(first.get("id").is_none());
+    let epoch = first["epoch"].as_str().unwrap();
     assert!(!uuid::Uuid::parse_str(epoch).unwrap().is_nil());
-    assert_eq!(repeat.body["epoch"], epoch);
-    assert_eq!(first.body["sequence"], 1);
-    assert_eq!(repeat.body["sequence"], 2);
+    assert_eq!(repeat["epoch"], epoch);
+    assert_eq!(first["sequence"], 1);
+    assert_eq!(repeat["sequence"], 2);
     for field in [
         "alerts",
         "commonLabels",
@@ -166,25 +162,25 @@ async fn repeats_a_firing_notification_without_resubmission() {
         "groupKey",
         "status",
     ] {
-        assert_eq!(repeat.body[field], first.body[field]);
+        assert_eq!(repeat[field], first[field]);
     }
 }
 
 #[tokio::test]
 async fn a_silence_only_blocks_its_team_even_with_identical_destinations() {
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     server.configure(PRIMARY, NO_REPEAT, "");
     server.write_team("other", "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: shared/primary}}]}");
     server.start().await;
     let id = silence(&server).await;
     server.ingest(&[alert("muted")]).await;
     let first = expect_delivery(&mut server, PRIMARY, "firing", &["muted"]).await;
-    assert_eq!(first.body["team"], "other");
+    assert_eq!(first["team"], "other");
     server.expect_quiet().await;
 
     expect_status(server.delete(&format!("{SILENCE}/{id}")), StatusCode::OK).await;
     let resumed = expect_delivery(&mut server, PRIMARY, "firing", &["muted"]).await;
-    assert_eq!(resumed.body["team"], "test");
+    assert_eq!(resumed["team"], "test");
 }
 
 #[tokio::test]
@@ -212,7 +208,7 @@ async fn removing_and_restoring_a_team_preserves_silences_across_all_its_nodes()
     );
     server.ingest(&[alert("muted")]).await;
     let fallback = expect_delivery(&mut server, PRIMARY, "firing", &["muted"]).await;
-    assert!(fallback.body["team"].is_null());
+    assert!(fallback["team"].is_null());
 
     server.write_team(
         "test",
@@ -233,8 +229,8 @@ async fn removing_and_restoring_a_team_preserves_silences_across_all_its_nodes()
     server.expect_quiet().await;
     expect_status(server.delete(&format!("{SILENCE}/{id}")), StatusCode::OK).await;
     let mut nodes = [
-        server.next_delivery().await.body["node"].clone(),
-        server.next_delivery().await.body["node"].clone(),
+        server.next_delivery().await["node"].clone(),
+        server.next_delivery().await["node"].clone(),
     ];
     nodes.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     assert_eq!(nodes, [json!("first"), json!("second")]);
@@ -242,7 +238,7 @@ async fn removing_and_restoring_a_team_preserves_silences_across_all_its_nodes()
 
 #[tokio::test]
 async fn alert_status_and_metrics_require_every_selected_team_to_be_silenced() {
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     server.configure(PRIMARY, NO_REPEAT, "");
     for team in ["test", "other"] {
         server.write_team(
@@ -330,7 +326,7 @@ async fn alert_status_and_metrics_require_every_selected_team_to_be_silenced() {
 
 #[tokio::test]
 async fn inhibition_compares_source_and_target_labels() {
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     server.configure(
         PRIMARY,
         NO_REPEAT,
@@ -381,35 +377,38 @@ async fn restart_keeps_notification_deduplication_and_silences() {
     server.expect_quiet().await;
     server.ingest(&[alert("node-2")]).await;
     let next = expect_delivery(&mut server, PRIMARY, "firing", &["node-1", "node-2"]).await;
-    assert_eq!(next.body["epoch"], first.body["epoch"]);
-    assert_eq!(first.body["sequence"], 1);
-    assert_eq!(next.body["sequence"], 2);
+    assert_eq!(next["epoch"], first["epoch"]);
+    assert_eq!(first["sequence"], 1);
+    assert_eq!(next["sequence"], 2);
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn reports_an_alert_resolved_while_the_server_was_stopped() {
+async fn restart_preserves_batched_resolutions() {
     let mut server = start().await;
-    let mut firing = alert("node-1");
-    firing["startsAt"] = json!((Utc::now() - TimeDelta::minutes(1)).to_rfc3339());
-    server.ingest(std::slice::from_ref(&firing)).await;
-    let first = expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
+    let instances = ["node-1", "node-2"];
+    let start = Utc::now() - TimeDelta::minutes(1);
+    let firing = instances.map(|name| {
+        let mut input = alert(name);
+        input["startsAt"] = json!(start.to_rfc3339());
+        input
+    });
+    server.ingest(&firing).await;
+    let first = expect_delivery(&mut server, PRIMARY, "firing", &instances).await;
 
     server.stop().await;
     let end = Utc::now();
-    let ended = resolved(firing, end);
     server.start().await;
-    server.ingest(&[ended]).await;
-    let delivery = expect_delivery(&mut server, PRIMARY, "resolved", &["node-1"]).await;
-    assert_eq!(delivery.body["groupKey"], first.body["groupKey"]);
-    assert_eq!(
-        delivery.body["alerts"][0]["fingerprint"],
-        first.body["alerts"][0]["fingerprint"]
-    );
-    assert_eq!(
-        delivery.body["alerts"][0]["endsAt"],
-        end.to_rfc3339_opts(SecondsFormat::Millis, true)
-    );
+    server.ingest(&firing.map(|a| resolved(a, end))).await;
+    let ended = expect_delivery(&mut server, PRIMARY, "resolved", &instances).await;
+    assert_eq!(ended["groupKey"], first["groupKey"]);
+    for (index, member) in ended["alerts"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(member["fingerprint"], first["alerts"][index]["fingerprint"]);
+        assert_eq!(
+            member["endsAt"],
+            end.to_rfc3339_opts(SecondsFormat::Millis, true)
+        );
+    }
 }
 
 #[tokio::test]
@@ -438,14 +437,14 @@ async fn selector_edits_preserve_history_but_renaming_a_node_starts_a_new_group(
     .unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0]["node"], "renamed");
-    assert_ne!(groups[0]["groupKey"], sent.body["groupKey"]);
+    assert_ne!(groups[0]["groupKey"], sent["groupKey"]);
     let renamed = expect_delivery(&mut server, PRIMARY, "firing", &["node-1"]).await;
-    assert_eq!(groups[0]["groupKey"], renamed.body["groupKey"]);
+    assert_eq!(groups[0]["groupKey"], renamed["groupKey"]);
 }
 
 #[tokio::test]
 async fn queue_events_use_only_receivers_from_the_matching_node() {
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     server.write_config("teams_dir: teams\nroute: {name: fallback, group_wait: 0s, group_by: [instance], receivers: {audit: general}}");
     server.write_team(
         "ops",
@@ -479,7 +478,7 @@ async fn queue_events_use_only_receivers_from_the_matching_node() {
     let alerts: Vec<_> = expected.keys().map(|name| alert(name)).collect();
     server.ingest(&alerts).await;
     while !expected.is_empty() {
-        let event = server.next_delivery().await.body;
+        let event = server.next_delivery().await;
         let node = event["node"].as_str().unwrap();
         assert_eq!(event["groupLabels"]["instance"], node);
         assert_eq!(event["receivers"], expected.remove(node).unwrap());
@@ -549,10 +548,10 @@ async fn accepts_a_prometheus_v2_alert_payload() {
     .await;
 
     let delivery = expect_delivery(&mut server, PRIMARY, "firing", &["localhost:9100"]).await;
-    let alert = &delivery.body["alerts"][0];
-    assert_eq!(delivery.body["commonLabels"]["job"], "node");
+    let alert = &delivery["alerts"][0];
+    assert_eq!(delivery["commonLabels"]["job"], "node");
     assert_eq!(
-        delivery.body["commonAnnotations"],
+        delivery["commonAnnotations"],
         json!({"summary": "Node exporter is down"})
     );
     assert_eq!(
@@ -571,7 +570,7 @@ async fn accepts_a_prometheus_v2_alert_payload() {
 async fn nested_routes_and_receivers_deduplicate_after_restart() {
     use alertmanager::store::{NotificationLog, Store};
     use std::collections::BTreeSet;
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     let yaml = include_str!("fixtures/alertmanager.yml");
     server.write_team("data", include_str!("fixtures/teams/data/alertmanager.yml"));
     let primary = r#"team/data/critical:{alertname="Down"}"#;
@@ -591,10 +590,10 @@ async fn nested_routes_and_receivers_deduplicate_after_restart() {
     let mut pending = BTreeSet::from(expected.map(|(a, b)| (a.to_string(), b.to_string())));
     for _ in expected {
         let d = server.next_delivery().await;
-        assert_eq!(d.body["alerts"].as_array().unwrap().len(), 1);
+        assert_eq!(d["alerts"].as_array().unwrap().len(), 1);
         assert_eq!(
-            d.body["commonLabels"]["team"],
-            if d.body["receivers"]["slack"] == "shared/fallback" {
+            d["commonLabels"]["team"],
+            if d["receivers"]["slack"] == "shared/fallback" {
                 "other"
             } else {
                 "db"
@@ -602,8 +601,8 @@ async fn nested_routes_and_receivers_deduplicate_after_restart() {
         );
         assert!(
             pending.remove(&(
-                d.body["receivers"]["slack"].as_str().unwrap().into(),
-                d.body["groupKey"].as_str().unwrap().into()
+                d["receivers"]["slack"].as_str().unwrap().into(),
+                d["groupKey"].as_str().unwrap().into()
             )),
             "{d:?}"
         );
@@ -623,14 +622,14 @@ async fn nested_routes_and_receivers_deduplicate_after_restart() {
         .ingest(&[json!({"labels":{"alertname":"Down","team":"other","instance":"second"}})])
         .await;
     let fresh = server.next_delivery().await;
-    assert_eq!(fresh.body["receivers"]["slack"], "shared/fallback");
-    assert_eq!(fresh.body["groupKey"], expected[2].1);
+    assert_eq!(fresh["receivers"]["slack"], "shared/fallback");
+    assert_eq!(fresh["groupKey"], expected[2].1);
     server.expect_quiet().await;
 }
 
 #[tokio::test]
 async fn api_shows_team_ownership_for_shared_groups_and_one_fallback() {
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     server.write_config(
         "teams_dir: teams\nroute: {name: fallback, receivers: {audit: other}}\ntime_intervals: [{name: work, time_intervals: [{}]}, {name: unused, time_intervals: [{}]}]",
     );
@@ -729,7 +728,7 @@ route:
 
 #[tokio::test]
 async fn reload_publishes_only_usable_edits_and_reports_active_versions() {
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     server.write_config("teams_dir: teams\nroute: {name: fallback, receivers: {slack: fallback}}");
     let local = |name: &str| {
         format!(
@@ -808,23 +807,13 @@ async fn adding_and_removing_a_team_keeps_sibling_history() {
     );
     server.wait_for_reload().await;
     let added = expect_delivery(&mut server, PRIMARY, "firing", &["first"]).await;
-    assert!(
-        added.body["groupKey"]
-            .as_str()
-            .unwrap()
-            .starts_with("team/new/")
-    );
+    assert!(added["groupKey"].as_str().unwrap().starts_with("team/new/"));
     server.expect_quiet().await;
     server.remove_team("new");
     server.wait_for_reload().await;
     server.ingest(&[alert("second")]).await;
     let next = expect_delivery(&mut server, PRIMARY, "firing", &["first", "second"]).await;
-    assert!(
-        next.body["groupKey"]
-            .as_str()
-            .unwrap()
-            .starts_with("team/test/")
-    );
+    assert!(next["groupKey"].as_str().unwrap().starts_with("team/test/"));
     server.expect_quiet().await;
 }
 
@@ -845,9 +834,9 @@ async fn example_team_routing_lifecycle() {
         let mut keys = BTreeSet::new();
         for _ in 0..3 {
             let delivery = server.next_delivery().await;
-            assert_eq!(delivery.body["status"], state);
-            assert_eq!(delivery.body["groupLabels"]["alertname"], name);
-            let key = delivery.body["groupKey"].as_str().unwrap();
+            assert_eq!(delivery["status"], state);
+            assert_eq!(delivery["groupLabels"]["alertname"], name);
+            let key = delivery["groupKey"].as_str().unwrap();
             let owner = key
                 .strip_prefix("team/")
                 .unwrap()
@@ -857,10 +846,7 @@ async fn example_team_routing_lifecycle() {
             assert!(
                 paths.remove(&(
                     owner.to_owned(),
-                    delivery.body["receivers"]["slack"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
+                    delivery["receivers"]["slack"].as_str().unwrap().to_owned()
                 )),
                 "{delivery:?}"
             );
@@ -868,7 +854,7 @@ async fn example_team_routing_lifecycle() {
         }
         server.expect_quiet().await;
     }
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     let general = include_str!("../examples/alertmanager.yml");
     let payments = include_str!("../examples/teams/payments/alertmanager.yml");
     assert!(general.contains("group_wait: 30s") && general.contains("group_interval: 5m"));
@@ -916,23 +902,32 @@ async fn example_team_routing_lifecycle() {
     check_calls(&mut server, "Fresh", "resolved", "new-log").await;
 }
 
-#[tokio::test]
-async fn restart_reopens_a_group_when_an_unseen_sibling_returns() {
+#[cfg(unix)]
+async fn restart_and_resolve_first_member() -> (Harness, Value, DateTime<Utc>) {
     let mut s = start().await;
     let a = alert("a");
     let b = alert("b");
     s.ingest(&[a.clone(), b.clone()]).await;
     expect_delivery(&mut s, PRIMARY, "firing", &["a", "b"]).await;
     s.stop().await;
+    let end = Utc::now();
     s.start().await;
-    s.ingest(&[resolved(a, Utc::now())]).await;
+    s.ingest(&[resolved(a, end)]).await;
     expect_delivery(&mut s, PRIMARY, "resolved", &["a"]).await;
+    (s, b, end)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_reopens_a_group_when_an_unseen_sibling_returns() {
+    let (mut s, b, _) = restart_and_resolve_first_member().await;
     s.ingest(std::slice::from_ref(&b)).await;
     expect_delivery(&mut s, PRIMARY, "firing", &["b"]).await;
     s.ingest(&[b]).await;
     s.expect_quiet().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn restart_ignores_resolution_from_a_previous_incident() {
     let mut s = start().await;
@@ -950,18 +945,10 @@ async fn restart_ignores_resolution_from_a_previous_incident() {
     expect_delivery(&mut s, PRIMARY, "resolved", &["a"]).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn restart_preserves_staggered_resolutions() {
-    let mut s = start().await;
-    let a = alert("a");
-    let b = alert("b");
-    s.ingest(&[a.clone(), b.clone()]).await;
-    expect_delivery(&mut s, PRIMARY, "firing", &["a", "b"]).await;
-    s.stop().await;
-    let end = Utc::now();
-    s.start().await;
-    s.ingest(&[resolved(a, end)]).await;
-    expect_delivery(&mut s, PRIMARY, "resolved", &["a"]).await;
+    let (mut s, b, end) = restart_and_resolve_first_member().await;
     s.expect_quiet().await;
     s.ingest(&[resolved(b, end)]).await;
     tokio::time::timeout(
@@ -974,7 +961,7 @@ async fn restart_preserves_staggered_resolutions() {
 
 #[tokio::test]
 async fn changing_continue_preserves_an_owed_sibling_resolution() {
-    let mut s = Harness::new().await;
+    let mut s = Harness::new();
     s.configure(PRIMARY, NO_REPEAT, "");
     let team = "route:\n  name: root\n  routes:\n    - {name: fast, selector: 'true', receivers: {slack: shared/primary}, continue: true}\n    - {name: slow, selector: 'true', receivers: {slack: shared/primary}, group_interval: 1500ms}";
     s.write_team("test", team);
@@ -998,7 +985,7 @@ async fn changing_continue_preserves_an_owed_sibling_resolution() {
 
 #[tokio::test]
 async fn repaired_team_uses_its_new_directory_during_partial_reload() {
-    let mut s = Harness::new().await;
+    let mut s = Harness::new();
     let general =
         "teams_dir: teams\nroute: {name: fallback, receivers: {slack: default}, group_wait: 0s}";
     let team =
@@ -1035,42 +1022,8 @@ async fn repaired_team_uses_its_new_directory_during_partial_reload() {
     let report = s.wait_for_reload().await;
     assert_eq!(report["retained"], json!(["second"]));
     s.ingest(&[alert("x")]).await;
-    let event = s.next_delivery().await.body;
+    let event = s.next_delivery().await;
     assert_eq!(event["receivers"]["slack"], "local");
     assert_eq!(event["node"], "repaired");
     assert_eq!(event["team"], "first");
-}
-#[tokio::test]
-async fn restart_preserves_batched_resolutions() {
-    let mut s = start().await;
-    let a = alert("a");
-    let b = alert("b");
-    s.ingest(&[a.clone(), b.clone()]).await;
-    expect_delivery(&mut s, PRIMARY, "firing", &["a", "b"]).await;
-    s.stop().await;
-    let end = Utc::now();
-    s.start().await;
-    s.ingest(&[resolved(a, end), resolved(b, end)]).await;
-    expect_delivery(&mut s, PRIMARY, "resolved", &["a", "b"]).await;
-}
-
-#[tokio::test]
-async fn equivalent_team_directory_paths_preserve_notification_history() {
-    let mut server = Harness::new().await;
-    let general = "teams_dir: teams\nroute: {name: fallback, receivers: {slack: fallback}, group_wait: 50ms, group_interval: 200ms}";
-    server.write_config(general);
-    server.write_team(
-        "ops",
-        "route: {name: root, routes: [{name: main, selector: 'true', receivers: {slack: local}}]}",
-    );
-    server.start().await;
-    server.ingest(&[alert("x")]).await;
-    assert_eq!(
-        server.next_delivery().await.body["receivers"]["slack"],
-        "local"
-    );
-    server.expect_quiet().await;
-    server.write_config(&general.replace(": teams", ": ./teams"));
-    server.wait_for_reload().await;
-    server.expect_quiet().await;
 }

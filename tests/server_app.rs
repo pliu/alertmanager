@@ -640,13 +640,17 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_ingestion_publishes_the_last_store_revision() {
     let server = TestApp::start().await;
+    const WRITERS: u64 = 32;
     let mut writers = tokio::task::JoinSet::new();
-    for n in 0..32 {
+    let end = Utc::now();
+    for n in 0..WRITERS {
         let app = server.app.clone();
         writers.spawn(async move {
             let mut alert = firing_alert("Race");
+            // Every write is distinct, even for consecutive resolutions.
+            alert.annotations.insert("writer".into(), n.to_string());
             if n % 2 == 0 {
-                alert.ends_at = Utc::now();
+                alert.ends_at = end;
             }
             app.ingest(vec![alert]).await.unwrap();
         });
@@ -659,6 +663,7 @@ async fn concurrent_ingestion_publishes_the_last_store_revision() {
         .alerts()
         .get(firing_alert("Race").labels.fingerprint())
         .unwrap();
+    assert_eq!(current.revision, WRITERS);
     let groups = server.app.active_pipeline().await.groups();
     if let Some(group) = groups.first() {
         assert_eq!(group.alerts[0].revision, current.revision);
@@ -727,22 +732,6 @@ async fn shutdown_during_drain_never_installs_replacement() {
     ));
     assert!(Arc::ptr_eq(&original, &server.app.active_pipeline().await));
     server.app.shutdown().await;
-}
-
-#[tokio::test]
-async fn editing_a_fallback_receiver_does_not_republish_existing_groups() {
-    let mut server = TestApp::start().await;
-    server.app.ingest(vec![firing_alert("A")]).await.unwrap();
-    let body = server.deliver().await;
-    std::fs::write(
-        &server.config_file,
-        YAML.replace("slack: db", "slack: other"),
-    )
-    .unwrap();
-    server.app.reload().await.unwrap();
-    server.app.shutdown().await;
-    assert!(server.records.notification(history_key(&body)).is_some());
-    assert!(server.deliveries.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]

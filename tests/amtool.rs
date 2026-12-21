@@ -84,7 +84,7 @@ fn json_output(result: &Output) -> Value {
 }
 
 async fn start_server() -> (Harness, String) {
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     server.write_config(CONFIG);
     server.write_team("data", TEAM);
     server.start().await;
@@ -596,7 +596,7 @@ route:
       selector: 'labels.severity == "critical"'
       receivers: {shared/log: target}
 "#;
-    let mut server = Harness::new().await;
+    let mut server = Harness::new();
     server.write_config(general);
     for id in ["db", "ops"] {
         server.write_team(id, team);

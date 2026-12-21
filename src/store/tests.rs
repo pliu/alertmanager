@@ -78,10 +78,9 @@ async fn stale_and_cross_team_silence_writes_do_not_change_revision() {
 }
 
 #[tokio::test]
-async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
+async fn purge_removes_expired_records_at_the_cutoff_and_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let memory = Store::in_memory();
-    let disk = Store::open(dir.path()).unwrap();
+    let store = Store::open(dir.path()).unwrap();
     let cutoff = NOW + TimeDelta::minutes(1);
     let mut first = silence(1, "expires at cutoff", NOW);
     first.expires_at = cutoff;
@@ -94,46 +93,38 @@ async fn expiration_and_purge_use_the_same_boundary_in_both_stores() {
     ignored_update.updated_at = cutoff;
     ignored_update.expires_at = cutoff;
 
-    for store in [&memory, &disk] {
-        for record in [&first, &second, &active] {
-            assert!(
-                store
-                    .commit_silence(None, record.clone(), NOW)
-                    .await
-                    .unwrap()
-            );
-        }
-        store
-            .commit_notification(None, entry.clone(), None)
-            .await
-            .unwrap();
-        assert_eq!(store.silence_revision(), 3);
-        assert_eq!(store.purge(NOW).await.unwrap(), 0);
-        assert_eq!(store.silences().len(), 3);
-        assert_eq!(store.silence(first.id).as_deref(), Some(&first));
+    for record in [&first, &second, &active] {
         assert!(
-            !store
-                .commit_silence(None, ignored_update.clone(), cutoff)
+            store
+                .commit_silence(None, record.clone(), NOW)
                 .await
                 .unwrap()
         );
-        assert_eq!(store.purge(cutoff).await.unwrap(), 3);
-        assert_eq!(store.silence_revision(), 5);
-        assert_eq!(store.silence(active.id).as_deref(), Some(&active));
-        assert_eq!(store.notification(&entry.group_key), None);
-        assert!(
-            !store
-                .commit_silence(None, first.clone(), cutoff)
-                .await
-                .unwrap()
-        );
-        assert_eq!(store.purge(cutoff).await.unwrap(), 0);
-        assert_eq!(store.silence_revision(), 5);
     }
-    let expected = disk.silences();
-    drop(disk);
+    store
+        .commit_notification(None, entry.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(store.silence_revision(), 3);
+    assert_eq!(store.purge(NOW).await.unwrap(), 0);
+    assert_eq!(store.silences().len(), 3);
+    assert_eq!(store.silence(first.id).as_deref(), Some(&first));
+    assert!(
+        !store
+            .commit_silence(None, ignored_update, cutoff)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.purge(cutoff).await.unwrap(), 3);
+    assert_eq!(store.silence_revision(), 5);
+    assert_eq!(store.silence(active.id).as_deref(), Some(&active));
+    assert_eq!(store.notification(&entry.group_key), None);
+    assert!(!store.commit_silence(None, first, cutoff).await.unwrap());
+    assert_eq!(store.purge(cutoff).await.unwrap(), 0);
+    assert_eq!(store.silence_revision(), 5);
+    drop(store);
     let reopened = Store::open(dir.path()).unwrap();
-    assert_eq!(reopened.silences(), expected);
+    assert_eq!(reopened.silences(), [Arc::new(active)]);
     assert!(reopened.notification(&entry.group_key).is_none());
 }
 

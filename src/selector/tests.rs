@@ -344,15 +344,15 @@ fn charges_each_append_in_list_macros() {
     );
 }
 
-#[test]
-fn selector_types_are_send_and_sync() {
+// These are compile-time constraints on the shared selector API.
+const _: fn() = || {
     fn assert_send_and_sync<T: Send + Sync>() {}
     assert_send_and_sync::<Selector>();
     assert_send_and_sync::<PairSelector>();
     assert_send_and_sync::<SelectorError>();
     assert_send_and_sync::<EvalError>();
     assert_send_and_sync::<LabelMap>();
-}
+};
 
 #[test]
 fn pair_selector_splits_the_overview_rule() {

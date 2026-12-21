@@ -248,44 +248,35 @@ route:
         }
         (tmp, path)
     }
-    #[test]
-    fn invalid_team_names_always_identify_the_general_file() {
-        let (tmp, path) = example();
-        fs::create_dir(tmp.path().join("teams/invalid.name")).unwrap();
-        for general in [GENERAL.to_owned(), GENERAL.replace("5s", "invalid")] {
-            fs::write(&path, general).unwrap();
-            assert!(
-                load(&path)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("alertmanager.yml:teams_dir")
-            );
-        }
-    }
 
     #[test]
-    fn team_root_receivers_are_invalid_and_independent_errors_are_collected() {
+    fn team_diagnostics_are_independent_of_general_compilation() {
         let (tmp, path) = example();
         let root = tmp.path().join("teams");
+        fs::create_dir(root.join("invalid.name")).unwrap();
         fs::write(
             root.join("payments/alertmanager.yml"),
-            LOCAL.replace("name: root", "name: root\n  receivers: {slack: ignored}"),
-        )
-        .unwrap();
-        let error = load(&path).unwrap_err().to_string();
-        assert!(
-            error.contains("payments/alertmanager.yml:route.receivers"),
-            "{error}"
-        );
-        fs::write(&path, GENERAL.replace("5s", "invalid")).unwrap();
+            "owner_groups: [ops, ops]\nroute: {name: root, receivers: {slack: ignored}, routes: [{name: page, selector: '(', mute_time_intervals: [business]}]}",
+        ).unwrap();
         fs::write(root.join("platform/alertmanager.yml"), "route: [").unwrap();
-        let error = load(&path).unwrap_err().to_string();
-        for field in [
-            "route.group_wait",
-            "payments/alertmanager.yml:route.receivers",
-            "platform/alertmanager.yml",
+        for (general, valid) in [
+            (GENERAL.to_owned(), true),
+            (GENERAL.replace("5s", "invalid"), false),
         ] {
-            assert!(error.contains(field), "{error}");
+            fs::write(&path, general).unwrap();
+            let error = load(&path).unwrap_err().to_string();
+            for field in [
+                "alertmanager.yml:teams_dir",
+                "payments/alertmanager.yml:owner_groups[1]",
+                "payments/alertmanager.yml:route.receivers",
+                "payments/alertmanager.yml:route.routes[0].selector",
+                "platform/alertmanager.yml",
+            ] {
+                assert!(error.contains(field), "{error}");
+            }
+            assert_eq!(error.contains("route.group_wait"), !valid, "{error}");
+            // Interval resolution requires the general configuration.
+            assert_eq!(error.contains("undefined time interval"), valid, "{error}");
         }
     }
 
@@ -318,20 +309,6 @@ route:
         assert!(partial.report.errors[0].contains("payments.bak"));
         fs::rename(dir.join("payments"), dir.join("payments.old")).unwrap();
         assert!(reload(&path, &partial).is_err());
-    }
-
-    #[test]
-    fn compiles_defaults_and_independent_maps() {
-        let (_tmp, path) = example();
-        let config = load(&path).unwrap();
-        assert!(config.warnings.is_empty());
-        assert_eq!(config.route.receivers["slack"], "other");
-        for team in config.teams.values() {
-            let branch = &team.root.routes[0];
-            assert_eq!(branch.group_wait, std::time::Duration::from_secs(5));
-            assert_eq!(branch.receivers["pagerduty"], "page");
-            assert_eq!(team.root.routes[1].receivers["slack"], "audit");
-        }
     }
 
     #[test]
@@ -421,6 +398,29 @@ route:
                 .to_string()
                 .contains("no team configurations")
         );
+    }
+
+    #[test]
+    fn equivalent_directory_paths_preserve_route_identity_and_settings() {
+        let (_tmp, path) = example();
+        let first = load(&path).unwrap();
+        fs::write(
+            &path,
+            GENERAL.replace("teams_dir: teams", "teams_dir: ./teams"),
+        )
+        .unwrap();
+        let reloaded = reload(&path, &first).unwrap();
+        for (id, team) in &first.teams {
+            let routes = &reloaded.teams[id].root.routes;
+            let labels = [("service".into(), "checkout".into())].into();
+            assert_eq!(
+                routes[0].group_key(&labels),
+                team.root.routes[0].group_key(&labels)
+            );
+            assert_eq!(routes[0].group_wait, std::time::Duration::from_secs(5));
+            assert_eq!(routes[1].receivers["slack"], "audit");
+        }
+        assert_eq!(reloaded.route.receivers["slack"], "other");
     }
 
     #[test]

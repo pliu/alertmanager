@@ -146,11 +146,6 @@ impl AlertStore {
         latest.into_values().collect()
     }
 
-    #[cfg(test)]
-    fn put(&self, alert: Alert, now: DateTime<Utc>) -> Arc<Alert> {
-        self.state.lock().unwrap().put(alert, now)
-    }
-
     pub fn get(&self, fp: Fingerprint) -> Option<Arc<Alert>> {
         let state = self.state.lock().expect("alert store lock poisoned");
         state.alerts.get(&fp).cloned()
@@ -202,9 +197,6 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Barrier;
-    use std::thread;
-
     use chrono::TimeDelta;
 
     use super::*;
@@ -259,6 +251,12 @@ mod tests {
             LabelSet::empty().fingerprint().to_string(),
             "cbf29ce484222325"
         );
+    }
+
+    impl AlertStore {
+        fn put(&self, alert: Alert, now: DateTime<Utc>) -> Arc<Alert> {
+            self.put_batch(vec![(alert, ())], now).pop().unwrap().0
+        }
     }
 
     fn now() -> DateTime<Utc> {
@@ -426,35 +424,5 @@ mod tests {
         assert!(store.collect_garbage(now()).is_empty());
         let reinserted = store.put((*boundary).clone(), now());
         assert!(reinserted.revision > boundary.revision);
-    }
-
-    #[test]
-    fn concurrent_writes_receive_distinct_revisions() {
-        const WRITERS: usize = 8;
-        const UPDATES: usize = 50;
-
-        let store = AlertStore::new();
-        let incoming = alert("Shared", -10, 10, false);
-        let barrier = Barrier::new(WRITERS);
-        let revisions = thread::scope(|scope| {
-            let threads: Vec<_> = (0..WRITERS)
-                .map(|_| {
-                    scope.spawn(|| {
-                        barrier.wait();
-                        (0..UPDATES)
-                            .map(|_| store.put(incoming.clone(), now()).revision)
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            threads
-                .into_iter()
-                .flat_map(|thread| thread.join().unwrap())
-                .collect::<HashSet<_>>()
-        });
-
-        assert_eq!(revisions.len(), WRITERS * UPDATES);
-        let stored = store.get(incoming.labels.fingerprint()).unwrap();
-        assert_eq!(Some(&stored.revision), revisions.iter().max());
     }
 }

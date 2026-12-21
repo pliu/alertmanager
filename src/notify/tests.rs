@@ -6,7 +6,7 @@ use super::{Change, FlushAlerts, transition, transition::Priority};
 use crate::queue::Notification;
 use crate::{
     alerts::{Alert, Fingerprint, test_support::labels},
-    config::{self, RouteConfig},
+    config,
     dispatch::{Flush, Router},
     store::NotificationEntry,
 };
@@ -42,26 +42,8 @@ fn fingerprints(alerts: &[Arc<Alert>]) -> BTreeSet<Fingerprint> {
     alerts.iter().map(|a| a.labels.fingerprint()).collect()
 }
 
-fn entry(firing: BTreeSet<Fingerprint>, now: DateTime<Utc>) -> NotificationEntry {
-    NotificationEntry {
-        group_key: r#"shared/fallback:{alertname="Down"}"#.into(),
-        firing: firing
-            .into_iter()
-            .map(|fp| {
-                (
-                    fp,
-                    crate::store::FiringMember {
-                        starts_at_ms: at(0).timestamp_millis(),
-                        expires_at_ms: at(3600).timestamp_millis(),
-                        needs_announcement: false,
-                    },
-                )
-            })
-            .collect(),
-        notified_at: now,
-        updated_at: now,
-        expires_at: now + TimeDelta::hours(1),
-    }
+fn announced(firing: &[Arc<Alert>]) -> NotificationEntry {
+    sent(run(None, firing, &[], &[], 0), firing, firing)
 }
 
 fn run(
@@ -101,120 +83,68 @@ fn run(
 fn sent(
     decision: Option<Change>,
     expected_alerts: &[Arc<Alert>],
-    expected_firing: &[Arc<Alert>],
-) -> BTreeSet<Fingerprint> {
+    expected_history: &[Arc<Alert>],
+) -> NotificationEntry {
     let change = decision.expect("expected a send");
     assert_eq!(change.outgoing.len(), expected_alerts.len());
     for ((_, actual), expected) in change.outgoing.iter().zip(expected_alerts) {
         assert!(Arc::ptr_eq(actual, expected));
     }
-    let firing = fingerprints(expected_firing);
-    for fp in &firing {
-        assert!(change.next.firing.contains_key(fp));
-    }
-    firing
-}
-
-fn snapshot(
-    flush: &Flush,
-    alerts: &[Arc<Alert>],
-    url: &str,
-    previous: Option<&NotificationEntry>,
-    limit: usize,
-) -> Result<Notification, super::snapshot::SnapshotError> {
-    let outgoing = alerts
-        .iter()
-        .map(|a| {
-            let p = if !a.is_firing(flush.now) {
-                Priority::Resolved
-            } else if previous.is_some_and(|e| e.firing.contains_key(&a.labels.fingerprint())) {
-                Priority::Repeat
-            } else {
-                Priority::New
-            };
-            (p, a.clone())
-        })
-        .collect();
-    Notification::snapshot(flush, outgoing, url, limit)
+    assert_eq!(
+        change.next.firing.keys().copied().collect::<BTreeSet<_>>(),
+        fingerprints(expected_history)
+    );
+    change.next
 }
 
 #[test]
 fn notification_lifecycle() {
     let a = alert("n1", 0, 30);
     let b = alert("n2", 20, 70);
-    let a_again = alert("n1", 80, 100);
     let first = [a.clone()];
     let both = [a.clone(), b.clone()];
     let remaining = [b.clone()];
-    let firing_again = [a_again];
 
-    let firing = sent(run(None, &first, &[], &[], 0), &first, &first);
-    let log = entry(firing, at(0));
+    let log = announced(&first);
     assert!(run(Some(&log), &first, &[], &[], 10).is_none());
-
-    let firing = sent(run(Some(&log), &both, &[], &[], 20), &both, &both);
-    let log = entry(firing, at(20));
-    let firing = sent(
+    let log = sent(run(Some(&log), &both, &[], &[], 20), &both, &both);
+    let log = sent(
         run(Some(&log), &remaining, &first, &[], 30),
         &[b, a],
         &remaining,
     );
-    let log = entry(firing, at(30));
 
-    // With 10-second group flushes, the 25-second repeat first applies at t=60.
-    for seconds in [40, 50] {
-        assert!(run(Some(&log), &remaining, &[], &[], seconds).is_none());
-    }
-    sent(
+    // The repeat interval is measured from the last publication.
+    assert!(run(Some(&log), &remaining, &[], &[], 54).is_none());
+    let log = sent(
         run(Some(&log), &remaining, &[], &[], 55),
         &remaining,
         &remaining,
     );
-    let firing = sent(
-        run(Some(&log), &remaining, &[], &[], 60),
-        &remaining,
-        &remaining,
-    );
-    let log = entry(firing, at(60));
-
-    let firing = sent(run(Some(&log), &[], &remaining, &[], 70), &remaining, &[]);
-    let log = entry(firing, at(70));
-    sent(
-        run(Some(&log), &firing_again, &[], &[], 80),
-        &firing_again,
-        &firing_again,
-    );
+    let log = sent(run(Some(&log), &[], &remaining, &[], 70), &remaining, &[]);
+    let again = [alert("n1", 80, 100)];
+    sent(run(Some(&log), &again, &[], &[], 80), &again, &again);
 }
 
 #[test]
 fn unnotified_resolutions_and_empty_repeats_are_skipped() {
     let resolved = [alert("n1", 0, 10)];
     assert!(run(None, &[], &resolved, &[], 10).is_none());
-    let log = entry(fingerprints(&[alert("n2", 0, 100)]), at(0));
+    let log = announced(&[alert("n2", 0, 100)]);
     assert!(run(Some(&log), &[], &resolved, &[], 25).is_none());
 }
 
 #[test]
 fn records_resolutions_without_sending_when_muted() {
-    let unmuted = [alert("n1", 0, 10)];
     let muted = [alert("n2", 0, 10)];
-    let still_firing = [alert("n3", 0, 100)];
-    let log = entry(
-        fingerprints(&[
-            unmuted[0].clone(),
-            muted[0].clone(),
-            still_firing[0].clone(),
-        ]),
-        at(0),
-    );
-
-    let expected = fingerprints(&[unmuted[0].clone(), still_firing[0].clone()]);
+    let sibling = alert("n3", 0, 100);
+    let log = announced(&[muted[0].clone(), sibling.clone()]);
     let change = run(Some(&log), &[], &[], &muted, 25).unwrap();
     assert!(change.outgoing.is_empty());
     let updated = change.next;
     assert_eq!(
         updated.firing.keys().copied().collect::<BTreeSet<_>>(),
-        expected
+        fingerprints(std::slice::from_ref(&sibling))
     );
 
     // Unmuting after resolution never sends the ended alert.
@@ -223,14 +153,14 @@ fn records_resolutions_without_sending_when_muted() {
     sent(
         run(Some(&updated), &firing_again, &[], &[], 35),
         &firing_again,
-        &firing_again,
+        &[firing_again[0].clone(), sibling],
     );
 }
 
 #[test]
 fn sending_takes_precedence_over_recording_and_filters_resolutions() {
     let known_resolved = [alert("n1", 0, 10), alert("n2", 0, 10), alert("n3", 0, 10)];
-    let log = entry(fingerprints(&known_resolved), at(0));
+    let log = announced(&known_resolved);
     let firing = [alert("n4", 10, 100)];
     let resolved = [known_resolved[0].clone(), alert("n5", 0, 10)];
     let muted = &known_resolved[1..2];
@@ -238,31 +168,13 @@ fn sending_takes_precedence_over_recording_and_filters_resolutions() {
     sent(
         run(Some(&log), &firing, &resolved, muted, 10),
         &[firing[0].clone(), resolved[0].clone()],
-        &firing,
+        &[firing[0].clone(), known_resolved[2].clone()],
     );
 
     // An expired repeat interval takes precedence over recording muted resolutions.
-    let log = entry(fingerprints(&[firing[0].clone(), muted[0].clone()]), at(0));
+    let firing = [alert("n4", 0, 100)];
+    let log = announced(&[firing[0].clone(), muted[0].clone()]);
     sent(run(Some(&log), &firing, &[], muted, 25), &firing, &firing);
-}
-
-#[test]
-fn unmuted_firing_alert_sends_when_forgotten_or_repeat_is_due() {
-    let unmuted = [alert("n1", 0, 100)];
-    let original = entry(fingerprints(&unmuted), at(0));
-    assert!(run(Some(&original), &[], &[], &[], 10).is_none());
-    assert!(run(Some(&original), &unmuted, &[], &[], 24).is_none());
-    sent(
-        run(Some(&original), &unmuted, &[], &[], 25),
-        &unmuted,
-        &unmuted,
-    );
-
-    let other = [alert("n2", 10, 100)];
-    let firing = sent(run(Some(&original), &other, &[], &[], 10), &other, &other);
-    let updated = entry(firing, at(10));
-    let both = [unmuted[0].clone(), other[0].clone()];
-    sent(run(Some(&updated), &both, &[], &[], 20), &both, &both);
 }
 
 #[test]
@@ -270,7 +182,7 @@ fn unreplayed_members_keep_their_original_deadlines() {
     let a = alert("a", 0, 9000);
     let b = alert("b", 0, 9000);
     let fp = b.labels.fingerprint();
-    let mut previous = entry(fingerprints(&[a.clone(), b]), at(0));
+    let mut previous = announced(&[a.clone(), b]);
     let retired = run(Some(&previous), &[], &[], &[alert("a", 0, 1)], 1)
         .unwrap()
         .next;
@@ -280,7 +192,7 @@ fn unreplayed_members_keep_their_original_deadlines() {
     );
     for time in [25, 3500] {
         let change = run(Some(&previous), std::slice::from_ref(&a), &[], &[], time).unwrap();
-        previous = serde_json::from_slice(&serde_json::to_vec(&change.next).unwrap()).unwrap();
+        previous = change.next;
         assert_eq!(
             previous.firing[&fp].expires_at_ms,
             at(3600).timestamp_millis()
@@ -313,7 +225,13 @@ fn flush(alerts: Vec<Arc<Alert>>, now: DateTime<Utc>) -> Flush {
 #[test]
 fn snapshot_round_trips_with_frozen_status() {
     let flush = flush(vec![alert("n1", 0, 100)], at(0));
-    let event = snapshot(&flush, &flush.alerts, URL, None, usize::MAX).unwrap();
+    let event = Notification::snapshot(
+        &flush,
+        vec![(Priority::New, flush.alerts[0].clone())],
+        URL,
+        usize::MAX,
+    )
+    .unwrap();
     let json = serde_json::to_value(&event).unwrap();
     assert_eq!(json["version"], 4);
     assert_eq!(json["team"], serde_json::Value::Null);
@@ -345,17 +263,14 @@ fn message_includes_all_selected_alerts_and_computes_status_across_the_group() {
     let resolved = annotated("n4", -5, 20);
     let mut tied = [&a, &b];
     tied.sort_by_key(|a| a.labels.fingerprint());
-    let flush = flush(
-        vec![
-            resolved.clone(),
-            later.clone(),
-            tied[1].clone(),
-            tied[0].clone(),
-        ],
-        at(20),
-    );
-
-    let event = snapshot(&flush, &flush.alerts, URL, None, usize::MAX).unwrap();
+    let outgoing = vec![
+        (Priority::Resolved, resolved.clone()),
+        (Priority::New, later.clone()),
+        (Priority::New, tied[1].clone()),
+        (Priority::New, tied[0].clone()),
+    ];
+    let flush = flush(outgoing.iter().map(|(_, a)| a.clone()).collect(), at(20));
+    let event = Notification::snapshot(&flush, outgoing, URL, usize::MAX).unwrap();
     let message = serde_json::to_value(&event).unwrap();
     assert_eq!(message["status"], "firing");
     assert_eq!(
@@ -382,10 +297,14 @@ fn message_includes_all_selected_alerts_and_computes_status_across_the_group() {
         assert_eq!(event.full_annotations(member), expected.annotations);
     }
 
-    // An alert ending exactly at flush time is resolved, even with only resolved alerts selected.
-    let selected = [resolved];
-    let message =
-        serde_json::to_value(snapshot(&flush, &selected, URL, None, usize::MAX).unwrap()).unwrap();
+    let only_resolved = Notification::snapshot(
+        &flush,
+        vec![(Priority::Resolved, resolved)],
+        URL,
+        usize::MAX,
+    )
+    .unwrap();
+    let message = serde_json::to_value(only_resolved).unwrap();
     assert_eq!(message["status"], "resolved");
     assert_eq!(message["alerts"][0]["status"], "resolved");
     assert_eq!(message["alerts"][0]["endsAt"], "2026-01-01T10:00:20.000Z");
@@ -420,6 +339,9 @@ time_intervals:
       receivers: {slack: shared/db}
       mute_time_intervals: [morning, midday]
       active_time_intervals: [afternoon, office]
+    - name: morning-only
+      selector: 'labels.alertname == "Morning"'
+      mute_time_intervals: [morning]
 "#,
     )
     .unwrap();
@@ -436,14 +358,7 @@ time_intervals:
     assert!(route.muted_by_time(at(7200)).is_empty());
     assert_eq!(route.muted_by_time(at(7 * 3600)), ["afternoon", "office"]);
 
-    let mute_only = RouteConfig {
-        mute_time_intervals: vec![config.time_intervals["morning"].clone()],
-        ..RouteConfig::default()
-    };
-    config.route = mute_only.into_fallback();
-    let route = Router::from_config(&config)
-        .find(&labels(&[("alertname", "Up")]))
-        .remove(0);
+    let route = router.find(&labels(&[("alertname", "Morning")])).remove(0);
     assert_eq!(route.muted_by_time(at(0)), ["morning"]);
     assert!(route.muted_by_time(at(3600)).is_empty());
 }
@@ -461,18 +376,19 @@ fn external_url_normalizes_the_path_only() {
 fn history_expires_before_purge_and_retirement_cannot_revive_a_member() {
     let a = alert("a", 0, 1);
     let b = alert("b", 0, 100);
-    let mut old = entry(fingerprints(&[a.clone(), b.clone()]), at(40));
-    old.expires_at = at(90);
+    let mut old = announced(&[a.clone(), b.clone()]);
+    // Both expirations precede the repeat deadline at t=25.
+    old.expires_at = at(20);
     old.firing
         .get_mut(&b.labels.fingerprint())
         .unwrap()
-        .expires_at_ms = at(50).timestamp_millis();
+        .expires_at_ms = at(10).timestamp_millis();
     let muted = [a.clone()];
     let firing = [b];
-    let retired = run(Some(&old), &[], &[], &muted, 51).unwrap().next;
+    let retired = run(Some(&old), &[], &[], &muted, 11).unwrap().next;
     assert!(retired.firing.is_empty());
-    sent(run(Some(&old), &firing, &[], &muted, 51), &firing, &firing);
-    assert!(run(Some(&old), &[], &[a], &[], 90).is_none());
+    sent(run(Some(&old), &firing, &[], &muted, 11), &firing, &firing);
+    assert!(run(Some(&old), &[], &[a], &[], 20).is_none());
 }
 
 mod publishing;
@@ -482,10 +398,10 @@ fn a_sibling_publication_does_not_forget_muted_firings() {
     let a = alert("a", 0, 10);
     let b = alert("b", 0, 90);
     let hidden = alert("never-published", 0, 10);
-    let old = entry(fingerprints(std::slice::from_ref(&a)), at(0));
+    let old = announced(std::slice::from_ref(&a));
     let group = flush(vec![a.clone(), b.clone(), hidden.clone()], at(5));
     let classified = FlushAlerts {
-        firing: vec![b],
+        firing: vec![b.clone()],
         muted_firing: vec![a.labels.fingerprint(), hidden.labels.fingerprint()],
         ..Default::default()
     };
@@ -501,7 +417,7 @@ fn a_sibling_publication_does_not_forget_muted_firings() {
     sent(
         run(Some(&saved), &[], &[a.clone(), hidden], &[], 11),
         &[a],
-        &[],
+        &[b],
     );
 }
 
@@ -510,7 +426,7 @@ fn shorter_intervals_preserve_unseen_member_deadline() {
     let a = alert("a", 0, 9000);
     let b = alert("b", 0, 9000);
     let fp = b.labels.fingerprint();
-    let original = entry(fingerprints(&[a.clone(), b]), at(0));
+    let original = announced(&[a.clone(), b]);
     let observed = a.labels.fingerprint();
     let mut partial = flush(vec![a.clone()], at(10));
     let opts = &mut Arc::make_mut(&mut partial.route).options;
@@ -557,9 +473,18 @@ fn byte_budget_prioritizes_changes_and_counts_exact_json_bytes() {
     let repeat = alert("repeat", -10, 100);
     let resolved = alert("ended", -5, 2);
     let new = alert("new-東京\"\n", 0, 100);
-    let previous = entry(fingerprints(&[repeat.clone(), resolved.clone()]), at(0));
+    let previous = announced(&[repeat.clone(), resolved.clone()]);
+    let change = run(
+        Some(&previous),
+        &[repeat.clone(), new.clone()],
+        std::slice::from_ref(&resolved),
+        &[],
+        3,
+    )
+    .unwrap();
     let group = flush(vec![repeat, resolved, new], at(3));
-    let snapshot = |limit| snapshot(&group, &group.alerts, URL, Some(&previous), limit).unwrap();
+    let snapshot =
+        |limit| Notification::snapshot(&group, change.outgoing.clone(), URL, limit).unwrap();
     let full = snapshot(usize::MAX);
     let len = |event: &Notification| serde_json::to_vec(event).unwrap().len();
     assert_eq!(
@@ -570,6 +495,7 @@ fn byte_budget_prioritizes_changes_and_counts_exact_json_bytes() {
         ),
         (2, 1, 0)
     );
+    assert_eq!(full.status, crate::queue::Status::Firing);
     for omitted in 0..=3 {
         // The oldest is a repeat, followed by a resolution, then a new firing.
         let mut expected = full.clone();
@@ -578,11 +504,7 @@ fn byte_budget_prioritizes_changes_and_counts_exact_json_bytes() {
         let limit = len(&expected);
         let actual = snapshot(limit);
         assert_eq!(len(&actual), limit);
-        assert_eq!(actual.alerts, expected.alerts);
-        assert_eq!(actual.truncated_alerts, omitted);
-        assert_eq!(actual.common_labels, full.common_labels);
-        assert_eq!(actual.common_annotations, full.common_annotations);
-        assert_eq!(actual.status, crate::queue::Status::Firing);
+        assert_eq!(actual, expected);
         assert!(len(&snapshot(limit - 1)) < limit);
     }
 }
@@ -594,14 +516,18 @@ fn omits_large_members_and_accounts_for_changes_in_truncation_digits() {
     let mut members = vec![huge];
     members.extend((0..10).map(|index| alert(&format!("n{index}"), index, 100)));
     let group = flush(members, at(10));
-    let snapshot = |limit| snapshot(&group, &group.alerts, URL, None, limit).unwrap();
+    let outgoing: Vec<_> = group
+        .alerts
+        .iter()
+        .map(|a| (Priority::New, a.clone()))
+        .collect();
+    let snapshot = |limit| Notification::snapshot(&group, outgoing.clone(), URL, limit).unwrap();
     let mut expected = snapshot(usize::MAX);
     expected.alerts = expected.alerts[1..3].to_vec();
     expected.truncated_alerts = 9;
     let limit = serde_json::to_vec(&expected).unwrap().len();
     let actual = snapshot(limit);
-    assert_eq!(actual.alerts, expected.alerts);
-    assert_eq!(actual.truncated_alerts, 9);
+    assert_eq!(actual, expected);
     assert_eq!(actual.firing_count, 11);
     assert_eq!(snapshot(limit - 1).truncated_alerts, 10);
 }
