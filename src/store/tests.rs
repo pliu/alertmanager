@@ -403,6 +403,43 @@ fn store_with_sync_fault(data_dir: &Path) -> (Store, Arc<AtomicUsize>) {
 }
 
 #[tokio::test]
+async fn http_expiration_recovers_a_create_missing_from_memory() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, fault) = store_with_sync_fault(dir.path());
+    let record = silence(1, "ambiguous", NOW);
+    fault.store(2, Ordering::Relaxed);
+    assert!(matches!(
+        store.commit_silence(None, record.clone(), NOW).await,
+        Err(StoreError::Io(_))
+    ));
+    assert!(store.silence(record.id).is_none());
+    let store = Arc::new(store);
+    let path = Path::new("examples/alertmanager.yml");
+    let (queue, _) = crate::queue::in_memory(1.try_into().unwrap());
+    let app = Arc::new(crate::pipeline::App::new(
+        path.into(),
+        crate::config::load(path).unwrap(),
+        store.clone(),
+        Arc::new(crate::time::TokioClock::new(NOW)),
+        "http://localhost/".parse().unwrap(),
+        std::time::Duration::from_secs(3600),
+        queue,
+    ));
+    let req = Request::delete(format!("/api/v2/silence/{}", record.id))
+        .body(Body::empty())
+        .unwrap();
+    let response = crate::api::router(app.clone()).oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(store.silence(record.id).unwrap().ends_at < record.ends_at);
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn failed_commit_leaves_cached_value_and_revision_unchanged() {
     // Fail before and after redb publishes the new primary commit slot.
     for fail_at in [1, 2] {

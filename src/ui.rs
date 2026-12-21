@@ -1,5 +1,5 @@
 use axum::Router;
-use axum::extract::Path;
+use axum::extract::{OriginalUri, Path};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
@@ -14,7 +14,20 @@ struct Assets;
 
 pub(crate) fn router() -> Router {
     Router::new()
-        .route("/", get(|| async { file("index.html") }))
+        .route(
+            "/",
+            get(|OriginalUri(uri): OriginalUri| async move {
+                if !uri.path().ends_with('/') {
+                    let mut target = format!("{}/", uri.path());
+                    if let Some(query) = uri.query() {
+                        target.push('?');
+                        target.push_str(query);
+                    }
+                    return axum::response::Redirect::permanent(&target).into_response();
+                }
+                file("index.html")
+            }),
+        )
         .route("/ui/", get(|| async { StatusCode::NOT_FOUND }))
         .route(
             "/ui/{*path}",

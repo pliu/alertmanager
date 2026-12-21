@@ -66,6 +66,9 @@ impl Site {
             .await
             .unwrap();
         let status = res.status();
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            assert_eq!(res.headers()["content-type"], "application/json");
+        }
         let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         assert_eq!(
             status.as_u16(),
@@ -73,6 +76,9 @@ impl Site {
             "{path} {}",
             String::from_utf8_lossy(&bytes)
         );
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            serde_json::from_slice::<String>(&bytes).unwrap();
+        }
         if status == StatusCode::OK && !bytes.is_empty() {
             serde_json::from_slice(&bytes).unwrap()
         } else {
@@ -137,6 +143,12 @@ async fn public_silences_can_only_be_changed_by_their_owner_or_admin() {
     let mut input = json!({"team":"ops","selector":"labels.alertname == 'Both'","createdBy":"other","endsAt":"2099-01-01T00:00:00Z","comment":"test"});
     let path = "/api/v2/silences";
     site.ask(None, "POST", path, input.clone(), 401).await;
+    let mut missing = input.clone();
+    missing["team"] = json!("gone");
+    for group in ["operators", "admins"] {
+        site.ask(Some(group), "POST", path, missing.clone(), 400)
+            .await;
+    }
     site.ask(Some("developers"), "POST", path, input.clone(), 403)
         .await;
     let result = site
@@ -173,4 +185,41 @@ async fn public_silences_can_only_be_changed_by_their_owner_or_admin() {
         .await;
     site.ask(Some("admins"), "DELETE", &item, Value::Null, 200)
         .await;
+}
+
+#[tokio::test]
+async fn proxy_redirects_the_bare_prefix_and_returns_json_for_browser_rejections() {
+    let site = Site::new();
+    let response = site
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/alertmanager?x=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(response.headers()["location"], "/alertmanager/?x=1");
+    let response = site
+        .router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/alertmanager/api/v2/silences")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(
+        serde_json::from_slice::<String>(&to_bytes(response.into_body(), 512).await.unwrap())
+            .unwrap(),
+        "Forbidden"
+    );
 }

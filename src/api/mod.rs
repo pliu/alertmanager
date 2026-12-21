@@ -75,10 +75,10 @@ async fn read_json_body(request: Request) -> Result<Bytes, ApiError> {
 
 async fn access(
     State(app): State<Arc<App>>,
-    principal: Principal,
+    principal: Result<Principal, StatusCode>,
 ) -> Result<Json<Access>, ApiError> {
     let config = app.incoming_config().await;
-    Ok(Json(principal.access(&config)?))
+    Ok(Json(principal?.access(&config)?))
 }
 
 async fn receivers(State(app): State<Arc<App>>) -> Json<Vec<model::Receiver>> {

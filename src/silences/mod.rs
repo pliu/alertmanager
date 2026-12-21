@@ -160,6 +160,16 @@ impl Silences {
         .await
     }
 
+    /// Ownership checks for mutations must see recovered writes, including
+    /// an ambiguous create that is still missing from the memory snapshot.
+    pub(crate) async fn get_for_update(&self, id: Uuid) -> Result<Arc<Silence>, SilenceError> {
+        self.inner
+            .store
+            .silence_for_update(id)
+            .await?
+            .ok_or(SilenceError::NotFound)
+    }
+
     pub fn get(&self, id: Uuid) -> Option<Arc<Silence>> {
         self.inner.store.silence(id)
     }

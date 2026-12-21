@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::auth::Principal;
+use crate::auth::{Access, Principal};
 use crate::pipeline::App;
 use crate::silences::{SilenceError, SilenceInput, SilenceState, state};
 use crate::store::Silence;
@@ -53,21 +53,17 @@ impl SilenceRequest<Timestamp> {
 
 pub(super) async fn set(
     State(app): State<Arc<App>>,
-    principal: Principal,
+    principal: Result<Principal, StatusCode>,
     request: Request,
 ) -> Result<Json<SilenceResult>, ApiError> {
+    let principal = principal?;
     let body = read_json_body(request).await?;
     let (mut input, expected) = SilenceRequest::parse(&body)?;
     let config = app.incoming_config().await;
     let access = principal.access(&config)?;
+    App::validate_silence_team(&config, &input).map_err(silence_error)?;
     if let Some(id) = input.id {
-        let existing = app
-            .silences()
-            .get(id)
-            .ok_or_else(|| silence_error(SilenceError::NotFound))?;
-        if !access.owns(&existing.team) {
-            return Err(StatusCode::FORBIDDEN.into());
-        }
+        let existing = owned_silence(&app, &access, id).await?;
         if access.user.is_some() {
             input.created_by = existing.created_by.clone();
         }
@@ -78,7 +74,8 @@ pub(super) async fn set(
         return Err(StatusCode::FORBIDDEN.into());
     }
     let id = app
-        .set_silence(input, expected)
+        .silences()
+        .set_if_current(input, expected)
         .await
         .map_err(silence_error)?;
     Ok(Json(SilenceResult { id: id.to_string() }))
@@ -98,21 +95,28 @@ pub(super) async fn get(
     Ok(Json(silence_view(&silence, now)))
 }
 
-pub(super) async fn expire(
-    State(app): State<Arc<App>>,
-    principal: Principal,
-    path: Result<Path<String>, PathRejection>,
-) -> Result<StatusCode, ApiError> {
-    let id = path_id(path)?;
-    let config = app.incoming_config().await;
-    let access = principal.access(&config)?;
+async fn owned_silence(app: &App, access: &Access, id: Uuid) -> Result<Arc<Silence>, ApiError> {
     let existing = app
         .silences()
-        .get(id)
-        .ok_or_else(|| silence_error(SilenceError::NotFound))?;
+        .get_for_update(id)
+        .await
+        .map_err(silence_error)?;
     if !access.owns(&existing.team) {
         return Err(StatusCode::FORBIDDEN.into());
     }
+    Ok(existing)
+}
+
+pub(super) async fn expire(
+    State(app): State<Arc<App>>,
+    principal: Result<Principal, StatusCode>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<StatusCode, ApiError> {
+    let principal = principal?;
+    let id = path_id(path)?;
+    let config = app.incoming_config().await;
+    let access = principal.access(&config)?;
+    owned_silence(&app, &access, id).await?;
     app.silences().expire(id).await.map_err(silence_error)?;
     Ok(StatusCode::OK)
 }
