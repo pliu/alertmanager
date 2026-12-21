@@ -174,13 +174,7 @@ impl<'a> Publication<'a> {
         metrics: &'a PublishMetrics,
         event: &crate::notification_event::Notification,
     ) -> Self {
-        let route = [
-            event
-                .team
-                .clone()
-                .unwrap_or_else(|| crate::team::Scope::Shared.name().into()),
-            event.node.clone(),
-        ];
+        let route = [event.team_name().to_owned(), event.node.clone()];
         metrics.routes.record(&route, |c| c.started += 1);
         Self {
             metrics,

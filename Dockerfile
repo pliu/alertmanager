@@ -10,10 +10,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp target/release/alertmanager target/release/amtool /usr/local/bin/
 
 FROM build AS project
-COPY examples ./examples
+# Reuse production dependencies. Cargo examples also enable test features.
+COPY examples/kind_config.rs ./src/bin/kind_config.rs
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo run -j 2 --locked --release --example kind_config > /values.json
+    cargo build -j 2 --locked --release --bin kind_config && \
+    cp target/release/kind_config /usr/local/bin/
+COPY examples ./examples
+RUN kind_config > /values.json
 
 FROM scratch AS kind-config
 COPY --from=project /values.json /

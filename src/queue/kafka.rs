@@ -112,7 +112,7 @@ async fn deliver(
     let failed = |error: Error| {
         tracing::warn!(
             %error, epoch = %event.id.epoch, sequence = event.id.sequence,
-            team = event.team.as_deref().unwrap_or(crate::team::Scope::Shared.name()),
+            team = event.team_name(),
             node = %event.node, payload_bytes, key_bytes = event.group_key.len(),
             "Kafka delivery failed"
         );

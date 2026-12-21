@@ -114,7 +114,7 @@ flowchart LR
 - `selector` is used by `config`, `silences`, `inhibition`, `dispatch` and `api`. Both `selector` and `alerts` use the CEL label map from `labels`.
 - `config` produces one immutable `Config`. Each pipeline shares its compiled nodes with its dispatcher. Reload replaces the pipeline while one publisher continues draining committed events.
 - The alert store, the state store and silences live for the whole process and survive reloads.
-- The dispatcher caches route targets and matching inhibition source keys by fingerprint within one generation. The pipeline merges alert revisions in submission order. Dispatch updates inhibition sources and group membership together.
+- The dispatcher caches route targets and matching inhibition source keys by fingerprint within one generation. The pipeline submits batches to the alert store in registration order. The store merges all revisions under one lock. Dispatch updates inhibition sources and group membership together.
 - API queries and metrics use the same suppression calculation. Inhibition is global. A silence suppresses the aggregate alert only when every selected team silences it. Group views also apply that node’s time windows. The API router owns its filter cache.
 - During reload, the replacement accepts submissions while the previous generation drains. Each group tracks inherited members so it can discard completed resolutions without losing a replay accepted during drain.
 - The publisher reads committed outbox heads concurrently with ordinary writes. Only recovery replaces the redb handle. Queue acceptance and the later removal of an outbox event are separate operations.

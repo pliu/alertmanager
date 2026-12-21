@@ -39,7 +39,7 @@ impl Alert {
 
 pub struct AlertStore;
 impl AlertStore {
-    pub(crate) fn put(&self, alert: Alert, now: DateTime<Utc>) -> Arc<Alert>;
+    pub(crate) fn put_batch<T>(&self, batch: Vec<(Alert, T)>, now: DateTime<Utc>) -> Vec<(Arc<Alert>, T)>;
     pub fn get(&self, fp: Fingerprint) -> Option<Arc<Alert>>;
     /// Firing alerts, ordered by fingerprint.
     pub fn firing(&self, now: DateTime<Utc>) -> Vec<Arc<Alert>>;
@@ -53,7 +53,7 @@ impl AlertStore {
 
 ## Interactions
 
-- `App::ingest` calls `put` and publishes the highest revision per fingerprint in each batch to `inhibition` and `dispatch`.
+- `Alert::from_input` applies the same defaults to alert ingestion and dry runs. Ingestion passes alerts and their planned routes to `put_batch`. The store returns each fingerprint’s final revision and the metadata of its last occurrence. The dispatcher publishes these revisions to groups and the inhibitor.
 - `api` lists alerts with `firing`.
 - `server` calls `collect_garbage` every minute and passes the result on to `inhibition`. It gives the remaining fingerprints to `silences` for cache cleanup.
 
@@ -67,7 +67,7 @@ Two label sets with the same fingerprint are treated as the same alert. The orig
 
 ### Storing an alert
 
-The store is a map from fingerprint to `Arc<Alert>` behind one lock, which is never held while waiting for anything. `put` assigns `updated_at` and the next `revision`. If the store already has the alert, it merges:
+The store is a map from fingerprint to `Arc<Alert>` behind one lock, which is never held while waiting for anything. `put_batch` holds that lock once while applying all inputs in order. Each accepted change receives `updated_at` and the next `revision`. If the store already has the alert, it merges:
 
 | Existing alert | New alert | Result |
 |---|---|---|

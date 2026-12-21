@@ -601,26 +601,9 @@ fn stamped(store: &Store, mut draft: Notification, sequence: u64) -> Notificatio
     draft
 }
 
-fn decision() -> (NotificationEntry, Notification) {
+pub(crate) fn decision() -> (NotificationEntry, Notification) {
     let history = notification("group", NOW);
-    let event = Notification {
-        version: Notification::VERSION,
-        firing_count: 0,
-        resolved_count: 0,
-        truncated_alerts: 0,
-        id: NotificationId::UNASSIGNED,
-        created_at: NOW,
-        team: Some("ops".into()),
-        node: "page".into(),
-        group_key: "group".into(),
-        group_labels: Default::default(),
-        receivers: [("slack".into(), "#ops".into())].into(),
-        status: crate::notification_event::Status::Firing,
-        common_labels: Default::default(),
-        common_annotations: Default::default(),
-        external_url: String::new(),
-        alerts: vec![],
-    };
+    let event = Notification::example();
     (history, event)
 }
 

@@ -68,7 +68,7 @@ impl Principal {
         if self.name.is_none()
             && (config.admin_groups.is_some()
                 || config.owner_groups.is_some()
-                || config.teams.values().any(|t| t.owner_groups.is_some()))
+                || config.teams.values().any(|t| t.owner_groups().is_some()))
         {
             return Err(StatusCode::UNAUTHORIZED);
         }
@@ -78,14 +78,14 @@ impl Principal {
             user: self.name,
             writable: BTreeSet::new(),
         };
-        let mut add = |scope: Scope, owners: &Option<BTreeSet<String>>| {
-            if access.admin || owners.as_ref().is_some_and(member) {
+        let mut add = |scope: Scope, owners: Option<&BTreeSet<String>>| {
+            if access.admin || owners.is_some_and(member) {
                 access.writable.insert(scope);
             }
         };
-        add(Scope::Shared, &config.owner_groups);
+        add(Scope::Shared, config.owner_groups.as_ref());
         for (team, tree) in &config.teams {
-            add(Scope::Team(team.clone()), &tree.owner_groups);
+            add(Scope::Team(team.clone()), tree.owner_groups());
         }
         Ok(access)
     }

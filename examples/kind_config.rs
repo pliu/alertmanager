@@ -30,7 +30,7 @@ fn project(source: &Path) -> Result<BTreeMap<String, String>> {
             "platform" => Some("team-b"),
             _ => None,
         };
-        let team_doc = document(&declaration.path, owner)?;
+        let team_doc = document(declaration.path(), owner)?;
         files.insert(
             format!("team-{team}.yml"),
             serde_yaml_ng::to_string(&team_doc)?,

@@ -351,3 +351,6 @@ impl FlushMetrics {
         self.outcomes.with_label_values(&[outcome]).get()
     }
 }
+
+#[cfg(test)]
+mod tests;

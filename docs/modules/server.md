@@ -33,7 +33,7 @@ The `alertmanager` binary. It reads flags, connects all modules, and handles ing
 
 The [kind chart](../../deploy/kind/README.md) uses [OAuth2 Proxy](https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview/) for OIDC login against Dex. Only the proxy listens on the pod network. Start Rust with `--auth-proxy --listen-address=127.0.0.1:9094` and set `--external-url` to the public URL, including its path. Preserve that path when forwarding. The proxy must remove client identity headers, supply a single verified `X-Forwarded-Email` and pass group names in `X-Forwarded-Groups` separated by commas. Only use group names without commas. Trust every process that can reach this loopback socket. Terminate TLS and use secure cookies outside local development.
 
-The server applies [team permissions](../team-routing.md#team-permissions) when creating, editing or ending silences. Alerts, groups, silences and configuration are publicly readable. Ingestion and routing dry runs also require no login. Protect ingestion with network controls if clients are untrusted. Health probes remain open. For a non-root mount, the unprefixed `/metrics` is for internal scrapers. The prefixed metrics endpoint requires admin rights.
+The server applies [team permissions](../team-routing.md#team-permissions) when creating, editing or ending silences. Alerts, groups, silences and configuration are publicly readable. Ingestion and routing dry runs also require no login. Protect ingestion with network controls if clients are untrusted. Health probes remain open. For a non-root mount, the unprefixed `/metrics` is for internal scrapers. The prefixed metrics endpoint requires admin rights. In standalone mode, activating any owner or admin groups makes anonymous scrapes return 401.
 
 Without `--auth-proxy`, forwarded identities are ignored. Standalone development with no configured group lists permits unrestricted access. Declaring any group list, including an empty one, disables unrestricted access to protected operations. Public queries continue to work. With group lists configured, silence changes require a configured proxy.
 
@@ -67,7 +67,7 @@ impl App {
 
 ## Interactions
 
-Import `App`, `Pipeline`, `IngestError` and `ReloadError` from `alertmanager::pipeline`. This module owns the live configuration. `server` mounts the HTTP handlers and supplies scrape counts to `metrics`. The handlers use read-only group snapshots. Only the runtime can stop a live dispatcher.
+Import `App`, `Pipeline`, `IngestError` and `ReloadError` from `alertmanager::pipeline`. This module owns the live configuration. `server` mounts the HTTP handlers. `pipeline/snapshot.rs` computes alert counts for `metrics` against one configuration and observation time. The handlers use read-only group snapshots. Only the runtime can stop a live dispatcher.
 
 ## Behavior
 
@@ -80,7 +80,7 @@ Import `App`, `Pipeline`, `IngestError` and `ReloadError` from `alertmanager::pi
 
 ### Ingestion
 
-`pipeline/lifecycle.rs` owns the active and staged pipelines. Its lifecycle lock serializes reload and shutdown. `pipeline/maintenance.rs` runs periodic cleanup through dispatch’s index cleanup operation. `pipeline/ingestion.rs` registers requests in FIFO order, merges alert revisions and publishes the latest revision of each fingerprint to dispatch. Each request pins the incoming pipeline with a shared generation lock and records the batch time before releasing registration. Timestamp defaults, firing and resolved counters, and merges all use this time. Registration ends as soon as the request has queued for publication. Up to eight batches can prepare routing plans concurrently, including batches waiting to publish. A later batch can finish evaluating its selectors first, but it must wait its turn to publish. Cancelling a request releases its place.
+`pipeline/lifecycle.rs` owns the active and staged pipelines. Its lifecycle lock serializes reload and shutdown. `pipeline/maintenance.rs` runs periodic cleanup through dispatch’s index cleanup operation. `pipeline/ingestion.rs` registers requests in FIFO order, asks the alert store to merge each batch and publishes the latest revision of each fingerprint to dispatch. Each request pins the incoming pipeline with a shared generation lock and records the batch time before releasing registration. Timestamp defaults, firing and resolved counters, and merges all use this time. Registration ends as soon as the request has queued for publication. Up to eight batches can prepare routing plans concurrently, including batches waiting to publish. A later batch can finish evaluating its selectors first, but it must wait its turn to publish. Cancelling a request releases its place.
 
 Ingestion does not read notification history or wait for store transactions. The publication lock keeps snapshots consistent while the pipeline stores the latest revision per fingerprint, applies precomputed inhibition source keys, updates the route cache and dispatches the batch.
 
@@ -110,7 +110,7 @@ sequenceDiagram
   R->>N: reconcile inherited revisions and start timers
 ```
 
-- Validate the configuration and stage the replacement groups before the old pipeline stops. A rejected reload leaves the active pipeline in place. All generations share one notifier and one outbox publisher. Each generation owns its routes, groups and inhibitor. A slow queue does not delay reload.
+- Validate the configuration and stage the replacement groups before the old pipeline stops. A rejected reload leaves the active pipeline in place. Generations share the alert store, durable store and outbox publisher. Each generation owns its dispatcher, routes, groups, inhibitor and notifier. The notifier uses that generation’s notification size budget. A slow queue does not delay reload.
 - The replacement reroutes the latest firing revision of each alert. It also restores ended members on their original group keys if those keys still exist. A newer firing on another branch cannot erase a pending resolution.
 - For the same group, even after a receiver map edit, the dispatcher preserves the running interval deadline when the interval is unchanged. An interval edit takes the earlier of the saved deadline and one new interval from activation. During the initial wait it takes the earlier of the saved and fresh deadlines. Repeated reloads cannot indefinitely delay the first delivery.
 - Preflight uses one timestamp to classify alerts across all groups and route the replacements. Preflight and handoff count an ended alert only in groups that still hold it. A grace interruption makes the group due immediately. Accepted events keep their original routing and membership. The inhibitor only receives live sources.

@@ -49,6 +49,34 @@ pub struct Notification {
 impl Notification {
     pub const VERSION: u8 = 4;
 
+    pub(crate) fn team_name(&self) -> &str {
+        self.team
+            .as_deref()
+            .unwrap_or(crate::team::Scope::Shared.name())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn example() -> Self {
+        Self {
+            version: Notification::VERSION,
+            firing_count: 0,
+            resolved_count: 0,
+            truncated_alerts: 0,
+            id: NotificationId::UNASSIGNED,
+            created_at: DateTime::UNIX_EPOCH,
+            team: Some("ops".into()),
+            node: "page".into(),
+            group_key: "group".into(),
+            group_labels: Default::default(),
+            receivers: [("slack".into(), "#ops".into())].into(),
+            status: Status::Firing,
+            common_labels: Default::default(),
+            common_annotations: Default::default(),
+            external_url: String::new(),
+            alerts: vec![],
+        }
+    }
+
     /// Reconstruct the original labels of a member of this notification.
     pub fn full_labels(&self, alert: &NotificationAlert) -> BTreeMap<String, String> {
         let mut labels = self.common_labels.clone();

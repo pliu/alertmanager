@@ -157,3 +157,6 @@ async fn send(
     }
     (event.id, None)
 }
+
+#[cfg(test)]
+mod tests;

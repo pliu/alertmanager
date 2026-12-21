@@ -60,3 +60,6 @@ impl NotificationQueue for mpsc::Sender<Arc<Notification>> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

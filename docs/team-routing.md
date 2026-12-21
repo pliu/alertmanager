@@ -145,7 +145,7 @@ The [file watcher](modules/server.md#reload) starts this sequence after a stable
 |---|---|
 | `config` | Separate discovery and source paths from YAML validation. Decode general and team documents with distinct allowed keys. Validate each node’s receiver map locally. Reuse one validator for timing, grouping, CEL and interval references. Enumerate the general fallback and deliverable team nodes once through `Config::visit_routes` for both CLI counts and the route picker. |
 | `dispatch/router` | Represent a general fallback and a sorted map of team roots. A team root is a list of branches with defaults, so it cannot accidentally dispatch. Extract the existing child traversal into a helper shared by team roots and nested branches. Use the match count at entry to each subtree when deciding local fallback. |
-| `pipeline` | Own team version selection, staging, activation and reload reporting. Keep a single alert store, inhibitor, dispatcher and notifier. Team file loading and parsing stay outside dispatch. |
+| `pipeline` | Stage and activate the generation selected by the config loader. Coordinate [reload and handoff](modules/server.md#reload) and report the result. |
 | `dispatch/planning`, `notify`, `store` | Retain every target even if receiver maps coincide. Deduplicate integration keys in the alert list. Share the publisher across generations and keep independent timers and notification history. |
 | `api`, `amtool`, UI | Show one alert with unique integration keys. Return separate groups with an additive `team` field, omitted for general fallback. Display team ownership on each group. Show the redacted effective configuration and retained/skipped status, never the rejected YAML. |
 

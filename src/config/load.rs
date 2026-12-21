@@ -2,7 +2,7 @@
 use super::{
     Config, ConfigError, Problem, TeamId, compile_general,
     source::{Discovery, Source, discover},
-    teams::{compile_team, diagnose_team, rebind},
+    teams::{compile_team, diagnose_team},
     yaml,
 };
 use sha2::{Digest, Sha256};
@@ -133,7 +133,7 @@ fn diagnose_teams(scan: Result<Discovery, ConfigError>) -> Vec<Problem> {
             }
             Ok(yaml) => yaml,
         };
-        let errors = diagnose_team(&yaml);
+        let errors = diagnose_team(&source.path, &yaml);
         problems.extend(at(&source.path, errors).problems);
     }
     problems
@@ -166,7 +166,14 @@ fn select_teams(
     let mut fatal = !config.report.removed.is_empty() && !problems.is_empty();
     for (id, source) in sources {
         let result = source.yaml.and_then(|yaml| {
-            compile_team(&id, &source.path, &yaml, config).map_err(|e| at(&source.path, e))
+            compile_team(
+                &id,
+                &source.path,
+                &yaml,
+                &config.route.options,
+                &config.time_intervals,
+            )
+            .map_err(|e| at(&source.path, e))
         });
         let (team, warnings) = match result {
             Ok(pair) => {
@@ -179,14 +186,14 @@ fn select_teams(
                     config.report.skipped.push(id);
                     continue;
                 };
-                match rebind(&id, old, config) {
+                match old.rebind(&id, &config.route.options, &config.time_intervals) {
                     Ok(pair) => {
                         config.report.retained.push(id.clone());
                         pair
                     }
                     Err(error) => {
                         fatal = true;
-                        problems.extend(at(&old.path, error).problems);
+                        problems.extend(at(old.path(), error).problems);
                         continue;
                     }
                 }
@@ -195,7 +202,7 @@ fn select_teams(
         config.warnings.extend(
             warnings
                 .into_iter()
-                .map(|w| format!("{}:{w}", team.path.display())),
+                .map(|w| format!("{}:{w}", team.path().display())),
         );
         config.teams.insert(id, team);
     }
@@ -210,8 +217,8 @@ fn candidate_version(config: &Config, general: &str) -> [u8; 32] {
     version.update(Sha256::digest(general));
     for (id, team) in &config.teams {
         version.update(Sha256::digest(id.as_str()));
-        version.update(Sha256::digest(team.path.as_os_str().as_encoded_bytes()));
-        version.update(team.version);
+        version.update(Sha256::digest(team.path().as_os_str().as_encoded_bytes()));
+        version.update(team.version());
     }
     version.finalize().into()
 }

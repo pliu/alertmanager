@@ -39,8 +39,9 @@ pub struct GroupView {
 /// Implemented by notify. A trait, so that groups can be tested alone.
 #[async_trait]
 pub(crate) trait Flusher: Send + Sync {
-    async fn try_flush(&self, flush: Flush) -> Result<&'static str, FlushError>;
-    fn observe(&self, members: usize) -> Option<FlushObservation<'_>>;
+    async fn try_flush(&self, flush: Flush) -> Result<FlushOutcome, FlushError>;
+    fn started(&self, members: usize) {}
+    fn finished(&self, outcome: FlushOutcome) {}
     async fn flush_until(&self, flush: Flush, deadline: Option<Instant>) -> Result<(), FlushError>;
 }
 pub(crate) struct Flush {
@@ -56,7 +57,7 @@ pub(crate) struct Flush {
 ## Interactions
 
 - `pipeline/snapshot.rs` pins cached routing matches and inhibition sources alongside the alert or group data under the publication lock. The API and metrics reuse matched nodes to identify distinct owners without evaluating routing selectors again.
-- Groups call `notify` through `Flusher`. Its default `flush_until` records the outcome and enforces a deadline around `try_flush`. The scheduler handles cancellation when the shutdown or reload grace period ends.
+- Groups call `notify` through `Flusher`. Its default `flush_until` enforces a deadline around `try_flush` and reports a typed outcome even on cancellation. The notifier forwards those observations to metrics. The scheduler handles cancellation when the shutdown or reload grace period ends.
 - `cli` uses `Router` to test routes without a server.
 
 ## Behavior
