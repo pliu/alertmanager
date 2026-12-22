@@ -78,6 +78,8 @@ Open [Canary](http://127.0.0.1:8081/alertmanager/#/canary) and expand any scenar
 | Multi-team routing | 5 min | Both `canary` and `canary-peer` publish firing and resolution for the same alert, with separate Kafka keys. |
 | Partial resolution | 5 min | A and B fire together. Resolving only A at 60 seconds produces a mixed notification with B still firing. At 120 seconds only B resolves. |
 
+During a Kafka consumer error, the canary reports failed health for every scenario and sets the corresponding health gauges to zero. The HTTP field `lastOutcome` preserves the result of the most recent finished cycle, or is null if none has finished.
+
 Each scenario waits up to 90 seconds on startup for its route and Kafka partitions. Alerts expire 50 seconds after their scheduled resolution if the sender stops. The verifier checks the cycle ID, expected route, Kafka key, receiver, exact member labels and states, timestamps and event order within each group. Each expected notification has a 45-second deadline. The deduplication check also requires delivery before its final refresh. A second publication fails the check. Replays of the same notification ID are counted separately.
 
 Total latency includes the route preview, ingestion and grouping. With `group_wait: 5s` and `group_interval: 15s`, the first flush is due around 5 seconds and the first flush after resolution around 65 seconds. **After flush** measures time from Alertmanager creating the notification to the verifier receiving it. The clocks on both hosts must agree for this breakdown to be useful.

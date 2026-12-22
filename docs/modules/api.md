@@ -149,13 +149,13 @@ For `/alerts/groups`, receiver filtering checks the group’s node. Each group u
 
 Both GET endpoints return the original arrays by default. Set `limit=1` through `limit=1000` to get a page with `items`, `total`, `offset` and `nextOffset`. The zero-based `offset` defaults to zero. Filtering and sorting precede pagination. A null `nextOffset` ends the list. Each request reads a fresh snapshot, so concurrent changes can shift page boundaries. Use `synthetic=false` to hide alerts labeled `synthetic="true"` or `fingerprint` to select a single alert.
 
-A group page returns summaries with `alertCount`, `suppressedCount`, `syntheticCount`, `levels`, `oldest`, `title` and an initially empty `alerts` array. For example, fetch `alerts/groups?limit=100`, then request a selected `groupKey` with `limit=1&memberLimit=50&memberOffset=0`. The member limit is at most 100. Group pages also include `stats` for all matches. Set `overview=true` for per-team totals and node counts.
+A group page returns summaries with `groupBy`, `alertCount`, `suppressedCount`, `syntheticCount`, `levels`, `oldest`, `title` and an initially empty `alerts` array. For example, fetch `alerts/groups?limit=100`, then request a selected `groupKey` with `limit=1&memberLimit=50&memberOffset=0`. The member limit is at most 100. Group pages also include `stats` for all matches. Set `overview=true` for per-team totals and node counts.
 
 - `receiverKey` and `groupKey` select exact values. `search` matches labels, annotations, fingerprints and route fields. Set `sort` to `name`, `age` or `count`, with a leading minus sign to reverse the order.
-- `individual=true` pages distinct fingerprints with their matching routes. `focus` starts the page one row before a selected fingerprint when possible.
+- `individual=true` pages distinct fingerprints with their matching routes. `focus` starts the page one row before a selected fingerprint when possible. With `limit=1` it returns the selected fingerprint. An explicit `offset` takes precedence so a continuation can advance.
 - `either=true` includes a dual-suppressed alert when either of the silenced or inhibited checkboxes is enabled. The default filtering behavior is unchanged.
 
-For a streaming consumer, use `format=ndjson` without a page limit. Each line holds one alert or group. The `X-Total-Count` header gives the expected record count. A group includes all member fingerprints in `members` and route-specific statuses for suppressed members in `suppression`. Other members are active on that route. Join on fingerprint to get full alert fields. The [MCP server](mcp.md) uses this representation.
+For a streaming consumer, use `format=ndjson` without a page limit. Each line holds one alert or group. The `X-Total-Count` header gives the expected record count. A group includes all member fingerprints in `members` and route-specific statuses for suppressed members in `suppression`. Other members are active on that route. For a consistent join, compare the `X-Alertmanager-Snapshot-V1` process UUID on both responses, then match each fingerprint and its entry in `memberRevisions` to an alert with the same `snapshotRevision`. Treat missing or mismatched records as incomplete. The [MCP server](mcp.md) uses this representation.
 
 ### Querying firing groups
 
@@ -186,6 +186,8 @@ Request:
 
 `team` is required on create and edit. Specify a configured team ID or `shared` for the general fallback. Missing, malformed and unknown owners on creation return HTTP 400. Everyone can view silences after team removal. Only admins can edit or end them. In proxy mode creation uses the authenticated identity and edits preserve the original creator regardless of the submitted `createdBy`.
 
+For a new silence starting immediately, you can omit both timestamps and supply a positive integer `durationMs` instead. The server computes both times from the same clock reading when saving. For instance, `600000` gives ten minutes even if the form has been open for some time. Scheduled starts and edits require an explicit `endsAt`.
+
 `startsAt` is optional, and an empty `id` counts as absent. The rules are in [silences](silences.md). An edit keeps the ID. Only `endsAt` and `comment` may change. Resend the original `team`, `selector` and `createdBy`. If supplied, `startsAt` must match. A change to these fields returns HTTP 400. Editing an expired record returns HTTP 409. Include the prior `updatedAt` as `expectedUpdatedAt` to reject concurrent edits with HTTP 409.
 
 A returned silence has the same fields plus `updatedAt` and `"status": {"state": "active"}`, where the state is `pending`, `active` or `expired`.
@@ -204,6 +206,8 @@ A returned silence has the same fields plus `updatedAt` and `"status": {"state":
 ```
 
 `uptime` is the start time, as in the original. `original` is the effective configuration with secrets redacted. This combined view cannot be loaded as an input file.
+
+`GET /status?format=routes` returns `config.routing` in place of the YAML string. Each entry gives a team, its owner groups and its destination branches with effective settings. The fallback has team `shared`. Use the same `team` filter to select one tree.
 
 `GET /status?team=payments` limits `config.original` to that team's effective route tree, including the node maps and referenced time intervals. `team=shared` returns the general configuration including the fallback map. The reload report is global. `config.teams` describes the configuration in use, including any retained, skipped or removed teams. If a later reload failed, `config.rejectedReloadErrors` contains that attempt’s diagnostics. These supersede `config.teams.errors` when displaying current failures and disappear after an accepted reload. An unknown team has no groups and returns HTTP 404 on the status endpoint.
 

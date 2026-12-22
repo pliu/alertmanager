@@ -4,7 +4,7 @@
 
 Creates, changes and ends silences, and finds the silences that apply to an alert.
 
-The HTTP handler sends creates and edits through `App::set_silence`. Creation requires an owner in the incoming configuration or the shared fallback. An edit keeps the original owner even if its team directory has since been removed. The silence index and store work independently of configuration discovery.
+The HTTP handler and `App::set_silence` use the same application write path. The HTTP handler supplies the ownership check for the authenticated principal. Creation requires an owner in the incoming configuration or the shared fallback. An edit keeps the original owner even if its team directory has since been removed. The silence index and store work independently of configuration discovery.
 
 ## Interface
 
@@ -23,12 +23,12 @@ impl Silences {
     pub fn retain_cache(&self, existing: &HashSet<Fingerprint>);
 }
 
-pub struct SilenceInput {
+pub struct SilenceInput<T = DateTime<Utc>> {
     pub team: Scope,
     pub id: Option<Uuid>,
     pub selector: String,
     pub starts_at: Option<DateTime<Utc>>, // default: now
-    pub ends_at: DateTime<Utc>,
+    pub ends_at: T,
     pub created_by: String,
     pub comment: String,
 }
