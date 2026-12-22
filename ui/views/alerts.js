@@ -1,6 +1,6 @@
 import { html, useLayoutEffect, useState } from "../vendor/htm-preact.js";
 import { useAccess } from "../access.js";
-import { alertParams, useApiResource } from "../api.js";
+import { alertParams, useApiResource, usePage } from "../api.js";
 import { joinConditions, labelCondition, selectorForGroup, selectorForLabels } from "../selector.js";
 import { age, AlertState, Labels, Suppression } from "../components/alert-details.js";
 import { AlertDrawer } from "../components/alert-drawer.js";
@@ -54,7 +54,7 @@ function Route({ group }) {
 }
 
 function Pager({ offset, total, size, onChange }) {
-  if (!offset && total <= size) return null;
+  if (total <= size || offset >= total) return null;
   return html`<div class="more-results">
     <button class="button button-small" type="button" disabled=${!offset}
       onClick=${() => onChange(Math.max(0, offset - size))}>Previous</button>
@@ -65,18 +65,13 @@ function Pager({ offset, total, size, onChange }) {
 }
 
 function Members({ base, group, team, onLabel, onInspect }) {
-  const [offset, setOffset] = useState(0);
   const query = new URLSearchParams(base);
   query.set("groupKey", group.groupKey);
-  query.set("limit", 1);
-  query.set("memberLimit", 50);
-  query.set("memberOffset", offset);
-  const path = "alerts/groups?" + query;
-  const { data, loadedPath, error } = useApiResource(path);
-  const item = loadedPath === path && data?.items?.[0];
+  const { offset, setOffset, data, loading, error } = usePage("alerts/groups?" + query, 50, { members: true });
+  const item = data?.items?.[0];
   return html`
     ${error && html`<p role="alert" class="error">${error.message}</p>`}
-    ${!error && loadedPath !== path && html`<p role="status">Loading group members…</p>`}
+    ${!error && (loading || !data) && html`<p role="status">Loading group members…</p>`}
     <ul class="group-alerts" aria-label="Alerts">
       ${item && item.alerts.map(alert => html`<${Alert} key=${alert.fingerprint}
         alert=${alert} team=${team} onLabel=${onLabel} onInspect=${onInspect} />`)}
@@ -141,20 +136,17 @@ export function Alerts({ onApply, onInspect, fingerprint, groupKey, receiverKey,
   const [opened, setOpened] = useState(() => new Set(groupKey ? [groupKey] : []));
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState("");
-  const [offset, setOffset] = useState(0);
   const base = alertParams(options);
   if (search.trim()) base.set("search", search.trim());
   if (sort) base.set("sort", sort);
   if (groupKey) base.set("groupKey", groupKey);
   if (receiverKey) base.set("receiverKey", receiverKey);
   const list = "alerts/groups?" + base + "&individual=" + options.individual;
-  useLayoutEffect(() => setOffset(0), [list]);
-  const path = list + "&limit=100&offset=" + offset;
-  const { data, error, loading, updatedAt, loadedPath, reload } = useApiResource(path);
+  const { offset, setOffset, path, data, previous, error, loading, updatedAt, loadedPath, reload } = usePage(list, 100);
   const stale = error || loadedPath !== path;
   const filterError = error?.status === 400 && error.message.startsWith("filter:");
   const loadedNode = new URLSearchParams(loadedPath?.split("?")[1]).get("node") ?? "";
-  const groups = loadedPath === path || (filterError && loadedNode === node) ? data : null;
+  const groups = filterError && loadedNode === node ? previous : data;
   const results = groups?.stats ?? {};
   const rows = (groups?.items ?? []).map(asRow);
   const focusPath = fingerprint ? "alerts/groups?" + base + "&individual=true&limit=3&focus=" + encodeURIComponent(fingerprint) : null;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { requestApi, saveSilence, alertParams, watchApiResource } from "../../ui/api.js";
+import { requestApi, saveSilence, pageOffset, alertParams, watchApiResource } from "../../ui/api.js";
 
 const unreachable = "Cannot reach the server. Retrying automatically.";
 const settle = () => new Promise(setImmediate);
@@ -184,4 +184,12 @@ test("synthetic visibility is applied before paging", () => {
   const options = { filter: "", silenced: true, inhibited: true };
   assert.equal(alertParams(options).get("synthetic"), "false");
   assert.equal(alertParams({ ...options, synthetic: true }).get("synthetic"), "true");
+});
+
+test("shrunken lists return to the last populated page", () => {
+  assert.equal(pageOffset(100, 100, undefined), 100);
+  assert.equal(pageOffset(100, 100, 101), 100);
+  assert.equal(pageOffset(100, 100, 100), 0);
+  assert.equal(pageOffset(200, 50, 89), 50);
+  assert.equal(pageOffset(50, 50, 0), 0);
 });

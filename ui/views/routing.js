@@ -1,5 +1,5 @@
 import { html, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
-import { useApiResource } from "../api.js";
+import { useApiResource, usePage } from "../api.js";
 import { useTeamConfiguration } from "../configuration.js";
 import { groupAddress, routingAddress } from "../routes.js";
 import { Icon, PageHeading, RouteFields, SyntheticToggle, TeamMark } from "../components/controls.js";
@@ -41,9 +41,8 @@ function RouteTree({ config, selected, groups, link }) {
 }
 
 function CurrentGroups({ node, synthetic, toggle, updatedAt }) {
-  const [offset, setOffset] = useState(0);
-  const path = "alerts/groups?" + new URLSearchParams({ node, synthetic, limit: 50, offset });
-  const { data, error, reload } = useRoutingResource(path);
+  const base = "alerts/groups?" + new URLSearchParams({ node, synthetic });
+  const { offset, setOffset, data, error, reload } = usePage(base, 50, { clearOnNotFound: true });
   const lastUpdate = useRef(updatedAt);
   useLayoutEffect(() => {
     if (lastUpdate.current && lastUpdate.current !== updatedAt) reload();

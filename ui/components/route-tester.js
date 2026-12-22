@@ -1,5 +1,5 @@
 import { html, useLayoutEffect, useMemo, useRef, useState } from "../vendor/htm-preact.js";
-import { requestApi, useApiResource } from "../api.js";
+import { requestApi, useApiResource, usePage } from "../api.js";
 import { routingAddress } from "../routes.js";
 import { Icon, RouteFields } from "./controls.js";
 
@@ -28,10 +28,9 @@ function Predictions({ result, team, synthetic }) {
 }
 
 export function RouteTester({ fingerprint, team, synthetic }) {
-  const [offset, setOffset] = useState(0);
-  const params = new URLSearchParams({ limit: 100, offset, synthetic });
+  const params = new URLSearchParams({ synthetic });
   if (team) params.set("team", team);
-  const { data, error } = useApiResource("alerts?" + params);
+  const { offset, setOffset, data, error } = usePage("alerts?" + params, 100);
   const selected = useApiResource(fingerprint ? "alerts?limit=1&fingerprint=" + encodeURIComponent(fingerprint) : null);
   const alerts = useMemo(() => new Map((data?.items ?? []).map(a => [a.fingerprint, a.labels])), [data]);
   const [draft, setDraft] = useState(null);

@@ -130,3 +130,28 @@ export function watchApiResource(path, setResult, clearOnNotFound = false, inter
     cancelRequest();
   };
 }
+
+// Zero results have one valid offset. During a refresh only clamp against
+// totals for the requested scope, never against the preceding response.
+export function pageOffset(offset, size, total) {
+  if (total == null || offset < total) return offset;
+  return total === 0 ? 0 : Math.floor((total - 1) / size) * size;
+}
+
+export function usePage(base, size, { members = false, clearOnNotFound = false } = {}) {
+  const [page, setPage] = useState({ base, offset: 0 });
+  const offset = base === page.base ? page.offset : 0;
+  const setOffset = value => setPage({ base, offset: value });
+  const params = members ? { limit: 1, memberLimit: size, memberOffset: offset } : { limit: size, offset };
+  const path = base + "&" + new URLSearchParams(params);
+  const resource = useApiResource(path, { clearOnNotFound });
+  const loaded = resource.loadedPath === path;
+  const data = loaded ? resource.data : null;
+  const total = members && data ? data.items[0]?.alertCount ?? 0 : data?.total;
+  const target = pageOffset(offset, size, total);
+  useLayoutEffect(() => {
+    if (page.base !== base || target !== offset) setOffset(target);
+  }, [base, page.base, target, offset]);
+  return { ...resource, path, offset, setOffset, previous: resource.data,
+    data: target === offset ? data : null, loading: resource.loading || target !== offset };
+}
