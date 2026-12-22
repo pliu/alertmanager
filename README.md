@@ -34,6 +34,63 @@ The [Canary tab](http://127.0.0.1:8081/alertmanager/#/canary) shows a [continuou
 
 The separate [MCP server](docs/modules/mcp.md) lets agents query cached alerts, groups, silences, routing metadata, status and canary results over Streamable HTTP at `http://127.0.0.1:8081/alertmanager/mcp`. Only the background poller contacts upstream services.
 
+## Load-test alert grouping and routing
+
+Run `load-test` to preview 100,000 synthetic alerts against a development server. The default URL is `http://127.0.0.1:9093`. For kind, include the path prefix.
+
+```sh
+cargo build --locked --bin load-test
+target/debug/load-test --url http://127.0.0.1:8081/alertmanager/
+```
+
+The preview uses the server's [dry-run endpoint](docs/modules/api.md#previewing-alerts). It counts distinct group keys across batches without creating alerts. With the example routes, each set of four instances shares an alert name and cluster.
+
+| Service | Severity | Matching nodes |
+|---|---|---|
+| checkout | warning | payments/checkout |
+| checkout | critical | payments/checkout, payments/critical-checkout, platform/critical |
+| search | critical | platform/critical |
+| search | warning | shared/fallback |
+
+Five alert names across five clusters produce 25 groups per node, or 100 groups in total. The default workload puts 2,000 alerts in each checkout and platform group and 1,000 in each critical-checkout and fallback group. Increase `--clusters` to spread alerts over more groups or increase `--count` to put more instances in each group.
+
+**Use `--send` only on a development server.** This ingests real alerts and can publish notifications to the configured queue. Run the following command to populate the UI for 15 minutes.
+
+```sh
+target/debug/load-test --url http://127.0.0.1:8081/alertmanager/ --send \
+  --count 100000 --clusters 5 --batch-size 100 --interval 100ms --ttl 15m
+```
+
+Open the printed link to see just this run, or enable **Show synthetic** on Alerts, Teams or Routing. Each run gets a new `load_test` UUID. Repeat the command with `--run-id <uuid>` and the same workload settings to refresh the same alerts. Each batch expires automatically after its own TTL.
+
+Requests run sequentially. The reported alerts per second include the pause between batches. HTTP latency excludes that pause and measures the request through receipt of the response body. Neither metric measures notification delivery.
+
+### High group cardinality
+
+Use `--groups` to vary the number of groups while keeping 100,000 distinct alerts. The preview checks the requested count against the server's actual routing predictions and exits with an error on a mismatch.
+
+```sh
+am=http://127.0.0.1:8081/alertmanager/
+target/debug/load-test --url "$am" --groups 10000
+target/debug/load-test --url "$am" --groups 100000
+```
+
+The target must be a multiple of four up to `--count`. Each combination of alert name and cluster creates four route-specific groups with the example configuration. Use either `--groups` or `--clusters`. Adding `--send` ingests the generated alerts directly. At 100,000 groups, the example routes can publish 100,000 separate firing notifications.
+
+### Refresh and memory recovery
+
+This kind example sends three passes of the same 100,000 alerts, with round starts 30 seconds apart. Each pass extends expiration. It then checks that the run has no firing alerts left and reports Alertmanager memory usage.
+
+```sh
+target/debug/load-test --url http://127.0.0.1:8081/alertmanager/ --send \
+  --rounds 3 --refresh-interval 30s --ttl 2m \
+  --recovery http://127.0.0.1:8081/prometheus/ --settle 6m
+```
+
+- `--rounds` includes the initial pass. With multiple rounds the default inter-batch pause is zero to fit the refresh period. Use `--interval` to set a pause explicitly. The TTL must exceed the refresh interval. The test stops if a round overruns the next scheduled start.
+- `--recovery` also works for one live pass. It reads the kind Alertmanager container's `container_memory_rss` from Prometheus before sending and after the final expiration plus the settling period. It reports baseline, sampled peak, last sample before final expiry and settled RSS in MiB. A restart, stale data or missing samples invalidate the comparison.
+- Allow time for the 15-second scrapes, one-minute cleanup cycle and group timers. The default six-minute settling period covers the example five-minute group interval. Start with a quiet cluster and keep UI and MCP traffic consistent across runs. The samples include other work in the same container and can miss brief peaks.
+
 ## Notification queue
 
 **This build stops at queue publication.** The server makes no webhook requests. External consumers interpret the receiver map, manage credentials and handle delivery retries. The server and `amtool check-config` reject top-level receiver lists, singular `receiver` references, `webhook_configs` and `global.max_concurrent_webhooks`.
