@@ -20,11 +20,11 @@ function alertLink(team, synthetic, extra = {}) {
 function ReloadNotice({ config }) {
   const report = config?.teams;
   const rejected = config?.rejectedReloadErrors?.length;
-  if (!rejected && !report?.errors.length && !report?.removed.length) return null;
+  if (!rejected && !report?.errors.length) return null;
   return html`<div class="panel reload-notice" role="status">
-    <strong>${rejected ? "Reload rejected. Previous configuration in use." : "Team configuration changed"}</strong>
-    ${[["Retained", report?.retained], ["Skipped", report?.skipped], ["Removed", report?.removed]]
-      .map(([label, ids]) => ids?.length > 0 && html`<span>${label} · ${ids.join(", ")}</span>`)}
+    <strong>${rejected ? "Reload rejected. Previous configuration in use." : "Team configuration errors"}</strong>
+    ${!rejected && report.retained.length > 0 && html`<span>Retained · ${report.retained.join(", ")}</span>`}
+    ${!rejected && report.skipped.length > 0 && html`<span>Skipped · ${report.skipped.join(", ")}</span>`}
     <a href="#/status">View reload report</a>
   </div>`;
 }

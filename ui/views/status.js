@@ -31,7 +31,7 @@ function TeamReport({ report, team, rejected }) {
     <p>Loaded teams · ${report.applied.join(", ") || "None"}</p>
     ${report.retained.length > 0 && html`<p>Using previous version · ${report.retained.join(", ")}</p>`}
     ${report.skipped.length > 0 && html`<p>Skipped teams · ${report.skipped.join(", ")}</p>`}
-    ${report.removed.length > 0 && html`<p>Removed teams · ${report.removed.join(", ")}</p>`}
+    ${report.removed.length > 0 && html`<p>Teams removed on the last successful reload · ${report.removed.join(", ")}</p>`}
     ${!rejected && report.errors.map((error,i) => html`<p key=${i} class="error">${error}</p>`)}
   `;
 }

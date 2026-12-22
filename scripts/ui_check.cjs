@@ -376,6 +376,7 @@ async function check(page, base, root) {
   assert.ok(report.errors.length > 0);
   await teamsLink.click();
   await paymentsRow.getByText("Retained", { exact: true }).waitFor();
+  await page.getByText("Team configuration errors").waitFor();
   await page.getByText("Skipped · broken").waitFor();
   await page.goto(base + "/#/status");
   await page.getByText(/Using previous version .*payments/).waitFor();
@@ -401,7 +402,10 @@ async function check(page, base, root) {
   // A failed retry has different diagnostics from the last applied partial reload.
   await fs.rmdir(path.join(root, "teams/stray.bak"));
   await waitForConfig(c => c.rejectedReloadErrors?.length);
-  await page.goto(base + "/#/status");
+  await teamsLink.click();
+  await page.getByText("Reload rejected. Previous configuration in use.").waitFor();
+  assert.equal(await page.getByText("Skipped · broken").count(), 0);
+  await page.getByRole("link", { name: "View reload report" }).click();
   const rejected = page.getByRole("heading", { name: "Reload rejected" });
   await rejected.waitFor();
   await page.locator('[role="alert"] .error').filter({ hasText: "payments" }).waitFor();
@@ -413,8 +417,11 @@ async function check(page, base, root) {
   await fs.rename(path.join(root, "teams/payments"), path.join(root, "removed-payments"));
   await waitForConfig(c => c.teams.removed.includes("payments"));
   await page.goto(base + "/#/status");
-  await page.getByText(/Removed teams .*payments/).waitFor();
+  await page.getByText("Teams removed on the last successful reload · payments").waitFor();
   assert.equal(await rejected.count(), 0);
+  await teamsLink.click();
+  await platformRow.getByText("Loaded", { exact: true }).waitFor();
+  assert.equal(await page.locator(".reload-notice").count(), 0);
   await refreshAccess();
   await page.goto(base + "/#/silences/" + id);
   await page.getByRole("link", { name: "Create again" }).click();
