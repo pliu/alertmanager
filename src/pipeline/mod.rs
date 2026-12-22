@@ -134,7 +134,7 @@ impl App {
         expected: Option<DateTime<Utc>>,
     ) -> Result<uuid::Uuid, SilenceError> {
         let config = self.incoming_config().await;
-        self.write_silence(&config, input, expected).await
+        self.write_silence(&config, input, expected, |_| true).await
     }
 
     pub(crate) async fn write_silence<T: Into<crate::silences::SilenceEnd> + Send + 'static>(
@@ -142,6 +142,7 @@ impl App {
         config: &Config,
         input: SilenceInput<T>,
         expected: Option<DateTime<Utc>>,
+        owns: impl FnOnce(&crate::team::Scope) -> bool,
     ) -> Result<uuid::Uuid, SilenceError> {
         // Removed teams keep their silences until expiry. Only creation needs a live owner.
         if input.id.is_none()
@@ -149,6 +150,9 @@ impl App {
             && !config.teams.contains_key(id)
         {
             return Err(SilenceError::Invalid(format!("team: unknown team {id}")));
+        }
+        if !owns(&input.team) {
+            return Err(SilenceError::Forbidden);
         }
         self.silences().set_if_current(input, expected).await
     }

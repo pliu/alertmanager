@@ -88,6 +88,8 @@ pub fn state(silence: &Silence, now: DateTime<Utc>) -> SilenceState {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SilenceError {
+    #[error("Forbidden")]
+    Forbidden,
     #[error("{0}")]
     Invalid(String),
     #[error("This silence has changed or ended. Reload it before editing or create a new silence.")]

@@ -79,11 +79,8 @@ pub(super) async fn set(
     } else if let Some(user) = &access.user {
         input.created_by = user.clone();
     }
-    if !access.owns(&input.team) {
-        return Err(StatusCode::FORBIDDEN.into());
-    }
     let id = app
-        .write_silence(&config, input, expected)
+        .write_silence(&config, input, expected, |team| access.owns(team))
         .await
         .map_err(silence_error)?;
     Ok(Json(SilenceResult { id: id.to_string() }))
@@ -206,6 +203,7 @@ fn path_id(path: Result<Path<String>, PathRejection>) -> Result<Uuid, ApiError> 
 
 fn silence_error(error: SilenceError) -> ApiError {
     match error {
+        SilenceError::Forbidden => StatusCode::FORBIDDEN.into(),
         SilenceError::Invalid(message) => ApiError::bad_request(message),
         SilenceError::Conflict => ApiError::new(StatusCode::CONFLICT, error.to_string()),
         SilenceError::NotFound => ApiError::new(StatusCode::NOT_FOUND, error.to_string()),
