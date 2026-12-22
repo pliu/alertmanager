@@ -1074,3 +1074,43 @@ fn assert_sample(samples: &str, series: &str, value: u64) {
         "missing {expected}"
     );
 }
+
+#[tokio::test]
+async fn streamed_lists_keep_snapshot_fields_and_valid_array_boundaries() {
+    use futures_util::TryStreamExt;
+    let (_, router) = setup(BASIC);
+    let alerts: Vec<_> = (0..4)
+        .map(|i| {
+            json!({
+                "labels":{"alertname":format!("A{i}")},
+                "annotations":{"summary":"x".repeat(40000)},
+                "generatorURL":"http://source.example/"
+            })
+        })
+        .collect();
+    empty_ok(post(&router, json!(alerts).to_string()).await).await;
+    let list = request(&router, Method::GET, ALERTS, None, Body::empty()).await;
+    let groups = request(&router, Method::GET, GROUPS, None, Body::empty()).await;
+    empty_ok(post(&router, json!([{"labels":{"alertname":"A0"}}]).to_string()).await).await;
+    for (response, grouped) in [(list, false), (groups, true)] {
+        let chunks: Vec<_> = response
+            .into_body()
+            .into_data_stream()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(chunks.len() > 1);
+        let rows: Vec<Value> = serde_json::from_slice(&chunks.concat()).unwrap();
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            let alert = if grouped { &row["alerts"][0] } else { &row };
+            assert_eq!(
+                alert["annotations"]["summary"].as_str().unwrap().len(),
+                40000
+            );
+            assert_eq!(alert["generatorURL"], "http://source.example/");
+            assert!(alert.get("revision").is_none());
+            assert!(alert.get("endsAtDefaulted").is_none());
+        }
+    }
+}

@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::selector::SelectorCache;
+use axum::body::Body;
 use axum::extract::{RawQuery, Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::value::RawValue;
@@ -20,9 +22,7 @@ use super::error::ApiError;
 use super::query::AlertQuery;
 use super::read_json_body;
 
-use super::model::{
-    AlertFields, AlertRequest, AlertStatus, AlertView, DryRun, GroupMatch, GroupView, Receiver,
-};
+use super::model::{AlertRequest, AlertStatus, AlertView, DryRun, GroupMatch, GroupView, Receiver};
 
 // Compare with Go's zero time before rounding an explicit instant to milliseconds.
 #[derive(serde::Deserialize)]
@@ -166,7 +166,7 @@ pub(super) async fn list(
     State(app): State<Arc<App>>,
     Extension(filters): Extension<Arc<SelectorCache>>,
     RawQuery(query): RawQuery,
-) -> Result<Json<Vec<AlertView>>, ApiError> {
+) -> Result<Response, ApiError> {
     let query = AlertQuery::parse(query, false, filters).await?;
     let (snapshot, evaluation) = app.alert_snapshot().await;
     let mut result = Vec::new();
@@ -192,14 +192,14 @@ pub(super) async fn list(
             result.push(view);
         }
     }
-    Ok(Json(result))
+    Ok(json_array(result))
 }
 
 pub(super) async fn groups(
     State(app): State<Arc<App>>,
     Extension(filters): Extension<Arc<SelectorCache>>,
     RawQuery(query): RawQuery,
-) -> Result<Json<Vec<GroupView>>, ApiError> {
+) -> Result<Response, ApiError> {
     let query = AlertQuery::parse(query, true, filters).await?;
     let (snapshot, evaluation) = app.group_snapshot(|route| query.matches_route(route)).await;
     let mut groups = snapshot.items;
@@ -248,7 +248,7 @@ pub(super) async fn groups(
             alerts,
         });
     }
-    Ok(Json(result))
+    Ok(json_array(result))
 }
 
 impl AlertStatus {
@@ -272,27 +272,32 @@ impl AlertStatus {
     }
 }
 
+// Keep the pinned revision alive through serialization. The CLI deserializes
+// the same wire fields into the owned AlertFields model.
+#[derive(serde::Serialize)]
+struct SharedFields {
+    #[serde(flatten)]
+    alert: Arc<Alert>,
+    fingerprint: String,
+    receivers: Vec<Receiver>,
+}
+
 struct Common<'a> {
     suppression: AlertEvaluation<'a>,
-    fields: Arc<AlertFields>,
+    fields: Arc<SharedFields>,
 }
 
 impl<'a> Common<'a> {
     fn evaluate(
-        alert: &Alert,
+        alert: &Arc<Alert>,
         matches: &Matches,
         evaluation: &'a Evaluation<'_>,
         query: &AlertQuery,
     ) -> Option<Self> {
         query.matches_labels(&alert.labels).then(|| Self {
             suppression: evaluation.alert(&alert.labels),
-            fields: Arc::new(AlertFields {
-                labels: alert.labels.as_map().clone(),
-                annotations: alert.annotations.clone(),
-                starts_at: rfc3339_millis::format(&alert.starts_at),
-                ends_at: rfc3339_millis::format(&alert.ends_at),
-                updated_at: rfc3339_millis::format(&alert.updated_at),
-                generator_url: alert.generator_url.clone(),
+            fields: Arc::new(SharedFields {
+                alert: Arc::clone(alert),
                 fingerprint: alert.labels.fingerprint().to_string(),
                 receivers: {
                     let mut seen = HashSet::new();
@@ -313,7 +318,7 @@ impl<'a> Common<'a> {
         query: &AlertQuery,
         teams: impl Iterator<Item = Scope>,
         muted_by: &[String],
-    ) -> Option<AlertView> {
+    ) -> Option<AlertView<SharedFields>> {
         let causes = self.suppression.causes(teams);
         let status = AlertStatus::new(causes, muted_by);
         status.included(query).then(|| AlertView {
@@ -321,4 +326,40 @@ impl<'a> Common<'a> {
             status,
         })
     }
+}
+
+// The transport pulls chunks on demand. A slow or disconnected reader does
+// not occupy a blocking worker or require a second, fully encoded snapshot.
+fn json_array<T: serde::Serialize + Send + 'static>(rows: Vec<T>) -> Response {
+    let stream = futures_util::stream::try_unfold(
+        (rows.into_iter().peekable(), true),
+        |(mut rows, mut first)| async move {
+            if !first && rows.peek().is_none() {
+                return Ok::<_, serde_json::Error>(None);
+            }
+            let mut buf = Vec::new();
+            if first {
+                buf.push(b'[');
+            }
+            for row in rows.by_ref() {
+                if !first {
+                    buf.push(b',');
+                }
+                first = false;
+                serde_json::to_writer(&mut buf, &row)?;
+                if buf.len() >= 64 * 1024 {
+                    break;
+                }
+            }
+            if rows.peek().is_none() {
+                buf.push(b']');
+            }
+            Ok(Some((buf, (rows, false))))
+        },
+    );
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        Body::from_stream(stream),
+    )
+        .into_response()
 }

@@ -5,16 +5,23 @@ use std::sync::{Arc, Mutex};
 pub use crate::labels::{Fingerprint, LabelError, LabelSet};
 use chrono::{DateTime, Utc};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Alert {
     pub labels: Arc<LabelSet>,
     pub annotations: BTreeMap<String, String>,
+    #[serde(rename = "generatorURL")]
     pub generator_url: String,
+    #[serde(with = "crate::time::rfc3339_millis")]
     pub starts_at: DateTime<Utc>,
+    #[serde(with = "crate::time::rfc3339_millis")]
     pub ends_at: DateTime<Utc>,
     /// Whether the stored deadline came from resolve_timeout.
+    #[serde(skip)]
     pub ends_at_defaulted: bool,
+    #[serde(with = "crate::time::rfc3339_millis")]
     pub updated_at: DateTime<Utc>,
+    #[serde(skip)]
     pub revision: u64,
 }
 

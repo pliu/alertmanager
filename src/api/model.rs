@@ -62,9 +62,9 @@ pub struct AlertStatus {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AlertView {
+pub struct AlertView<F = AlertFields> {
     #[serde(flatten)]
-    pub fields: std::sync::Arc<AlertFields>,
+    pub fields: std::sync::Arc<F>,
     pub status: AlertStatus,
 }
 
@@ -133,11 +133,11 @@ impl From<crate::dispatch::Prediction> for DryRun {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GroupView {
+pub struct GroupView<F = AlertFields> {
     #[serde(flatten)]
     pub destination: GroupMatch,
     pub route_labels: BTreeMap<String, String>,
-    pub alerts: Vec<AlertView>,
+    pub alerts: Vec<AlertView<F>>,
 }
 
 #[derive(Deserialize, Serialize)]
