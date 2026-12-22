@@ -301,6 +301,7 @@ async fn streams_large_snapshots_and_joins_members_beyond_the_first_page() {
             json!({
                 "fingerprint":format!("{i:016x}"),
                 "labels":{"instance":i.to_string(),"synthetic":if i==0 {"true"}else{"false"}},
+                "receivers":[{"name":"pager"},{"name":"chat"}],
                 "status":{"state":"active"},
                 "annotations":{"body":if i<39{"x".repeat(55000)}else{"last".to_string()}}
             })
@@ -311,7 +312,7 @@ async fn streams_large_snapshots_and_joins_members_beyond_the_first_page() {
     assert!(alerts.len() > MAX_BYTES);
     let last = format!("{:016x}", 39);
     let group = json!({
-        "groupKey":"ops/main/group","node":"main","team":"ops","receivers":{},
+        "groupKey":"ops/main/group","node":"main","team":"ops","receivers":{"pager":"oncall"},
         "members":(0..40).map(|i|format!("{i:016x}")).collect::<Vec<_>>(),
         "alertCount":40,"suppression":{last.clone():{"state":"suppressed","silencedBy":["route-silence"]}}
     })
@@ -369,6 +370,8 @@ async fn streams_large_snapshots_and_joins_members_beyond_the_first_page() {
     assert_eq!(result["partial"], false, "{r}");
     let found = &result["data"]["items"][0];
     assert_eq!(found["matchingAlertCount"], 1);
+    assert_eq!(result["data"]["receiverScope"], "route");
+    assert_eq!(found["alerts"][0]["receivers"], json!([{"name":"pager"}]));
     assert_eq!(found["alerts"][0]["annotations"]["body"], "last");
     assert_eq!(
         found["alerts"][0]["status"]["silencedBy"][0],
@@ -388,6 +391,14 @@ async fn streams_large_snapshots_and_joins_members_beyond_the_first_page() {
     let r = call(&app, "list_alerts", json!({"fingerprint":last})).await;
     let result = &r["result"]["structuredContent"];
     assert_eq!(result["snapshotCached"], 40);
+    assert_eq!(result["data"]["statusScope"], "global");
+    assert_eq!(
+        result["data"]["items"][0]["receivers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(result["data"]["items"][0]["status"]["state"], "active");
     // A smaller budget cuts a record in the middle. The prefix remains usable
     // and a member absent from the local index must never look conclusive.
@@ -457,4 +468,43 @@ async fn joins_only_matching_revisions_and_distinguishes_incomplete_members_from
             incomplete
         );
     }
+}
+
+#[tokio::test]
+async fn receiver_filters_preserve_global_state_and_group_members_show_only_their_route() {
+    let cache = Cache::default();
+    let alert = json!({"fingerprint":"a","labels":{},"receivers":[{"name":"chat"},{"name":"pager"}],"status":{"state":"active"}});
+    cache.publish(Source::Alerts, Some(snapshot(json!([alert]))));
+    let mut silenced = alert.clone();
+    silenced["status"] = json!({"state":"suppressed","silencedBy":["maintenance"]});
+    cache.publish(
+        Source::Groups,
+        Some(snapshot(json!([
+            {"team":"ops","node":"oncall","receivers":{"pager":"primary"},"alerts":[silenced]},
+            {"team":"dev","node":"support","receivers":{"chat":"team"},"alerts":[alert]}
+        ]))),
+    );
+    let app = crate::router(cache, false, vec![]);
+    let all = call(
+        &app,
+        "list_alerts",
+        json!({"receiver":"pager","state":"active"}),
+    )
+    .await;
+    assert_eq!(
+        all["result"]["structuredContent"]["data"]["items"][0],
+        alert
+    );
+    let groups = call(
+        &app,
+        "list_alert_groups",
+        json!({"team":"ops","receiver":"pager","state":"suppressed"}),
+    )
+    .await;
+    let data = &groups["result"]["structuredContent"]["data"];
+    assert_eq!(data["statusScope"], "route");
+    assert_eq!(
+        data["items"][0]["alerts"][0]["receivers"],
+        json!([{"name":"pager"}])
+    );
 }

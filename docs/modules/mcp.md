@@ -37,6 +37,8 @@ Start with `list_teams` and `list_routes`. To investigate a suppressed notificat
 
 Alert queries use exact matches on fingerprint, receiver key, state and up to 16 labels. Synthetic alerts are hidden unless `include_synthetic` is true. Groups return matching members in pages of 16 by default. Set `member_limit` from 1 to 50. To continue within a group, pass its `groupKey` as `group_key` and its `nextMemberOffset` as `member_offset`, using the same filters and resetting the outer offset. `alertCount` counts the entire group, including synthetic alerts. `matchingAlertCount` counts members that pass the filters. Use team `shared` for the fallback. Omit state to include all states. Agents cannot pass arbitrary URLs, CEL, regular expressions or headers. There are no tools for ingestion, editing silences, routing previews or forcing refreshes.
 
+`list_alerts` reports global state and all receiver keys for the fingerprint. Its receiver filter tests membership only. An alert can remain active globally while silenced on the pager route. Use `list_alert_groups` for that decision. Each returned member carries the status and receiver keys of its group’s route. The fields `data.statusScope` and `data.receiverScope` identify these results as `global` or `route`.
+
 Each successful call returns `source`, `snapshotAt` (UTC fetch start), `stale` and `data`. List tools return `data.items` and `data.nextOffset`. Start at zero and pass the next offset with the same filters until it is null. Pages default to 50 items and allow 1–200. They may end earlier to fit the byte budget. An oversized single item returns an error. Snapshots refresh independently, including between pages. Compare timestamps before combining results.
 
 ## Alert and group snapshots

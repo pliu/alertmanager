@@ -34,6 +34,19 @@ impl AlertFilter {
     }
 }
 
+// A joined member inherits the group's route, including its receiver keys.
+// The alert cache carries the union across all matching teams.
+fn route_receivers(group: &Value) -> Value {
+    Value::Array(
+        group["receivers"]
+            .as_object()
+            .into_iter()
+            .flat_map(|map| map.keys())
+            .map(|name| json!({"name": name}))
+            .collect(),
+    )
+}
+
 impl Groups {
     // The two streams are refreshed independently. Keep one immutable alert
     // generation throughout the query and report any unmatched references.
@@ -65,6 +78,7 @@ impl Groups {
         let mut members = Vec::new();
         let mut bytes = 0;
         let mut full = false;
+        let mut receivers = None;
         for (i, member) in group["members"]
             .as_array()
             .ok_or("Missing group members")?
@@ -110,6 +124,9 @@ impl Groups {
                     continue;
                 }
                 if include {
+                    alert["receivers"] = receivers
+                        .get_or_insert_with(|| route_receivers(group))
+                        .clone();
                     alert["status"] = if suppressed.is_null() {
                         json!({"state":"active","silencedBy":[],"inhibitedBy":[],"mutedBy":[]})
                     } else {
@@ -229,7 +246,7 @@ impl Page {
 impl Alerts {
     pub(super) fn select(&self, data: &Data, deadline: Instant) -> Answer {
         self.alerts.validate()?;
-        self.page.try_select(
+        let mut result = self.page.try_select(
             data,
             deadline,
             self.alerts.fingerprint.as_deref(),
@@ -241,7 +258,10 @@ impl Alerts {
                 });
                 Ok((receiver && self.alerts.matches(alert)).then(|| alert.clone()))
             },
-        )
+        )?;
+        result["statusScope"] = json!("global");
+        result["receiverScope"] = json!("global");
+        Ok(result)
     }
 }
 
@@ -280,6 +300,7 @@ impl Groups {
                 );
             }
             // Legacy upstream arrays already include the complete members.
+            let receivers = route_receivers(group);
             let mut group = group.clone();
             let members = group["alerts"]
                 .as_array_mut()
@@ -293,10 +314,15 @@ impl Groups {
             let end = (start + limit).min(count);
             members.truncate(end);
             members.drain(..start);
+            for member in members {
+                member["receivers"] = receivers.clone();
+            }
             group["matchingAlertCount"] = json!(count);
             group["nextMemberOffset"] = json!((end < count).then_some(end));
             Ok(Some(group))
         })?;
+        result["statusScope"] = json!("route");
+        result["receiverScope"] = json!("route");
         if let Some(alerts) = linked {
             result["alertsSnapshotAt"] = json!(alerts.captured);
             result["alertsStale"] = json!(alerts.stale);
