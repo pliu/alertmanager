@@ -216,16 +216,15 @@ pub(super) async fn groups(
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
     let query = AlertQuery::parse(query, true, filters).await?;
-    let (snapshot, evaluation) = app.group_snapshot(|route| query.matches_route(route)).await;
+    let (snapshot, evaluation) = app
+        .group_snapshot(query.page.group_key.as_deref(), |route| {
+            query.matches_route(route)
+        })
+        .await;
     let mut groups = snapshot.items;
     let now = evaluation.now();
     groups.retain(|group| {
         query.matches_receivers(group.route.receivers.keys())
-            && query
-                .page
-                .group_key
-                .as_ref()
-                .is_none_or(|key| *key == group.key)
             && query
                 .page
                 .receiver_key

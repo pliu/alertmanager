@@ -38,10 +38,11 @@ impl App {
 
     pub(crate) async fn group_snapshot(
         &self,
+        key: Option<&str>,
         matches: impl Fn(&Route) -> bool,
     ) -> (Routed<GroupView>, Evaluation<'_>) {
         self.snapshot(|pipeline, _| {
-            let items = pipeline.dispatcher.groups_matching(matches);
+            let items = pipeline.dispatcher.groups_matching(key, matches);
             let matches_by_alert = pipeline
                 .dispatcher
                 .matches_for(items.iter().flat_map(|g| &g.alerts));

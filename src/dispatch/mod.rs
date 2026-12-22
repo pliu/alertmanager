@@ -308,21 +308,31 @@ impl Dispatcher {
     }
 
     pub fn groups(&self) -> Vec<GroupView> {
-        self.groups_matching(|_| true)
+        self.groups_matching(None, |_| true)
     }
 
-    pub(crate) fn groups_matching(&self, matches: impl Fn(&Route) -> bool) -> Vec<GroupView> {
-        self.state
-            .groups()
-            .iter()
-            .filter(|(_, group)| matches(&group.route))
-            .map(|(key, group)| GroupView {
+    pub(crate) fn groups_matching(
+        &self,
+        key: Option<&str>,
+        matches: impl Fn(&Route) -> bool,
+    ) -> Vec<GroupView> {
+        let groups = self.state.groups();
+        let capture = |(key, group): (&String, &Group)| {
+            matches(&group.route).then(|| GroupView {
                 key: key.clone(),
                 labels: group.labels.clone(),
                 route: Arc::clone(&group.route),
                 alerts: group.alerts().cloned().collect(),
             })
-            .collect()
+        };
+        match key {
+            Some(key) => groups
+                .get_key_value(key)
+                .and_then(capture)
+                .into_iter()
+                .collect(),
+            None => groups.iter().filter_map(capture).collect(),
+        }
     }
 
     pub(crate) fn group_count(&self) -> usize {

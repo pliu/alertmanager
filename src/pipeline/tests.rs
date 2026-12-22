@@ -610,7 +610,7 @@ inhibit_rules:
     );
     assert_eq!(staged.group_count(), 2);
     let (alerts, _) = app.alert_snapshot().await;
-    let (groups, _) = app.group_snapshot(|_| true).await;
+    let (groups, _) = app.group_snapshot(None, |_| true).await;
     assert_eq!(alerts.items.len(), 2);
     assert_eq!(groups.items.len(), 2);
     assert_eq!(groups.matches_by_alert.len(), 2);
@@ -677,6 +677,16 @@ async fn concurrent_plans_publish_in_order_after_cancellation() {
     assert_eq!(samples[r#"alerts_received_total{status="firing"}"#], 3.0);
     let groups = app.active_pipeline().await.groups();
     assert_eq!(groups.len(), 2);
+    let visits = AtomicUsize::new(0);
+    let (detail, _) = app
+        .group_snapshot(Some(&groups[0].key), |_| {
+            visits.fetch_add(1, Ordering::Relaxed);
+            true
+        })
+        .await;
+    assert_eq!(visits.load(Ordering::Relaxed), 1);
+    assert_eq!(detail.items.len(), 1);
+    assert_eq!(detail.matches_by_alert.len(), 1);
     for (name, revision) in [("one", 2), ("other", 3)] {
         let group = groups
             .iter()
@@ -879,7 +889,7 @@ async fn clock_rollback_after_expiry_cannot_reopen_a_revision_on_reload() {
     assert_eq!(first.status, crate::queue::Status::Firing);
     assert_eq!(second.status, crate::queue::Status::Resolved);
     timeout(DEADLINE, async {
-        while !app.group_snapshot(|_| true).await.0.items.is_empty() {
+        while !app.group_snapshot(None, |_| true).await.0.items.is_empty() {
             tokio::task::yield_now().await;
         }
     })
@@ -888,7 +898,7 @@ async fn clock_rollback_after_expiry_cannot_reopen_a_revision_on_reload() {
     clock.0.store(3, Ordering::Relaxed);
     assert!(app.alert_snapshot().await.0.items.is_empty());
     app.reload().await.unwrap();
-    assert!(app.group_snapshot(|_| true).await.0.items.is_empty());
+    assert!(app.group_snapshot(None, |_| true).await.0.items.is_empty());
     assert!(
         timeout(Duration::from_millis(100), events.recv())
             .await
