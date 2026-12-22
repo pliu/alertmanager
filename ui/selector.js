@@ -24,3 +24,12 @@ export function selectorForLabels(labels) {
     .map(([name, value]) => labelCondition(name, value))
     .join(" && ");
 }
+
+export function selectorForGroup({ labels, groupBy }) {
+  // An empty grouping or a legacy response has no safe group shortcut.
+  if (!groupBy?.length) return "";
+  if (groupBy[0] === "...") {
+    return joinConditions(selectorForLabels(labels), `labels.size() == ${Object.keys(labels).length}`);
+  }
+  return groupBy.map(name => labelCondition(name, Object.hasOwn(labels, name) ? labels[name] : "")).join(" && ");
+}

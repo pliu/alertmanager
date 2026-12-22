@@ -1265,3 +1265,32 @@ async fn snapshot_stream_preserves_complete_rows_and_counts() {
         }
     }
 }
+
+#[tokio::test]
+async fn group_summary_preserves_absent_dimensions_for_silence_drafts() {
+    let (_, router) = setup(&BASIC.replace("[alertname]", "[alertname, cluster]"));
+    empty_ok(
+        post(
+            &router,
+            r#"[{"labels":{"alertname":"Down"}},{"labels":{"alertname":"Down","cluster":"prod"}}]"#,
+        )
+        .await,
+    )
+    .await;
+    let page = get(&router, GROUPS, &[("limit", "10")], StatusCode::OK).await;
+    let absent = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["labels"]["cluster"].is_null())
+        .unwrap();
+    assert_eq!(absent["groupBy"], json!(["alertname", "cluster"]));
+    for filter in [
+        r#"labels.alertname == "Down" && labels.cluster == """#,
+        r#"labels.alertname == "Down" && labels.size() == 1"#,
+    ] {
+        let preview = get(&router, ALERTS, &[("filter", filter)], StatusCode::OK).await;
+        assert_eq!(preview.as_array().unwrap().len(), 1);
+        assert_eq!(preview[0]["labels"], absent["labels"]);
+    }
+}

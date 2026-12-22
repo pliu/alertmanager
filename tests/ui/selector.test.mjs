@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { joinConditions, labelCondition, selectorForLabels } from "../../ui/selector.js";
+import { joinConditions, labelCondition, selectorForGroup, selectorForLabels } from "../../ui/selector.js";
 
 test("uses field access for CEL identifiers and indexing for other names", () => {
   assert.equal(labelCondition("_node2", "db"), 'labels._node2 == "db"');
@@ -38,4 +38,13 @@ test("builds selectors from label sets, including empty sets", () => {
     selectorForLabels({ team: "db", in: "" }),
     'labels.team == "db" && labels["in"] == ""',
   );
+});
+
+test("group silence selectors include absent dimensions and exact label sets", () => {
+  const labels = { alertname: "Down" };
+  assert.equal(selectorForGroup({ labels, groupBy: ["alertname", "cluster", "constructor"] }),
+    'labels.alertname == "Down" && labels.cluster == "" && labels.constructor == ""');
+  assert.equal(selectorForGroup({ labels, groupBy: ["..."] }), 'labels.alertname == "Down" && labels.size() == 1');
+  assert.equal(selectorForGroup({ labels, groupBy: [] }), "");
+  assert.equal(selectorForGroup({ labels }), "");
 });

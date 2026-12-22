@@ -59,6 +59,7 @@ pub(super) fn response<T: Serialize>(
 struct Summary {
     #[serde(flatten)]
     destination: GroupMatch,
+    group_by: crate::config::GroupBy,
     title: String,
     oldest: DateTime<Utc>,
     levels: BTreeSet<String>,
@@ -273,6 +274,7 @@ pub(super) async fn groups(
             .collect();
         items.push(Summary {
             destination: destination(s.group),
+            group_by: s.group.route.group_by.clone(),
             title: s.title.to_owned(),
             oldest: s.oldest,
             levels: s

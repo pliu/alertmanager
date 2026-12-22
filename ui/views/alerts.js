@@ -1,7 +1,7 @@
 import { html, useLayoutEffect, useState } from "../vendor/htm-preact.js";
 import { useAccess } from "../access.js";
 import { alertParams, useApiResource } from "../api.js";
-import { joinConditions, labelCondition, selectorForLabels } from "../selector.js";
+import { joinConditions, labelCondition, selectorForGroup, selectorForLabels } from "../selector.js";
 import { age, AlertState, Labels, Suppression } from "../components/alert-details.js";
 import { AlertDrawer } from "../components/alert-drawer.js";
 import { newSilenceAddress } from "../routes.js";
@@ -125,7 +125,7 @@ function Row({ base, row, open, onToggle, onLabel, onInspect, updatedAt }) {
       ${group && open && html`<div class="expanded">
         <div class="group-context">
           <${Route} group=${group} />
-          ${canSilence(team) && html`<a class="button button-small" href=${newSilenceAddress({ team, selector: selectorForLabels(group.labels) })}>Silence group</a>`}
+          ${canSilence(team) && html`<a class="button button-small" href=${newSilenceAddress({ team, selector: selectorForGroup(group) })}>${group.groupBy?.length ? "Silence group" : "New team silence"}</a>`}
           <${Labels} labels=${group.labels} onLabel=${onLabel} />
         </div>
         <${Members} base=${base} group=${group} team=${team} onLabel=${onLabel} onInspect=${onInspect} />
