@@ -1,5 +1,5 @@
 import { html, useLayoutEffect, useMemo, useRef, useState } from "../vendor/htm-preact.js";
-import { requestApi } from "../api.js";
+import { requestApi, useApiResource } from "../api.js";
 import { routingAddress } from "../routes.js";
 import { Icon, RouteFields } from "./controls.js";
 
@@ -27,22 +27,22 @@ function Predictions({ result, team, synthetic }) {
   `;
 }
 
-export function RouteTester({ groups, fingerprint, loading, team, synthetic }) {
-  const alerts = useMemo(() => {
-    const unique = new Map();
-    for (const group of groups ?? []) {
-      for (const alert of group.alerts) unique.set(alert.fingerprint, alert.labels);
-    }
-    return unique;
-  }, [groups]);
+export function RouteTester({ fingerprint, team, synthetic }) {
+  const [offset, setOffset] = useState(0);
+  const params = new URLSearchParams({ limit: 100, offset, synthetic });
+  if (team) params.set("team", team);
+  const { data, error } = useApiResource("alerts?" + params);
+  const selected = useApiResource(fingerprint ? "alerts?limit=1&fingerprint=" + encodeURIComponent(fingerprint) : null);
+  const alerts = useMemo(() => new Map((data?.items ?? []).map(a => [a.fingerprint, a.labels])), [data]);
   const [draft, setDraft] = useState(null);
   const [result, setResult] = useState({});
   const pending = useRef(null);
   useLayoutEffect(() => () => pending.current?.abort(), []);
   // Capture once. A background refresh must never replace edited labels.
   useLayoutEffect(() => {
-    if (draft === null && alerts.has(fingerprint)) edit(alerts.get(fingerprint));
-  }, [alerts, fingerprint, draft]);
+    const match = selected.data?.items.find(a => a.fingerprint === fingerprint);
+    if (draft === null && match) edit(match.labels);
+  }, [selected.data, fingerprint, draft]);
 
   function edit(labels) {
     pending.current?.abort();
@@ -87,7 +87,10 @@ export function RouteTester({ groups, fingerprint, loading, team, synthetic }) {
           ${[labels.alertname, labels.instance, id].filter(Boolean).join(" · ")}
         </option>`)}
       </select>
-      ${fingerprint && draft === null && !loading && html`<p role="status">This alert is no longer visible. Paste labels to test it.</p>`}
+      ${error && html`<p role="alert" class="error">${error.message}</p>`}
+      ${offset > 0 && html`<button type="button" class="text-button" onClick=${() => setOffset(offset - 100)}>Previous alerts</button>`}
+      ${data?.nextOffset != null && html`<button type="button" class="text-button" onClick=${() => setOffset(data.nextOffset)}>Next alerts</button>`}
+      ${fingerprint && draft === null && !selected.loading && !selected.data?.items.length && html`<p role="status">This alert is no longer visible. Paste labels to test it.</p>`}
       <label for="routing-labels">Labels (JSON)</label>
       <textarea id="routing-labels" spellcheck="false" rows="6" value=${draft ?? ""}
         placeholder=${'{"alertname":"ApiDown","severity":"critical"}'}

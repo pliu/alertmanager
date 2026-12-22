@@ -35,6 +35,12 @@ struct Args {
     /// Base URL including any path prefix, without /api/v2.
     #[arg(long, default_value="http://127.0.0.1:9093", value_parser=base_url)]
     alertmanager_url: Url,
+    /// Maximum encoded alert data retained per snapshot, in MiB.
+    #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..=1024))]
+    alerts_cache_mib: u32,
+    /// Maximum encoded group data retained per snapshot, in MiB.
+    #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..=1024))]
+    groups_cache_mib: u32,
     /// Optional verifier base URL, including its /alertmanager prefix.
     #[arg(long, value_parser=base_url)]
     canary_url: Option<Url>,
@@ -142,7 +148,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let cache = Cache::default();
     let app = router(cache.clone(), args.canary_url.is_some(), args.allowed_host);
-    let poller = Poller::new(cache, args.alertmanager_url, args.canary_url)?;
+    let poller = Poller::new(
+        cache,
+        args.alertmanager_url,
+        args.canary_url,
+        args.alerts_cache_mib,
+        args.groups_cache_mib,
+    )?;
     let listener = tokio::net::TcpListener::bind(args.listen_address).await?;
     tokio::select! {
         result = axum::serve(listener,app) => result?,

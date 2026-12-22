@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { alertRows } from "../../ui/alert-rows.js";
+import { asRow } from "../../ui/alert-rows.js";
 
 const alert = {
   fingerprint: "abc",
@@ -18,34 +18,23 @@ const platform = {
   alerts: [{ ...alert, status: { state: "suppressed", silencedBy: ["silence-1"] } }],
 };
 
-test("count a fingerprint once and retain suppression per team and node", () => {
-  const rows = alertRows([payments, platform], "");
-  assert.equal(rows.grouped.length, 2);
-  assert.equal(rows.individual.length, 1);
-  assert.equal(rows.critical, 1);
-  assert.equal(rows.nodes, 2);
-  assert.deepEqual(rows.individual[0].routes.map(({ group, alert }) => [group.team, alert.status]), [
+test("retain suppression per route on an individual alert", () => {
+  const routes = [payments, platform].map(group => ({ group, alert: group.alerts[0] }));
+  const row = asRow({ key: alert.fingerprint, routes });
+  assert.deepEqual(row.routes.map(({ group, alert }) => [group.team, alert.status]), [
     ["payments", { state: "active" }],
     ["platform", { state: "suppressed", silencedBy: ["silence-1"] }],
   ]);
-  const narrowed = alertRows([payments, platform], "PLATFORM/main");
-  assert.equal(narrowed.individual[0].routes.length, 1);
-  assert.equal(narrowed.individual[0].routes[0].group.team, "platform");
+  assert.equal(row.title, "HighLatency");
+  assert.deepEqual(row.levels, ["critical"]);
 });
 
-test("filter members before deriving group metrics, keeping the full route for receiver matches", () => {
-  const second = {
-    ...alert, fingerprint: "def", startsAt: "2025-12-31T20:00:00Z",
-    labels: { instance: "api-2" }, annotations: {},
-  };
-  const group = { ...payments, alerts: [alert, second] };
-  for (const search of ["SLOW", "instance=api-1", "abc"]) {
-    const rows = alertRows([group], search);
-    assert.equal(rows.grouped[0].oldest, Date.parse(alert.startsAt));
-    assert.equal(rows.individual.length, 1);
-    assert.equal(rows.critical, 1);
-  }
-  assert.equal(alertRows([group], "api-2").critical, 0);
-  assert.equal(alertRows([group], "slack=#pay").individual.length, 2);
-  assert.deepEqual(alertRows([group], "unknown"), { grouped: [], individual: [], critical: 0, nodes: 0 });
+test("collapsed groups render server counts without full member objects", () => {
+  const row = asRow({ groupKey: "payments-main", title: "Checkout", oldest: alert.startsAt,
+    alertCount: 100000, suppressedCount: 2, levels: ["critical", "warning"], alerts: [] });
+  assert.equal(row.key, "payments-main");
+  assert.equal(row.title, "Checkout");
+  assert.equal(row.group.alertCount, 100000);
+  assert.deepEqual(row.levels, ["critical", "warning"]);
+  assert.equal(row.oldest, Date.parse(alert.startsAt));
 });

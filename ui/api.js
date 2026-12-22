@@ -4,26 +4,13 @@ const refreshInterval = 30_000;
 const requestDeadline = 20_000;
 const connectionError = { message: "Cannot reach the server. Retrying automatically." };
 
-export function alertsPath({ filter, node, silenced, inhibited, team }) {
-  // Fetch both suppression causes so a dual-suppressed alert matches either checkbox.
-  const suppressed = silenced || inhibited;
-  const query = new URLSearchParams({ silenced: suppressed, inhibited: suppressed });
+export function alertParams({ filter, node, silenced, inhibited, team, synthetic = false }) {
+  // Include dual-suppressed alerts when either checkbox is selected.
+  const query = new URLSearchParams({ silenced, inhibited, either: true, synthetic });
   if (team) query.set("team", team);
   if (filter.trim()) query.set("filter", filter);
   if (node) query.set("node", node);
-  return `alerts/groups?${query}`;
-}
-
-export function visibleGroups(groups, { silenced, inhibited, synthetic = false }) {
-  if (!groups || (synthetic && silenced === inhibited)) return groups;
-  return groups.map(group => ({
-    ...group,
-    alerts: group.alerts.filter(({ labels, status }) => {
-      if (!synthetic && labels?.synthetic === "true") return false;
-      return silenced === inhibited || !(status.silencedBy.length || status.inhibitedBy.length) ||
-        (silenced && status.silencedBy.length) || (inhibited && status.inhibitedBy.length);
-    }),
-  })).filter(group => group.alerts.length);
+  return query;
 }
 
 export function useApiResource(path, { clearOnNotFound = false, interval = refreshInterval } = {}) {

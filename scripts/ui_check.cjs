@@ -48,6 +48,7 @@ async function check(page, base, root) {
   await groups.nth(1).waitFor();
   await page.getByRole("button", { name: "Individual alerts" }).click();
   await page.waitForURL(/view=individual/);
+  await page.getByRole("list", { name: "Individual alerts" }).locator(".group-toggle").first().waitFor();
   await groups.nth(1).waitFor({ state: "detached" });
   assert.equal(await groups.count(), 1);
   await group.click();

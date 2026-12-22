@@ -18,6 +18,42 @@ pub(super) struct AlertQuery {
     pub(super) silenced: bool,
     pub(super) inhibited: bool,
     pub(super) muted: bool,
+    pub(super) page: Page,
+}
+
+#[derive(Default)]
+pub(super) struct Page {
+    pub limit: Option<usize>,
+    pub offset: usize,
+    pub member_limit: usize,
+    pub member_offset: usize,
+    pub ndjson: bool,
+    pub hide_synthetic: bool,
+    pub group_key: Option<String>,
+    pub receiver_key: Option<String>,
+    pub focus: Option<String>,
+    pub fingerprint: Option<String>,
+    pub search: String,
+    pub sort: String,
+    pub individual: bool,
+    pub overview: bool,
+    pub either: bool,
+}
+
+impl Page {
+    pub fn contains(&self, index: usize) -> bool {
+        index >= self.offset && self.limit.is_none_or(|limit| index - self.offset < limit)
+    }
+}
+
+fn number(name: &str, value: &str, max: usize) -> Result<usize, ApiError> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n <= max)
+        .ok_or_else(|| {
+            ApiError::bad_request(format!("{name}: expected an integer between 0 and {max}"))
+        })
 }
 
 impl AlertQuery {
@@ -38,7 +74,9 @@ impl AlertQuery {
             silenced: true,
             inhibited: true,
             muted: true,
+            page: Page::default(),
         };
+        let mut seen = std::collections::HashSet::new();
         for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
             match name.as_ref() {
                 "filter" => {
@@ -63,8 +101,69 @@ impl AlertQuery {
                 "muted" if groups => params.muted = parse_bool(&name, &value)?,
                 "team" => set_team(&mut team, &value)?,
                 "node" if groups => params.node = (!value.is_empty()).then(|| value.into_owned()),
+                "limit" | "offset" | "memberLimit" | "memberOffset" | "format" | "synthetic"
+                | "focus" | "groupKey" | "receiverKey" | "fingerprint" | "search" | "sort"
+                | "individual" | "overview" | "either" => {
+                    if !seen.insert(name.clone()) {
+                        return Err(ApiError::bad_request(format!(
+                            "{name}: expected a single value"
+                        )));
+                    }
+                    let page = &mut params.page;
+                    match name.as_ref() {
+                        "limit" => page.limit = Some(number(&name, &value, 1000)?),
+                        "offset" => page.offset = number(&name, &value, usize::MAX)?,
+                        "memberLimit" if groups => page.member_limit = number(&name, &value, 100)?,
+                        "memberOffset" if groups => {
+                            page.member_offset = number(&name, &value, usize::MAX)?
+                        }
+                        "format" if value == "ndjson" => page.ndjson = true,
+                        "synthetic" => page.hide_synthetic = !parse_bool(&name, &value)?,
+                        "groupKey" if groups => page.group_key = Some(value.into_owned()),
+                        "receiverKey" if groups => page.receiver_key = Some(value.into_owned()),
+                        "focus" if groups => page.focus = Some(value.into_owned()),
+                        "fingerprint" => page.fingerprint = Some(value.into_owned()),
+                        "search" if groups => page.search = value.trim().to_lowercase(),
+                        "sort"
+                            if groups
+                                && matches!(
+                                    value.as_ref(),
+                                    "" | "age" | "-age" | "name" | "-name" | "count" | "-count"
+                                ) =>
+                        {
+                            page.sort = value.into_owned()
+                        }
+                        "individual" if groups => page.individual = parse_bool(&name, &value)?,
+                        "overview" if groups => page.overview = parse_bool(&name, &value)?,
+                        "either" if groups => page.either = parse_bool(&name, &value)?,
+                        _ => {
+                            return Err(ApiError::bad_request(format!(
+                                "{name}: invalid parameter"
+                            )));
+                        }
+                    }
+                }
                 _ => {}
             }
+        }
+        let page = &params.page;
+        if page.limit == Some(0)
+            || (page.focus.is_some() && !page.individual)
+            || (page.individual && page.member_limit > 0)
+            || (page.offset > 0 && page.limit.is_none())
+            || (page.ndjson && (page.limit.is_some() || page.individual || page.overview))
+            || (page.limit.is_none()
+                && !page.ndjson
+                && (page.member_limit > 0
+                    || page.individual
+                    || page.overview
+                    || !page.search.is_empty()
+                    || !page.sort.is_empty()))
+            || (page.member_offset > 0 && page.member_limit == 0)
+        {
+            return Err(ApiError::bad_request(
+                "invalid pagination parameters, use limit=1..1000 for pages",
+            ));
         }
         if let Some(pattern) = receiver.filter(|p| !p.is_empty()) {
             let source = pattern.into_owned();
@@ -89,6 +188,15 @@ impl AlertQuery {
     }
 
     pub(super) fn matches_labels(&self, labels: &LabelSet) -> bool {
+        if (self.page.hide_synthetic && labels.get("synthetic") == "true")
+            || self
+                .page
+                .fingerprint
+                .as_ref()
+                .is_some_and(|id| *id != labels.fingerprint().to_string())
+        {
+            return false;
+        }
         if self.filters.is_empty() {
             return true;
         }

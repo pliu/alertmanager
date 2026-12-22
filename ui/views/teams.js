@@ -96,15 +96,17 @@ function TeamRow({ row, info, synthetic, expanded, onToggle, state }) {
 export function Teams({ synthetic }) {
   const teams = useContext(TeamScope);
   const access = useAccess();
-  const groups = useApiResource("alerts/groups?silenced=true&inhibited=true&muted=true");
+  const path = "alerts/groups?limit=1&overview=true&synthetic=" + synthetic;
+  const groups = useApiResource(path);
+  const stats = groups.loadedPath === path ? groups.data?.stats : null;
   const silences = useApiResource("silences?active=true&pending=false&expired=false");
   const status = useApiResource("status");
   const config = status.data?.config;
   const [search, setSearch] = useState("");
   const details = useTeamConfiguration(config?.original);
 
-  const overview = useMemo(() => teamOverview(teams.data ?? [], groups.data, silences.data, synthetic),
-    [teams.data, groups.data, silences.data, synthetic]);
+  const overview = useMemo(() => teamOverview(teams.data ?? [], stats, silences.data),
+    [teams.data, stats, silences.data]);
   const resources = { teams, alerts: groups, silences, configuration: status };
   const failed = Object.keys(resources).filter(key => resources[key].error);
   const loading = Object.values(resources).some(resource => resource.loading);

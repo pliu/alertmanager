@@ -144,7 +144,7 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
     const controller = new AbortController();
     previewRequest.current = controller;
     setPreview({ loading: true });
-    const result = await requestApi(`alerts?${new URLSearchParams({ team, filter: selector })}`, {
+    const result = await requestApi(`alerts?${new URLSearchParams({ team, filter: selector, limit: 20 })}`, {
       signal: controller.signal,
     });
     if (!controller.signal.aborted) setPreview(result);
@@ -241,14 +241,14 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
         <button class="button button-small" type="button" disabled=${!team} onClick=${runPreview}>Preview matches</button>
         <div role="status">
           ${preview.loading && html`<p>Loading preview…</p>`}
-          ${preview.data && html`<p>${preview.data.length} matching ${preview.data.length === 1 ? "alert" : "alerts"}${preview.data.length > 20 ? " (showing the first 20)" : ""}</p>`}
+          ${preview.data && html`<p>${preview.data.total} matching ${preview.data.total === 1 ? "alert" : "alerts"}${preview.data.total > 20 ? " (showing the first 20)" : ""}</p>`}
         </div>
         <div role="alert">
           ${preview.error && preview.error.status !== 400 && html`<p class="error">${preview.error.message}</p>`}
         </div>
-        ${preview.data?.length > 0 && html`
+        ${preview.data?.total > 0 && html`
           <ul aria-label="Matching alerts">
-            ${preview.data.slice(0, 20).map(alert => html`
+            ${preview.data.items.map(alert => html`
               <li key=${alert.fingerprint}>
                 ${Object.entries(alert.labels).map(([name, value]) => `${name}=${JSON.stringify(value)}`).join(", ")}
               </li>

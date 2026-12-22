@@ -75,7 +75,7 @@ Reading a missing label gives `""` instead of an error. This applies to `labels.
 - `config` compiles the selectors of routes and inhibition rules.
 - `silences` compiles and evaluates silence selectors. `dispatch` evaluates route selectors and `api` filters.
 - `inhibition` uses the parts of a `PairSelector` to avoid comparing all pairs.
-- `LabelSet` from [alerts](alerts.md) holds a `LabelMap` initialized on first use, so evaluation does not copy labels.
+- `LabelSet` from [alerts](alerts.md) stores sorted names and values in a packed UTF-8 buffer. Routing creates one temporary `LabelMap` per evaluation and shares it across branches.
 
 ## Behavior
 

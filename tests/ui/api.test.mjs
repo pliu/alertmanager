@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { requestApi, saveSilence, alertsPath, visibleGroups, watchApiResource } from "../../ui/api.js";
+import { requestApi, saveSilence, alertParams, watchApiResource } from "../../ui/api.js";
 
 const unreachable = "Cannot reach the server. Retrying automatically.";
 const settle = () => new Promise(setImmediate);
@@ -150,25 +150,22 @@ test("failed filters keep the last successful path and time until recovery", asy
 
 test("node selection combines with team, CEL and suppression filters", () => {
   const options = { team: "payments", node: "payments/checkout", filter: "true", silenced: true, inhibited: false };
-  const params = new URLSearchParams(alertsPath(options).split("?")[1]);
+  const params = alertParams(options);
   assert.deepEqual(Object.fromEntries(params), {
-    team: "payments", node: "payments/checkout", filter: "true", silenced: "true", inhibited: "true",
+    team: "payments", node: "payments/checkout", filter: "true", silenced: "true", inhibited: "false", either: "true", synthetic: "false",
   });
-  const allNodes = new URLSearchParams(alertsPath({ ...options, node: "" }).split("?")[1]);
+  const allNodes = alertParams({ ...options, node: "" });
   assert.equal(allNodes.get("team"), "payments");
   assert.equal(allNodes.has("node"), false);
-  assert.equal(alertsPath({ ...options, team: "" }).includes("team="), false);
+  assert.equal(alertParams({ ...options, team: "" }).has("team"), false);
 });
 
-test("either suppression filter includes dual-suppressed alerts", () => {
-  const alerts = [0, 1, 2, 3].map(id => ({
-    id, status: { silencedBy: id & 1 ? ["s"] : [], inhibitedBy: id & 2 ? ["i"] : [] },
-  }));
+test("suppression checkboxes request either cause before pagination", () => {
   for (const silenced of [true, false]) {
-    const options = { filter: "", silenced, inhibited: !silenced };
-    assert.equal(alertsPath(options), "alerts/groups?silenced=true&inhibited=true");
-    const groups = visibleGroups([{ alerts }, { alerts: [alerts[silenced ? 2 : 1]] }], options);
-    assert.deepEqual(groups.map(g => g.alerts.map(a => a.id)), [[0, silenced ? 1 : 2, 3]]);
+    const params = alertParams({ filter: "", silenced, inhibited: !silenced });
+    assert.equal(params.get("either"), "true");
+    assert.equal(params.get("silenced"), String(silenced));
+    assert.equal(params.get("inhibited"), String(!silenced));
   }
 });
 
@@ -183,18 +180,8 @@ test("silence writes reject redirects and require confirmation of the saved ID",
   assert.equal((await saveSilence({})).data.silenceID, id);
 });
 
-test("synthetic visibility filters members before dropping empty groups", () => {
-  const status = { silencedBy: [], inhibitedBy: [] };
-  const real = { labels: { synthetic: "false" }, status };
-  const ordinary = { labels: {}, status };
-  const synthetic = { labels: { synthetic: "true" }, status };
-  const muted = { ...synthetic, status: { ...status, silencedBy: ["s"] } };
-  const groups = [{ alerts: [real, synthetic, ordinary] }, { alerts: [synthetic] }];
-  const options = { silenced: false, inhibited: false };
-  assert.deepEqual(visibleGroups(groups, options), [{ alerts: [real, ordinary] }]);
-  assert.deepEqual(visibleGroups(groups, { ...options, synthetic: true }), groups);
-  const suppressed = [{ alerts: [muted, ordinary] }];
-  assert.deepEqual(visibleGroups(suppressed, { ...options, silenced: true }), [{ alerts: [ordinary] }]);
-  assert.deepEqual(visibleGroups(suppressed, { ...options, inhibited: true, synthetic: true }), [{ alerts: [ordinary] }]);
-  assert.deepEqual(visibleGroups(suppressed, { ...options, silenced: true, synthetic: true }), suppressed);
+test("synthetic visibility is applied before paging", () => {
+  const options = { filter: "", silenced: true, inhibited: true };
+  assert.equal(alertParams(options).get("synthetic"), "false");
+  assert.equal(alertParams({ ...options, synthetic: true }).get("synthetic"), "true");
 });

@@ -74,7 +74,7 @@ A selector that fails at runtime does not match.
 
 ### Routing plans and caching
 
-Each dispatcher keeps an in-memory map from the fingerprint of the complete label set to the matching routes, grouping labels and group keys. The router builds the same `Target` for a prediction and for live dispatch. The API uses the matched teams to apply filters and derive distinct receiver keys in traversal order when building a response. Changing annotations or timestamps alone reuses the plan. Suppression and delivery decisions still use current state.
+Each dispatcher keeps an in-memory map from the fingerprint of the complete label set to the matching routes, grouping labels and group keys. Within a configuration generation, matching fingerprints share a group’s `Target` through a weak index. Grouping by every label skips the index because those groups are unique. Reloads get a fresh index. The API uses the matched teams to apply filters and derive distinct receiver keys in traversal order when building a response. Changing annotations or timestamps alone reuses the plan. Suppression and delivery decisions still use current state.
 
 The dispatcher snapshots cached matches under a read lock and releases it before evaluating selectors. Each distinct missing fingerprint is evaluated once per batch. Large batches offload those fingerprints even on a single CPU. Routing and silence work share eight permits, separate from the eight for interactive queries. Both use the Tokio blocking pool. A worker traverses the trees in configuration order for each alert, so sibling stopping rules and the general fallback are unchanged. The dispatcher reassembles the results in input order, including repeated updates to one alert.
 

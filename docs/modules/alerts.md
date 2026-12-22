@@ -7,7 +7,7 @@ Defines labels, fingerprints and alerts, and holds the current alerts in memory.
 ## Interface
 
 ```rust
-pub struct LabelSet { /* BTreeMap<String, String>, labels::LabelMap, fingerprint */ }
+pub struct LabelSet { /* packed UTF-8 labels, entry boundaries, fingerprint */ }
 impl LabelSet {
     /// Drops labels with empty values. Fails if a name is empty or no label is left.
     pub fn new(labels: BTreeMap<String, String>) -> Result<LabelSet, LabelError>;

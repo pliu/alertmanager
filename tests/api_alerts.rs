@@ -770,6 +770,39 @@ route:
         .collect();
     empty_ok(post(&router, json!(input).to_string()).await).await;
 
+    let response = request(
+        &router,
+        Method::GET,
+        "/api/v2/alerts/groups?format=ndjson",
+        None,
+        Body::empty(),
+    )
+    .await;
+    let bytes = axum::body::to_bytes(response.into_body(), 100000)
+        .await
+        .unwrap();
+    let streamed = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    let regular = get(&router, GROUPS, &[], StatusCode::OK).await;
+    assert_eq!(streamed.len(), regular.as_array().unwrap().len());
+    for (summary, group) in streamed.iter().zip(regular.as_array().unwrap()) {
+        assert_eq!(summary["groupKey"], group["groupKey"]);
+        assert_eq!(summary["alerts"], json!([]));
+        let members = group["alerts"].as_array().unwrap();
+        assert_eq!(summary["members"].as_array().unwrap().len(), members.len());
+        for (id, member) in summary["members"].as_array().unwrap().iter().zip(members) {
+            assert_eq!(id, &member["fingerprint"]);
+            let status = &summary["suppression"][id.as_str().unwrap()];
+            if member["status"]["state"] == "active" {
+                assert!(status.is_null());
+            } else {
+                assert_eq!(*status, member["status"]);
+            }
+        }
+    }
     let [source, mut inhibited, mut silenced, timed, plain] =
         alerts.map(|(name, bucket)| alert(labels(name, bucket), json!([{"name":"shared/db"}])));
     inhibited["status"]["state"] = json!("suppressed");
@@ -1111,6 +1144,124 @@ async fn streamed_lists_keep_snapshot_fields_and_valid_array_boundaries() {
             assert_eq!(alert["generatorURL"], "http://source.example/");
             assert!(alert.get("revision").is_none());
             assert!(alert.get("endsAtDefaulted").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn alert_pages_filter_before_counting_and_keep_complete_route_details() {
+    let (_, router) = setup(BASIC);
+    let input = json!([
+        {"labels":{"alertname":"Disk","instance":"a","severity":"critical"}},
+        {"labels":{"alertname":"Disk","instance":"b"}},
+        {"labels":{"alertname":"Canary","synthetic":"true"}},
+        {"labels":{"alertname":"Other","instance":"c"}}
+    ]);
+    empty_ok(post(&router, input.to_string()).await).await;
+    let alerts = get(&router, ALERTS, &[("synthetic", "false")], StatusCode::OK).await;
+    let page = get(
+        &router,
+        ALERTS,
+        &[("synthetic", "false"), ("offset", "1"), ("limit", "1")],
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["items"], json!([alerts[1]]));
+    assert_eq!(page["nextOffset"], 2);
+    let summary = get(
+        &router,
+        GROUPS,
+        &[
+            ("limit", "1"),
+            ("synthetic", "false"),
+            ("overview", "true"),
+            ("sort", "count"),
+        ],
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(summary["total"], 2);
+    assert_eq!(summary["nextOffset"], 1);
+    assert_eq!(summary["items"][0]["alertCount"], 2);
+    assert_eq!(summary["items"][0]["alerts"], json!([]));
+    assert_eq!(summary["stats"]["firing"], 3);
+    assert_eq!(summary["stats"]["teams"]["shared"]["critical"], 1);
+    assert_eq!(summary["stats"]["teams"]["shared"]["nodes"]["fallback"], 3);
+    let key = summary["items"][0]["groupKey"].as_str().unwrap();
+    let details = get(
+        &router,
+        GROUPS,
+        &[
+            ("groupKey", key),
+            ("memberLimit", "1"),
+            ("limit", "1"),
+            ("memberOffset", "1"),
+        ],
+        StatusCode::OK,
+    )
+    .await;
+    let full = get(&router, GROUPS, &[("groupKey", key)], StatusCode::OK).await;
+    assert_eq!(full.as_array().unwrap().len(), 1);
+    assert_eq!(details["items"][0]["alerts"], json!([full[0]["alerts"][1]]));
+    let individual = get(
+        &router,
+        GROUPS,
+        &[
+            ("individual", "true"),
+            ("search", "INSTANCE=A"),
+            ("limit", "1"),
+        ],
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(individual["total"], 1);
+    assert_eq!(
+        individual["items"][0]["routes"][0]["alert"]["labels"]["instance"],
+        "a"
+    );
+    for params in [
+        vec![("limit", "0")],
+        vec![("offset", "5")],
+        vec![("limit", "1001")],
+        vec![("limit", "5"), ("limit", "1")],
+        vec![("limit", "1"), ("memberLimit", "101")],
+    ] {
+        get(&router, GROUPS, &params, StatusCode::BAD_REQUEST).await;
+    }
+}
+
+#[tokio::test]
+async fn snapshot_stream_preserves_complete_rows_and_counts() {
+    let (_, router) = setup(BASIC);
+    empty_ok(
+        post(
+            &router,
+            r#"[{"labels":{"alertname":"A","id":"1"}},{"labels":{"alertname":"A","id":"2"}}]"#,
+        )
+        .await,
+    )
+    .await;
+    for (url, total) in [
+        ("/api/v2/alerts?format=ndjson", 2),
+        ("/api/v2/alerts/groups?format=ndjson&memberLimit=1", 1),
+    ] {
+        let response = request(&router, Method::GET, url, None, Body::empty()).await;
+        assert_eq!(response.headers()["x-total-count"], total.to_string());
+        let bytes = axum::body::to_bytes(response.into_body(), 10000)
+            .await
+            .unwrap();
+        let rows = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), total);
+        if total == 1 {
+            assert_eq!(rows[0]["alertCount"], 2);
+            assert_eq!(rows[0]["alerts"].as_array().unwrap().len(), 1);
+        } else {
+            assert_eq!(json!(rows), get(&router, ALERTS, &[], StatusCode::OK).await);
         }
     }
 }

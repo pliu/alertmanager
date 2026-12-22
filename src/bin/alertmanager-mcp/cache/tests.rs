@@ -43,7 +43,7 @@ async fn call(app: &Router, name: &str, args: Value) -> Value {
 
 fn snapshot(data: Value) -> Snapshot {
     Snapshot {
-        data: Arc::new(data),
+        data: Arc::new(Data::Json(data)),
         captured: Utc::now(),
         started: Instant::now(),
         stale: false,
@@ -161,7 +161,7 @@ async fn requests_cannot_fetch_on_miss_hit_or_failure() {
         .unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let cache = Cache::default();
-    let mut poller = Poller::new(cache.clone(), base, None).unwrap();
+    let mut poller = Poller::new(cache.clone(), base, None, 128, 32).unwrap();
     poller.jobs.retain(|j| j.source == Source::Alerts);
     let app = crate::router(cache.clone(), false, vec![]);
     let query = || call(&app, "list_alerts", json!({}));
@@ -292,4 +292,118 @@ async fn status_silence_and_canary_detail_are_opt_in() {
         canary["result"]["structuredContent"]["data"]["scenarios"],
         json!([{"name":"grouping","cycles":[1]}])
     );
+}
+
+#[tokio::test]
+async fn streams_large_snapshots_and_joins_members_beyond_the_first_page() {
+    let alerts = (0..40)
+        .map(|i| {
+            json!({
+                "fingerprint":format!("{i:016x}"),
+                "labels":{"instance":i.to_string(),"synthetic":if i==0 {"true"}else{"false"}},
+                "status":{"state":"active"},
+                "annotations":{"body":if i<39{"x".repeat(55000)}else{"last".to_string()}}
+            })
+            .to_string()
+                + "\n"
+        })
+        .collect::<String>();
+    assert!(alerts.len() > MAX_BYTES);
+    let last = format!("{:016x}", 39);
+    let group = json!({
+        "groupKey":"ops/main/group","node":"main","team":"ops","receivers":{},
+        "members":(0..40).map(|i|format!("{i:016x}")).collect::<Vec<_>>(),
+        "alertCount":40,"suppression":{last.clone():{"state":"suppressed","silencedBy":["route-silence"]}}
+    })
+    .to_string()
+        + "\n";
+    let upstream = Router::new()
+        .route(
+            "/api/v2/alerts",
+            get(move |uri: axum::http::Uri| {
+                let alerts = alerts.clone();
+                async move {
+                    assert_eq!(uri.query(), Some("format=ndjson"));
+                    (
+                        [
+                            ("content-type", "application/x-ndjson"),
+                            ("x-total-count", "40"),
+                        ],
+                        alerts,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/v2/alerts/groups",
+            get(move || async move {
+                (
+                    [
+                        ("content-type", "application/x-ndjson"),
+                        ("x-total-count", "1"),
+                    ],
+                    group,
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let cache = Cache::default();
+    let mut poller = Poller::new(cache.clone(), base, None, 128, 32).unwrap();
+    poller
+        .jobs
+        .retain(|j| matches!(j.source, Source::Alerts | Source::Groups));
+    poller.tick().await;
+    poller.tick().await;
+    let app = crate::router(cache.clone(), false, vec![]);
+    let r = call(
+        &app,
+        "list_alert_groups",
+        json!({"team":"ops","state":"suppressed","labels":{"instance":"39"}}),
+    )
+    .await;
+    let result = &r["result"]["structuredContent"];
+    assert_eq!(result["partial"], false, "{r}");
+    let found = &result["data"]["items"][0];
+    assert_eq!(found["matchingAlertCount"], 1);
+    assert_eq!(found["alerts"][0]["annotations"]["body"], "last");
+    assert_eq!(
+        found["alerts"][0]["status"]["silencedBy"][0],
+        "route-silence"
+    );
+    assert!(found.get("members").is_none());
+    let r = call(
+        &app,
+        "list_alert_groups",
+        json!({"group_key":"ops/main/group","member_offset":38,"member_limit":1}),
+    )
+    .await;
+    let group = &r["result"]["structuredContent"]["data"]["items"][0];
+    assert_eq!(group["matchingAlertCount"], 39);
+    assert_eq!(group["alerts"][0]["fingerprint"], last);
+    assert!(group["nextMemberOffset"].is_null());
+    let r = call(&app, "list_alerts", json!({"fingerprint":last})).await;
+    let result = &r["result"]["structuredContent"];
+    assert_eq!(result["snapshotCached"], 40);
+    assert_eq!(result["data"]["items"][0]["status"]["state"], "active");
+    // A smaller budget cuts a record in the middle. The prefix remains usable
+    // and a member absent from the local index must never look conclusive.
+    poller.jobs[0].budget = MIB;
+    poller.jobs[0].next = Instant::now();
+    poller.tick().await;
+    for tool in ["list_alerts", "list_alert_groups"] {
+        let r = call(&app, tool, json!({"fingerprint":last})).await;
+        let result = &r["result"]["structuredContent"];
+        assert_eq!(result["partial"], true, "{r}");
+        assert!(result["warning"].is_string());
+        assert_eq!(result["data"]["items"], json!([]));
+        if tool == "list_alerts" {
+            assert_eq!(result["snapshotTotal"], 40);
+            assert!(result["snapshotCached"].as_u64().unwrap() > 0);
+        }
+    }
+    server.abort();
 }

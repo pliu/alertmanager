@@ -145,6 +145,18 @@ For `/alerts`, the `team` and `receiver` filters select matching destinations. A
 
 For `/alerts/groups`, receiver filtering checks the group’s node. Each group uses its team’s silences and its node’s time windows. Groups with empty receiver maps remain visible without a receiver filter. Groups without remaining alerts are omitted.
 
+### Paging alerts and groups
+
+Both GET endpoints return the original arrays by default. Set `limit=1` through `limit=1000` to get a page with `items`, `total`, `offset` and `nextOffset`. The zero-based `offset` defaults to zero. Filtering and sorting precede pagination. A null `nextOffset` ends the list. Each request reads a fresh snapshot, so concurrent changes can shift page boundaries. Use `synthetic=false` to hide alerts labeled `synthetic="true"` or `fingerprint` to select a single alert.
+
+A group page returns summaries with `alertCount`, `suppressedCount`, `syntheticCount`, `levels`, `oldest`, `title` and an initially empty `alerts` array. For example, fetch `alerts/groups?limit=100`, then request a selected `groupKey` with `limit=1&memberLimit=50&memberOffset=0`. The member limit is at most 100. Group pages also include `stats` for all matches. Set `overview=true` for per-team totals and node counts.
+
+- `receiverKey` and `groupKey` select exact values. `search` matches labels, annotations, fingerprints and route fields. Set `sort` to `name`, `age` or `count`, with a leading minus sign to reverse the order.
+- `individual=true` pages distinct fingerprints with their matching routes. `focus` starts the page one row before a selected fingerprint when possible.
+- `either=true` includes a dual-suppressed alert when either of the silenced or inhibited checkboxes is enabled. The default filtering behavior is unchanged.
+
+For a streaming consumer, use `format=ndjson` without a page limit. Each line holds one alert or group. The `X-Total-Count` header gives the expected record count. A group includes all member fingerprints in `members` and route-specific statuses for suppressed members in `suppression`. Other members are active on that route. Join on fingerprint to get full alert fields. The [MCP server](mcp.md) uses this representation.
+
 ### Querying firing groups
 
 List current firing groups for the payments team on a standalone development server. In kind, [view these groups](http://127.0.0.1:8081/alertmanager/#/alerts?team=payments). Omit `team` to include all teams and the fallback. Add `&node=checkout` to select one node.

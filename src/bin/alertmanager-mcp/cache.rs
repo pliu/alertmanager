@@ -1,7 +1,7 @@
 //! Only this module can contact upstream services. Tool handlers get a read handle.
 use chrono::{DateTime, Utc};
 use reqwest::{Client, Url, redirect::Policy};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
@@ -10,7 +10,8 @@ use std::{
 use tokio::time::{Instant, sleep_until};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+const MAX_BYTES: usize = 2 * MIB;
 const MAX_AGE: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -78,9 +79,117 @@ impl Source {
     }
 }
 
+// Keep the original JSON for high-cardinality sources. Expanding every
+// alert into serde_json::Value would multiply retained memory and peak RSS
+// during refresh, when readers may still hold the previous generation.
+pub enum Data {
+    Json(Value),
+    Rows {
+        rows: Vec<Box<RawValue>>,
+        total: usize,
+        // Alert fingerprint -> position and synthetic flag. Group streams have no index.
+        index: HashMap<u64, (usize, bool)>,
+    },
+}
+
+impl Data {
+    pub fn json(&self) -> Result<&Value, &'static str> {
+        match self {
+            Self::Json(value) => Ok(value),
+            _ => Err("Expected JSON snapshot"),
+        }
+    }
+}
+
+// Validate shape without allocating a JSON tree for every label and annotation.
+#[derive(serde::Deserialize)]
+struct AlertRecord<'a> {
+    fingerprint: &'a str,
+    labels: LabelFlags,
+}
+
+#[derive(serde::Deserialize)]
+struct LabelFlags {
+    synthetic: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupRecord<'a> {
+    #[serde(rename = "node")]
+    _node: String,
+    alert_count: usize,
+    #[serde(borrow)]
+    members: Vec<&'a str>,
+}
+
+type FetchError = Box<dyn std::error::Error + Send + Sync>;
+
+async fn read_rows(
+    mut response: reqwest::Response,
+    source: Source,
+    budget: usize,
+) -> Result<Data, FetchError> {
+    let total = response
+        .headers()
+        .get("x-total-count")
+        .ok_or("missing snapshot total")?
+        .to_str()?
+        .parse::<usize>()?;
+    let mut rows = Vec::new();
+    let mut index = HashMap::new();
+    let mut line = Vec::new();
+    let mut remaining = budget;
+    while let Some(chunk) = response.chunk().await? {
+        for part in chunk.split_inclusive(|&b| b == b'\n') {
+            if part.len() > remaining {
+                if rows.len() >= total {
+                    return Err("invalid snapshot total".into());
+                }
+                return Ok(Data::Rows { rows, total, index });
+            }
+            remaining -= part.len();
+            line.extend_from_slice(part);
+            if !line.ends_with(b"\n") {
+                continue;
+            }
+            let raw: Box<RawValue> = serde_json::from_slice(&line)?;
+            let valid = if source == Source::Alerts {
+                let alert: AlertRecord = serde_json::from_str(raw.get())?;
+                let id = u64::from_str_radix(alert.fingerprint, 16)?;
+                index
+                    .insert(
+                        id,
+                        (
+                            rows.len(),
+                            alert.labels.synthetic.as_deref() == Some("true"),
+                        ),
+                    )
+                    .is_none()
+            } else {
+                let group: GroupRecord = serde_json::from_str(raw.get())?;
+                group.alert_count == group.members.len()
+                    && group
+                        .members
+                        .iter()
+                        .all(|id| u64::from_str_radix(id, 16).is_ok())
+            };
+            if !valid || rows.len() >= total {
+                return Err("invalid snapshot row".into());
+            }
+            rows.push(raw);
+            line.clear();
+        }
+    }
+    if !line.is_empty() || rows.len() != total {
+        return Err("incomplete snapshot stream".into());
+    }
+    Ok(Data::Rows { rows, total, index })
+}
+
 #[derive(Clone)]
 pub struct Snapshot {
-    pub data: Arc<Value>,
+    pub data: Arc<Data>,
     pub captured: DateTime<Utc>,
     started: Instant,
     pub stale: bool,
@@ -121,6 +230,7 @@ impl Cache {
 struct Job {
     source: Source,
     url: Url,
+    budget: usize,
     next: Instant,
     delay: Duration,
 }
@@ -132,7 +242,13 @@ pub struct Poller {
 }
 
 impl Poller {
-    pub fn new(cache: Cache, base: Url, canary: Option<Url>) -> Result<Self, reqwest::Error> {
+    pub fn new(
+        cache: Cache,
+        base: Url,
+        canary: Option<Url>,
+        alerts_mib: u32,
+        groups_mib: u32,
+    ) -> Result<Self, reqwest::Error> {
         let client = Client::builder()
             .timeout(FETCH_TIMEOUT)
             .redirect(Policy::none())
@@ -150,7 +266,19 @@ impl Poller {
                 .pop_if_empty()
                 .extend(["api", "v2"])
                 .extend(source.path().split('/'));
+            let budget = match source {
+                Source::Alerts | Source::Groups => {
+                    url.query_pairs_mut().append_pair("format", "ndjson");
+                    if source == Source::Groups {
+                        groups_mib as usize * MIB
+                    } else {
+                        alerts_mib as usize * MIB
+                    }
+                }
+                _ => MAX_BYTES,
+            };
             jobs.push(Job {
+                budget,
                 source,
                 url,
                 next: Instant::now(),
@@ -164,24 +292,35 @@ impl Poller {
         })
     }
 
-    async fn fetch(&self, job: &Job) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+    async fn fetch(&self, job: &Job) -> Result<Snapshot, FetchError> {
         let captured = Utc::now();
         let started = Instant::now();
         let mut response = self.client.get(job.url.clone()).send().await?;
         if !response.status().is_success() {
             return Err(format!("HTTP {}", response.status()).into());
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len() + chunk.len() > MAX_BYTES {
-                return Err("snapshot exceeds 2 MiB".into());
+        let data = if matches!(job.source, Source::Alerts | Source::Groups)
+            && response
+                .headers()
+                .get("content-type")
+                .is_some_and(|v| v == "application/x-ndjson")
+        {
+            read_rows(response, job.source, job.budget).await?
+        } else {
+            // Older upstream versions can still return small unpaged arrays.
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if bytes.len() + chunk.len() > MAX_BYTES {
+                    return Err("snapshot exceeds 2 MiB".into());
+                }
+                bytes.extend_from_slice(&chunk);
             }
-            bytes.extend_from_slice(&chunk);
-        }
-        let data: Value = serde_json::from_slice(&bytes)?;
-        if !job.source.valid(&data) {
-            return Err("unexpected snapshot shape".into());
-        }
+            let data: Value = serde_json::from_slice(&bytes)?;
+            if !job.source.valid(&data) {
+                return Err("unexpected snapshot shape".into());
+            }
+            Data::Json(data)
+        };
         Ok(Snapshot {
             data: Arc::new(data),
             captured,

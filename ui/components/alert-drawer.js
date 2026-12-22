@@ -109,7 +109,7 @@ function Routing({ routes, onLabel }) {
 // cause. The list keeps its own filters and refresh cycle.
 function MatchingRoutes({ fingerprint, matches, scoped, onLabel }) {
   const [all, setAll] = useState(false);
-  const { data, error, loading } = useApiResource(all ? "alerts/groups?silenced=true&inhibited=true&muted=true" : null);
+  const { data, error, loading } = useApiResource(all ? "alerts/groups?silenced=true&inhibited=true&muted=true&fingerprint=" + encodeURIComponent(fingerprint) : null);
   const routes = useMemo(() => {
     if (!all) return matches;
     const pairs = [];
@@ -134,7 +134,7 @@ function MatchingRoutes({ fingerprint, matches, scoped, onLabel }) {
   `;
 }
 
-export function AlertDrawer({ fingerprint, alerts, onInspect, onLabel, loading, stale, updatedAt, scoped }) {
+export function AlertDrawer({ fingerprint, alerts, offset, total, onInspect, onLabel, loading, stale, updatedAt, scoped }) {
   const dialog = useRef(null);
   const body = useRef(null);
   const [routing, setRouting] = useState(false);
@@ -164,7 +164,7 @@ export function AlertDrawer({ fingerprint, alerts, onInspect, onLabel, loading, 
       <div class="drawer-toolbar">
         <span><${Icon} name="bell" size=${16} />Alert details</span>
         ${row && html`
-          <span class="position">${index + 1} of ${alerts.length}</span>
+          <span class="position">${offset + index + 1} of ${total}</span>
           <button type="button" aria-label="Previous alert" disabled=${index === 0} onClick=${() => onInspect(alerts[index - 1].key)}>
             <${Icon} name="left" />
           </button>

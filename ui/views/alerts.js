@@ -1,6 +1,6 @@
-import { html, useLayoutEffect, useMemo, useState } from "../vendor/htm-preact.js";
+import { html, useLayoutEffect, useState } from "../vendor/htm-preact.js";
 import { useAccess } from "../access.js";
-import { alertsPath, visibleGroups, useApiResource } from "../api.js";
+import { alertParams, useApiResource } from "../api.js";
 import { joinConditions, labelCondition, selectorForLabels } from "../selector.js";
 import { age, AlertState, Labels, Suppression } from "../components/alert-details.js";
 import { AlertDrawer } from "../components/alert-drawer.js";
@@ -8,7 +8,7 @@ import { newSilenceAddress } from "../routes.js";
 import { Icon, TeamMark, PageHeading, Empty, Search, Metrics, SyntheticToggle } from "../components/controls.js";
 import { NodePicker } from "../components/node-picker.js";
 import { TeamSelect } from "../components/team-select.js";
-import { alertRows } from "../alert-rows.js";
+import { asRow } from "../alert-rows.js";
 import { LocalTime } from "../time.js";
 
 function Alert({ alert, team, onLabel, onInspect }) {
@@ -53,15 +53,48 @@ function Route({ group }) {
   </div>`;
 }
 
-function Row({ row, open, onToggle, onLabel, onInspect, updatedAt }) {
+function Pager({ offset, total, size, onChange }) {
+  if (!offset && total <= size) return null;
+  return html`<div class="more-results">
+    <button class="button button-small" type="button" disabled=${!offset}
+      onClick=${() => onChange(Math.max(0, offset - size))}>Previous</button>
+    ${Math.min(offset + 1, total)}–${Math.min(offset + size, total)} of ${total}
+    <button class="button button-small" type="button" disabled=${offset + size >= total}
+      onClick=${() => onChange(offset + size)}>Next</button>
+  </div>`;
+}
+
+function Members({ base, group, team, onLabel, onInspect }) {
+  const [offset, setOffset] = useState(0);
+  const query = new URLSearchParams(base);
+  query.set("groupKey", group.groupKey);
+  query.set("limit", 1);
+  query.set("memberLimit", 50);
+  query.set("memberOffset", offset);
+  const path = "alerts/groups?" + query;
+  const { data, loadedPath, error } = useApiResource(path);
+  const item = loadedPath === path && data?.items?.[0];
+  return html`
+    ${error && html`<p role="alert" class="error">${error.message}</p>`}
+    ${!error && loadedPath !== path && html`<p role="status">Loading group members…</p>`}
+    <ul class="group-alerts" aria-label="Alerts">
+      ${item && item.alerts.map(alert => html`<${Alert} key=${alert.fingerprint}
+        alert=${alert} team=${team} onLabel=${onLabel} onInspect=${onInspect} />`)}
+    </ul>
+    <${Pager} offset=${offset} total=${item?.alertCount ?? group.alertCount} size=${50} onChange=${setOffset} />
+  `;
+}
+
+function Row({ base, row, open, onToggle, onLabel, onInspect, updatedAt }) {
   const { canSilence } = useAccess();
   const { title, group, routes, oldest, levels } = row;
-  const first = routes[0].alert;
+  const first = routes[0]?.alert;
+  const count = group?.alertCount ?? routes.length;
   const unit = group ? "alert" : "route";
   const severity = [...levels];
   const owners = group ? [group.team ?? "shared"] : [...new Set(routes.map(pair => pair.group.team ?? "shared"))];
   const team = owners[0];
-  const suppressed = routes.filter(pair => pair.alert.status.state === "suppressed").length;
+  const suppressed = group?.suppressedCount ?? routes.filter(pair => pair.alert.status.state === "suppressed").length;
   const subtitle = group
     ? Object.entries(group.labels).filter(([, value]) => value !== title).map(([k,v]) => k + "=" + v).join(" · ")
     : first.labels.instance || first.annotations.summary || first.fingerprint;
@@ -85,8 +118,8 @@ function Row({ row, open, onToggle, onLabel, onInspect, updatedAt }) {
           <${TeamMark} team=${team} />${team === "shared" ? "General fallback" : team}
           ${owners.length > 1 && html`<small>+${owners.length - 1}</small>`}
         </span>
-        <span class="node">${routes[0].group.node}${!group && routes.length > 1 && " +" + (routes.length - 1)}</span>
-        <span class="quantity">${routes.length}<span> ${unit}${routes.length !== 1 && "s"}</span></span>
+        <span class="node">${(group ?? routes[0].group).node}${!group && routes.length > 1 && " +" + (routes.length - 1)}</span>
+        <span class="quantity">${count}<span> ${unit}${count !== 1 && "s"}</span></span>
         <span class="age">${elapsed >= 0 ? age(elapsed) : "—"}</span>
       </button>
       ${group && open && html`<div class="expanded">
@@ -95,10 +128,7 @@ function Row({ row, open, onToggle, onLabel, onInspect, updatedAt }) {
           ${canSilence(team) && html`<a class="button button-small" href=${newSilenceAddress({ team, selector: selectorForLabels(group.labels) })}>Silence group</a>`}
           <${Labels} labels=${group.labels} onLabel=${onLabel} />
         </div>
-        <ul class="group-alerts" aria-label="Alerts">
-          ${routes.map(({ alert }) => html`<${Alert} key=${alert.fingerprint}
-            alert=${alert} team=${team} onLabel=${onLabel} onInspect=${onInspect} />`)}
-        </ul>
+        <${Members} base=${base} group=${group} team=${team} onLabel=${onLabel} onInspect=${onInspect} />
       </div>`}
     </li>
   `;
@@ -109,18 +139,28 @@ export function Alerts({ onApply, onInspect, fingerprint, groupKey, receiverKey,
   const { filter, team, node, silenced, inhibited } = options;
   const [draftFilter, setDraftFilter] = useState(filter);
   const [opened, setOpened] = useState(() => new Set(groupKey ? [groupKey] : []));
-  const path = alertsPath(options);
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState("");
+  const [offset, setOffset] = useState(0);
+  const base = alertParams(options);
+  if (search.trim()) base.set("search", search.trim());
+  if (sort) base.set("sort", sort);
+  if (groupKey) base.set("groupKey", groupKey);
+  if (receiverKey) base.set("receiverKey", receiverKey);
+  const list = "alerts/groups?" + base + "&individual=" + options.individual;
+  useLayoutEffect(() => setOffset(0), [list]);
+  const path = list + "&limit=100&offset=" + offset;
   const { data, error, loading, updatedAt, loadedPath, reload } = useApiResource(path);
-  // Keep previous results for a CEL error only within the selected node.
-  const loadedNode = new URLSearchParams(loadedPath?.split("?")[1]).get("node") ?? "";
-  const groups = useMemo(() => {
-    if (loadedNode !== node) return null;
-    let scoped = data;
-    if (groupKey) scoped = scoped?.filter(group => group.groupKey === groupKey);
-    if (receiverKey) scoped = scoped?.filter(group => Object.hasOwn(group.receivers, receiverKey));
-    return visibleGroups(scoped, options);
-  }, [loadedNode, node, data, groupKey, receiverKey, silenced, inhibited, options.synthetic]);
   const stale = error || loadedPath !== path;
+  const filterError = error?.status === 400 && error.message.startsWith("filter:");
+  const loadedNode = new URLSearchParams(loadedPath?.split("?")[1]).get("node") ?? "";
+  const groups = loadedPath === path || (filterError && loadedNode === node) ? data : null;
+  const results = groups?.stats ?? {};
+  const rows = (groups?.items ?? []).map(asRow);
+  const focusPath = fingerprint ? "alerts/groups?" + base + "&individual=true&limit=3&focus=" + encodeURIComponent(fingerprint) : null;
+  const detail = useApiResource(focusPath);
+  const focus = detail.loadedPath === focusPath ? detail.data : null;
+  const alerts = (focus?.items ?? []).map(asRow);
   const filterCount = [filter, silenced, inhibited].filter(Boolean).length;
   const [filtersOpen, setFiltersOpen] = useState(false);
 
@@ -146,36 +186,9 @@ export function Alerts({ onApply, onInspect, fingerprint, groupKey, receiverKey,
     });
   }
 
-  const filterError = error?.status === 400 && error.message.startsWith("filter:");
   useLayoutEffect(() => {
     if (filterError) setFiltersOpen(true);
   }, [filterError]);
-  const [search, setSearch] = useState("");
-  const [sort, setSort] = useState("");
-  const [limit, setLimit] = useState(100);
-  useLayoutEffect(() => setLimit(100), [search, path, options.individual, options.synthetic, sort]);
-  const results = useMemo(() => alertRows(groups ?? [], search), [groups, search]);
-  const rows = options.individual ? results.individual : results.grouped;
-  const sorted = useMemo(() => {
-    if (!sort) return rows;
-    const compare = {
-      age: (a, b) => a.oldest - b.oldest,
-      name: (a, b) => a.title.localeCompare(b.title),
-      count: (a, b) => b.routes.length - a.routes.length,
-    };
-    const field = sort.replace("-", "");
-    return [...rows].sort((a, b) => sort.startsWith("-") ? compare[field](b,a) : compare[field](a,b));
-  }, [rows, sort]);
-
-  const alerts = useMemo(() => {
-    if (!fingerprint || options.individual) return sorted;
-    const byId = new Map(results.individual.map(row => [row.key, row]));
-    const ids = new Set();
-    for (const row of sorted) {
-      for (const { alert } of row.routes) ids.add(alert.fingerprint);
-    }
-    return Array.from(ids, id => byId.get(id));
-  }, [Boolean(fingerprint), options.individual, sorted, results]);
 
   function column(field, label) {
     const selected = sort === field || sort === "-" + field;
@@ -187,8 +200,8 @@ export function Alerts({ onApply, onInspect, fingerprint, groupKey, receiverKey,
   }
 
   const metrics = [
-    ["Alert groups", results.grouped.length, "layers"],
-    ["Unique alerts", results.individual.length, "bell"],
+    ["Alert groups", results.groups, "layers"],
+    ["Unique alerts", results.firing, "bell"],
     ["Critical alerts", results.critical, "critical"],
     ["Routing nodes", results.nodes, "route"],
   ];
@@ -281,21 +294,17 @@ export function Alerts({ onApply, onInspect, fingerprint, groupKey, receiverKey,
           ${column("age", "Age")}
         </div>
         <ul class="groups" aria-label=${options.individual ? "Individual alerts" : "Alert groups"}>
-          ${sorted.slice(0, limit).map(row => html`
-            <${Row} key=${row.key} row=${row} updatedAt=${updatedAt} open=${opened.has(row.key)}
+          ${rows.map(row => html`
+            <${Row} base=${base} key=${row.key} row=${row} updatedAt=${updatedAt} open=${opened.has(row.key)}
               onToggle=${() => toggleGroup(row.key)} onLabel=${addLabel} onInspect=${onInspect} />
           `)}
         </ul>
-        ${sorted.length > limit && html`<div class="more-results">
-          Showing ${limit} of ${sorted.length}
-          <button class="button button-small" type="button" onClick=${() => setLimit(limit + 100)}>
-            Show ${Math.min(100, sorted.length - limit)} more
-          </button>
-        </div>`}
       `}
+      ${groups && html`<${Pager} offset=${offset} total=${groups.total} size=${100} onChange=${setOffset} />`}
     </section>
     ${fingerprint && html`<${AlertDrawer} fingerprint=${fingerprint} alerts=${alerts}
-      onInspect=${onInspect} onLabel=${addLabel} loading=${loading} stale=${stale} updatedAt=${updatedAt}
+      offset=${focus?.offset ?? 0} total=${focus?.total ?? 0}
+      onInspect=${onInspect} onLabel=${addLabel} loading=${detail.loading} stale=${stale || detail.error} updatedAt=${detail.updatedAt}
       scoped=${Boolean(team || node || groupKey || receiverKey || filter || search.trim() || !silenced || !inhibited)} />`}
   `;
 }

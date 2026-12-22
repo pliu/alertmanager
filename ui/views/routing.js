@@ -1,5 +1,5 @@
-import { html, useLayoutEffect, useMemo, useRef, useState } from "../vendor/htm-preact.js";
-import { useApiResource, visibleGroups } from "../api.js";
+import { html, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
+import { useApiResource } from "../api.js";
 import { useTeamConfiguration } from "../configuration.js";
 import { groupAddress, routingAddress } from "../routes.js";
 import { Icon, PageHeading, RouteFields, SyntheticToggle, TeamMark } from "../components/controls.js";
@@ -23,7 +23,7 @@ function RouteTree({ config, selected, groups, link }) {
   function branches(team, routes) {
     return html`<ul>${routes.map(route => {
       const id = team + "/" + route.name;
-      const count = groups ? groups.get(id)?.length ?? 0 : "—";
+      const count = groups ? groups[id] ?? 0 : "—";
       return html`<li key=${id}>
         <a href=${link(id)} aria-current=${id === selected ? "true" : null}>
           ${route.name}<span class="count">${count}</span>
@@ -40,23 +40,32 @@ function RouteTree({ config, selected, groups, link }) {
   </nav>`;
 }
 
-function CurrentGroups({ groups, synthetic, toggle }) {
-  const [limit, setLimit] = useState(50);
+function CurrentGroups({ node, synthetic, toggle, updatedAt }) {
+  const [offset, setOffset] = useState(0);
+  const path = "alerts/groups?" + new URLSearchParams({ node, synthetic, limit: 50, offset });
+  const { data, error, reload } = useRoutingResource(path);
+  const lastUpdate = useRef(updatedAt);
+  useLayoutEffect(() => {
+    if (lastUpdate.current && lastUpdate.current !== updatedAt) reload();
+    lastUpdate.current = updatedAt;
+  }, [updatedAt]);
+  const groups = data?.items;
   return html`<section class="panel route-groups">
     <div class="panel-heading">
-      <h2>Current groups ${groups && html`<span class="count">${groups.length}</span>`}</h2>
+      <h2>Current groups ${groups && html`<span class="count">${data.total}</span>`}</h2>
       <${SyntheticToggle} enabled=${synthetic} onToggle=${toggle} />
     </div>
-    ${!groups ? html`<p>Group counts unavailable.</p>` : !groups.length
+    ${!groups ? html`<p>${error ? "Group counts unavailable." : "Loading groups…"}</p>` : !groups.length
       ? html`<p>No visible groups match this node directly.</p>`
-      : groups.slice(0, limit).map(group => html`<a key=${group.groupKey}
+      : groups.map(group => html`<a key=${group.groupKey}
           class="group-link" href=${groupAddress(group, synthetic)}>
           <${Icon} name="layers" size=${17} />
           <${RouteFields} values=${group.labels} empty="All alerts" />
-          <span>${group.alerts.length} ${group.alerts.length === 1 ? "alert" : "alerts"}</span>
+          <span>${group.alertCount} ${group.alertCount === 1 ? "alert" : "alerts"}</span>
           <${Icon} name="right" size=${16} />
         </a>`)}
-    ${groups?.length > limit && html`<button class="text-button" onClick=${() => setLimit(limit + 50)}>Show more</button>`}
+    ${offset > 0 && html`<button class="text-button" onClick=${() => setOffset(offset - 50)}>Previous groups</button>`}
+    ${data?.nextOffset != null && html`<button class="text-button" onClick=${() => setOffset(data.nextOffset)}>Next groups</button>`}
   </section>`;
 }
 
@@ -101,21 +110,10 @@ function useRoutingResource(path) {
 export function Routing({ team, node, synthetic, fingerprint }) {
   const scope = new URLSearchParams(team ? { team } : {});
   const status = useRoutingResource(team ? "status?" + scope : "status");
-  const groups = useRoutingResource("alerts/groups?silenced=true&inhibited=true&muted=true" + (team ? "&" + scope : ""));
+  const groups = useRoutingResource("alerts/groups?limit=1&overview=true&synthetic=" + synthetic + (team ? "&" + scope : ""));
   const { data: config, error } = useTeamConfiguration(status.data?.config.original);
   const [testing, setTesting] = useState(Boolean(fingerprint));
-  const visible = useMemo(() => visibleGroups(groups.data, { silenced: true, inhibited: true, synthetic }),
-    [groups.data, synthetic]);
-  const byNode = useMemo(() => {
-    if (!visible) return null;
-    const index = new Map();
-    for (const group of visible) {
-      const key = (group.team ?? "shared") + "/" + group.node;
-      if (!index.has(key)) index.set(key, []);
-      index.get(key).push(group);
-    }
-    return index;
-  }, [visible]);
+  const byNode = groups.data ? groups.data.stats.nodeGroups ?? {} : null;
 
   const first = config?.keys().next().value;
   const selected = node || (first && first + "/" + config.get(first).nodes[0]?.name);
@@ -133,8 +131,7 @@ export function Routing({ team, node, synthetic, fingerprint }) {
         </button>
       </div>
     </${PageHeading}>
-    ${testing && html`<${RouteTester} fingerprint=${fingerprint} groups=${visible}
-      loading=${groups.loading} team=${team} synthetic=${synthetic} />`}
+    ${testing && html`<${RouteTester} fingerprint=${fingerprint} team=${team} synthetic=${synthetic} />`}
     ${status.error && html`<p class="error" role="alert">${status.error.message} ${status.data && "Showing the last known configuration."}</p>`}
     ${groups.error && html`<p class="error" role="alert">Could not refresh groups. ${groups.data && "Showing the last known counts."}</p>`}
     ${error && html`<p class="error" role="alert">Could not read the effective routing configuration.</p>`}
@@ -149,7 +146,7 @@ export function Routing({ team, node, synthetic, fingerprint }) {
       ${!route ? html`<p class="panel loading" role="status">This node is unavailable. Select a node in the tree.</p>` : html`
         <div>
           <${NodeDetails} team=${owner} route=${route} />
-          <${CurrentGroups} key=${selected} groups=${byNode && (byNode.get(selected) ?? [])}
+          <${CurrentGroups} key=${selected} node=${selected} updatedAt=${groups.updatedAt}
             synthetic=${synthetic} toggle=${() => { location.hash = routingAddress({ team, node, synthetic: !synthetic }); }} />
         </div>
       `}

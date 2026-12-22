@@ -4,14 +4,14 @@ import { teamConfiguration } from "../../ui/configuration.js";
 import { teamOverview } from "../../ui/team-overview.js";
 
 const ids = ["payments", "platform", "idle"];
-const alert = { fingerprint: "a", labels: { severity: "Critical" } };
-const canary = { fingerprint: "b", labels: { synthetic: "true", severity: "critical" } };
-const groups = [
-  { team: "payments", node: "checkout", alerts: [alert, canary] },
-  { team: "payments", node: "urgent", alerts: [alert] },
-  { team: "platform", node: "api", alerts: [{ ...alert, status: { state: "suppressed" } }] },
-  { node: "fallback", alerts: [{ fingerprint: "c", labels: {} }] },
-];
+const stats = {
+  firing: 2, critical: 1,
+  teams: {
+    payments: { firing: 1, critical: 1, nodes: { checkout: 1, urgent: 1 } },
+    platform: { firing: 1, critical: 1, nodes: { api: 1 } },
+    shared: { firing: 1, critical: 0, nodes: { fallback: 1 } },
+  },
+};
 const silences = [
   { team: "payments", status: { state: "pending" } },
   { team: "platform", status: { state: "active" } },
@@ -20,7 +20,7 @@ const silences = [
 ];
 
 test("team counts deduplicate across nodes and global totals deduplicate across teams", () => {
-  const totals = teamOverview(ids, groups, silences, false);
+  const totals = teamOverview(ids, stats, silences);
   assert.deepEqual([totals.firing, totals.critical, totals.silences], [2, 1, 2]);
   assert.deepEqual(totals.rows.map(r => [r.id, r.firing, r.critical, r.silences]), [
     ["payments", 1, 1, 0],
@@ -29,17 +29,17 @@ test("team counts deduplicate across nodes and global totals deduplicate across 
     ["shared", 1, 0, 1],
   ]);
   assert.deepEqual([...totals.rows[0].nodes], [["checkout", 1], ["urgent", 1]]);
-  const synthetic = teamOverview(ids, groups, silences, true);
+  const synthetic = teamOverview(ids, { firing: 3, critical: 2, teams: { payments: { nodes: { checkout: 2 } } } }, silences);
   assert.deepEqual([synthetic.firing, synthetic.critical, synthetic.rows[0].nodes.get("checkout")], [3, 2, 2]);
 });
 
 test("missing collections remain unknown while other counts are available", () => {
-  const partial = teamOverview(ids, null, silences, false);
+  const partial = teamOverview(ids, null, silences);
   assert.equal(partial.firing, null);
   assert.equal(partial.rows[0].critical, null);
   assert.equal(partial.rows[1].silences, 1);
-  assert.equal(teamOverview(ids, [], null, false).rows[0].silences, null);
-  assert.deepEqual(teamOverview([], [], [], false).rows.map(row => row.id), ["shared"]);
+  assert.equal(teamOverview(ids, stats, null).rows[0].silences, null);
+  assert.deepEqual(teamOverview([], {}, []).rows.map(row => row.id), ["shared"]);
 });
 
 test("effective configuration exposes owner groups and idle destinations, excluding team roots", async () => {

@@ -1,3 +1,4 @@
+mod pages;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -170,6 +171,7 @@ pub(super) async fn list(
     let query = AlertQuery::parse(query, false, filters).await?;
     let (snapshot, evaluation) = app.alert_snapshot().await;
     let mut result = Vec::new();
+    let mut total = 0;
     for (i, alert) in snapshot.items.iter().enumerate() {
         if i > 0 && i % 64 == 0 {
             tokio::task::yield_now().await;
@@ -185,12 +187,25 @@ pub(super) async fn list(
             })
             .map(|team| team.scope)
             .peekable();
-        if teams.peek().is_some()
-            && let Some(common) = Common::evaluate(alert, matches, &evaluation, &query)
-            && let Some(view) = common.view(&query, teams, &[])
-        {
-            result.push(view);
+        if teams.peek().is_some() && query.matches_labels(&alert.labels) {
+            let causes = evaluation.alert(&alert.labels).causes(teams);
+            let status = AlertStatus::new(causes, &[]);
+            if status.included(&query) {
+                if query.page.contains(total) {
+                    result.push(AlertView {
+                        fields: SharedFields::new(alert, matches, &query),
+                        status,
+                    });
+                }
+                total += 1;
+            }
         }
+    }
+    if query.page.ndjson {
+        return Ok(ndjson(result));
+    }
+    if query.page.limit.is_some() {
+        return Ok(pages::response(result, total, query.page.offset, None));
     }
     Ok(json_array(result))
 }
@@ -204,9 +219,24 @@ pub(super) async fn groups(
     let (snapshot, evaluation) = app.group_snapshot(|route| query.matches_route(route)).await;
     let mut groups = snapshot.items;
     let now = evaluation.now();
-    groups.retain(|group| query.matches_receivers(group.route.receivers.keys()));
+    groups.retain(|group| {
+        query.matches_receivers(group.route.receivers.keys())
+            && query
+                .page
+                .group_key
+                .as_ref()
+                .is_none_or(|key| *key == group.key)
+            && query
+                .page
+                .receiver_key
+                .as_ref()
+                .is_none_or(|key| group.route.receivers.contains_key(key))
+    });
     groups.sort_unstable_by(|a, b| (&a.labels, &a.key).cmp(&(&b.labels, &b.key)));
     let mut result = Vec::new();
+    if query.page.limit.is_some() || query.page.ndjson {
+        return Ok(pages::groups(&query, &groups, &snapshot.matches_by_alert, &evaluation).await);
+    }
     // Label filters and inhibition are global. Silences depend on the owner.
     let mut common = HashMap::new();
     let mut scanned = 0usize;
@@ -267,8 +297,14 @@ impl AlertStatus {
 
     fn included(&self, query: &AlertQuery) -> bool {
         (query.active || self.state != AlertState::Active)
-            && (query.silenced || self.silenced_by.is_empty())
-            && (query.inhibited || self.inhibited_by.is_empty())
+            && if query.page.either {
+                (self.silenced_by.is_empty() && self.inhibited_by.is_empty())
+                    || (query.silenced && !self.silenced_by.is_empty())
+                    || (query.inhibited && !self.inhibited_by.is_empty())
+            } else {
+                (query.silenced || self.silenced_by.is_empty())
+                    && (query.inhibited || self.inhibited_by.is_empty())
+            }
     }
 }
 
@@ -280,6 +316,25 @@ struct SharedFields {
     alert: Arc<Alert>,
     fingerprint: String,
     receivers: Vec<Receiver>,
+}
+
+impl SharedFields {
+    fn new(alert: &Arc<Alert>, matches: &Matches, query: &AlertQuery) -> Arc<Self> {
+        Arc::new(SharedFields {
+            alert: Arc::clone(alert),
+            fingerprint: alert.labels.fingerprint().to_string(),
+            receivers: {
+                let mut seen = HashSet::new();
+                matches
+                    .teams()
+                    .filter(|team| query.team.matches(team.scope.team_id()))
+                    .flat_map(|team| team.receiver_keys())
+                    .filter(|name| seen.insert(name.as_str()))
+                    .map(|name| Receiver { name: name.clone() })
+                    .collect()
+            },
+        })
+    }
 }
 
 struct Common<'a> {
@@ -296,20 +351,7 @@ impl<'a> Common<'a> {
     ) -> Option<Self> {
         query.matches_labels(&alert.labels).then(|| Self {
             suppression: evaluation.alert(&alert.labels),
-            fields: Arc::new(SharedFields {
-                alert: Arc::clone(alert),
-                fingerprint: alert.labels.fingerprint().to_string(),
-                receivers: {
-                    let mut seen = HashSet::new();
-                    matches
-                        .teams()
-                        .filter(|team| query.team.matches(team.scope.team_id()))
-                        .flat_map(|team| team.receiver_keys())
-                        .filter(|name| seen.insert(name.as_str()))
-                        .map(|name| Receiver { name: name.clone() })
-                        .collect()
-                },
-            }),
+            fields: SharedFields::new(alert, matches, query),
         })
     }
 
@@ -331,34 +373,55 @@ impl<'a> Common<'a> {
 // The transport pulls chunks on demand. A slow or disconnected reader does
 // not occupy a blocking worker or require a second, fully encoded snapshot.
 fn json_array<T: serde::Serialize + Send + 'static>(rows: Vec<T>) -> Response {
+    stream_rows(rows, false)
+}
+
+fn ndjson<T: serde::Serialize + Send + 'static>(rows: Vec<T>) -> Response {
+    let total = rows.len();
+    let mut response = stream_rows(rows, true);
+    response.headers_mut().insert("x-total-count", total.into());
+    response
+}
+
+fn stream_rows<T: serde::Serialize + Send + 'static>(rows: Vec<T>, lines: bool) -> Response {
     let stream = futures_util::stream::try_unfold(
         (rows.into_iter().peekable(), true),
-        |(mut rows, mut first)| async move {
+        move |(mut rows, mut first)| async move {
             if !first && rows.peek().is_none() {
                 return Ok::<_, serde_json::Error>(None);
             }
             let mut buf = Vec::new();
-            if first {
+            if first && !lines {
                 buf.push(b'[');
             }
             for row in rows.by_ref() {
-                if !first {
+                if !first && !lines {
                     buf.push(b',');
                 }
                 first = false;
                 serde_json::to_writer(&mut buf, &row)?;
+                if lines {
+                    buf.push(b'\n');
+                }
                 if buf.len() >= 64 * 1024 {
                     break;
                 }
             }
-            if rows.peek().is_none() {
+            if !lines && rows.peek().is_none() {
                 buf.push(b']');
             }
             Ok(Some((buf, (rows, false))))
         },
     );
     (
-        [(header::CONTENT_TYPE, "application/json")],
+        [(
+            header::CONTENT_TYPE,
+            if lines {
+                "application/x-ndjson"
+            } else {
+                "application/json"
+            },
+        )],
         Body::from_stream(stream),
     )
         .into_response()
