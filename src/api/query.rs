@@ -165,6 +165,10 @@ impl AlertQuery {
                 "invalid pagination parameters, use limit=1..1000 for pages",
             ));
         }
+        // Focus chooses the first window. An explicit continuation wins.
+        if seen.contains("offset") {
+            params.page.focus = None;
+        }
         if let Some(pattern) = receiver.filter(|p| !p.is_empty()) {
             let source = pattern.into_owned();
             params.receiver = Some(offload(move || compile_receiver(&source)).await?);

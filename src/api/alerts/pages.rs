@@ -345,7 +345,13 @@ fn individuals(
     let offset = if let Some(id) = &page.focus {
         rows.iter()
             .position(|(a, _)| a.labels.fingerprint().to_string() == *id)
-            .map_or(rows.len(), |i| i.saturating_sub(1))
+            .map_or(rows.len(), |i| {
+                if page.limit == Some(1) {
+                    i
+                } else {
+                    i.saturating_sub(1)
+                }
+            })
     } else {
         page.offset
     };

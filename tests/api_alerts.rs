@@ -1294,3 +1294,38 @@ async fn group_summary_preserves_absent_dimensions_for_silence_drafts() {
         assert_eq!(preview[0]["labels"], absent["labels"]);
     }
 }
+
+#[tokio::test]
+async fn focused_pages_include_the_target_and_honor_explicit_continuations() {
+    let (_, router) = setup(BASIC);
+    empty_ok(post(&router, r#"[{"labels":{"alertname":"A"}},{"labels":{"alertname":"B"}},{"labels":{"alertname":"C"}}]"#).await).await;
+    let all = get(
+        &router,
+        GROUPS,
+        &[("individual", "true"), ("limit", "3")],
+        StatusCode::OK,
+    )
+    .await;
+    for i in 0..3 {
+        let focus = all["items"][i]["key"].as_str().unwrap();
+        let mut params = vec![("individual", "true"), ("limit", "1"), ("focus", focus)];
+        let page = get(&router, GROUPS, &params, StatusCode::OK).await;
+        assert_eq!(page["items"][0]["key"], focus);
+        if i < 2 {
+            let offset = page["nextOffset"].to_string();
+            params.push(("offset", &offset));
+            let next = get(&router, GROUPS, &params, StatusCode::OK).await;
+            assert_eq!(next["items"][0], all["items"][i + 1]);
+        } else {
+            assert!(page["nextOffset"].is_null());
+        }
+    }
+    let missing = get(
+        &router,
+        GROUPS,
+        &[("individual", "true"), ("limit", "1"), ("focus", "unknown")],
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(missing["items"], json!([]));
+}
