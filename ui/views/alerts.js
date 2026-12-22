@@ -218,7 +218,7 @@ export function Alerts({ onApply, onInspect, fingerprint, groupKey, receiverKey,
       <div class="filter-bar">
         <${Search} value=${search} onChange=${setSearch} placeholder="Search alerts, labels, or routes" />
         <${TeamSelect} />
-        <${NodePicker} team=${team} node=${node} onChange=${node => onApply({ ...options, node, groupKey: "" })} />
+        <${NodePicker} allowAll team=${team} node=${node} onChange=${node => onApply({ ...options, node, groupKey: "" })} />
         <button type="button" class="button filters-toggle" aria-expanded=${filtersOpen}
           aria-controls="alert-filters" onClick=${() => setFiltersOpen(!filtersOpen)}>
           <${Icon} name="filter" size=${16} />Filters ${filterCount > 0 && html`<span class="count">${filterCount}</span>`}

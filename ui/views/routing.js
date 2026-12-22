@@ -142,7 +142,7 @@ export function Routing({ team, node, synthetic, fingerprint }) {
     ${config && html`<div class="routing-layout">
       <section class="panel route-browser">
         <div class="panel-heading"><h2>Route tree</h2><small>Groups</small></div>
-        <${NodePicker} key=${team} team=${team} node=${selected} placeholder="First node"
+        <${NodePicker} key=${team} team=${team} node=${selected}
           onChange=${next => { location.hash = link(next); }} />
         <${RouteTree} config=${config} selected=${selected} groups=${byNode} link=${link} />
       </section>

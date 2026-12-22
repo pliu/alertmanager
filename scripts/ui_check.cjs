@@ -530,7 +530,11 @@ async function checkRouting(page, drawer, screenshot, fingerprint) {
   await page.getByRole("combobox", { name: "Team" }).selectOption("payments");
   await tree.getByRole("link", { name: "archive 0" }).waitFor();
   assert.equal(await tree.locator("a").count(), 3);
-  await page.getByLabel("Routing node").selectOption("payments/east");
+  const nodePicker = page.getByLabel("Routing node");
+  await nodePicker.locator('option[value="payments/east"]').waitFor({ state: "attached" });
+  assert.equal(await nodePicker.locator("option").count(), 3);
+  assert.equal(await nodePicker.inputValue(), "payments/main");
+  await nodePicker.selectOption("payments/east");
   await details.getByText("#east", { exact: false }).waitFor();
   await page.reload();
   await details.getByText("All labels").waitFor();

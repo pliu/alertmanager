@@ -2,7 +2,7 @@ import { html } from "../vendor/htm-preact.js";
 import { useApiResource } from "../api.js";
 import { Icon } from "./controls.js";
 
-export function NodePicker({ team, node, onChange, placeholder = "All nodes" }) {
+export function NodePicker({ team, node, onChange, allowAll = false }) {
   const path = team ? `routes?${new URLSearchParams({ team })}` : "routes";
   const { data: nodes, error } = useApiResource(path);
   return html`
@@ -10,7 +10,7 @@ export function NodePicker({ team, node, onChange, placeholder = "All nodes" }) 
       <${Icon} name="route" size=${16} />
       <select id="node" aria-label="Routing node" value=${node}
         onChange=${event => onChange(event.currentTarget.value)}>
-        <option value="">${placeholder}</option>
+        ${allowAll && html`<option value="">All nodes</option>`}
         ${node && !nodes?.includes(node) && html`
           <option value=${node}>${node}${nodes ? " (unavailable)" : ""}</option>
         `}
