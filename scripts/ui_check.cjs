@@ -13,7 +13,11 @@ async function check(page, base, root) {
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(5000);
   const response = await page.request.post(base + "/api/v2/alerts", {
-    data: [{ labels: { alertname: "ApiDown", severity: "critical", service: "payments" } }],
+    data: [{
+      labels: { alertname: "ApiDown", severity: "critical", service: "payments" },
+      annotations: { summary: "The payments API is unavailable" },
+      generatorURL: "https://example.test/alerts",
+    }],
   });
   assert.equal(response.status(), 200);
   await page.goto(base);
@@ -47,14 +51,62 @@ async function check(page, base, root) {
   await groups.nth(1).waitFor({ state: "detached" });
   assert.equal(await groups.count(), 1);
   await group.click();
-  const routes = page.locator(".expanded .route");
+  const drawer = page.getByRole("dialog");
+  const routes = drawer.locator(".route-card");
+  const routing = drawer.getByRole("button", { name: "Routing" });
+  const close = drawer.getByRole("button", { name: "Close alert details" });
+  const screenshot = async name => {
+    if (process.env.SCREENSHOTS) {
+      await page.screenshot({ path: path.join(process.env.SCREENSHOTS, name + ".png") });
+    }
+  };
+  await drawer.getByText("The payments API is unavailable").waitFor();
+  assert.equal(await drawer.getByText("View source").getAttribute("href"), "https://example.test/alerts");
+  const link = page.url();
+  const fingerprint = new URLSearchParams(link.split("?")[1]).get("alert");
+  assert.ok(fingerprint);
+  await screenshot("overview");
+  // Keep the test independent of desktop clipboard permissions.
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: async text => { window.copied = text; } },
+    });
+  });
+  for (const [name, expected] of [["Copy link", link], ["Copy fingerprint", fingerprint]]) {
+    await drawer.getByRole("button", { name }).click();
+    assert.equal(await page.evaluate(() => window.copied), expected);
+  }
+  await drawer.getByRole("button", { name: "Copy selector" }).click();
+  assert.match(await page.evaluate(() => window.copied), /labels.alertname == "ApiDown"/);
+  await routing.click();
+  await routes.nth(1).waitFor();
   assert.equal(await routes.count(), 2);
   assert.match(await routes.first().innerText(), /payments \/ main.*shared\/local/s);
   assert.match(await routes.nth(1).innerText(), /platform \/ main.*shared\/local/s);
+  await page.keyboard.press("Escape");
+  await drawer.waitFor({ state: "hidden" });
+  assert.ok(await group.evaluate(el => el === document.activeElement));
+  await page.goForward();
+  await drawer.getByText(fingerprint).waitFor();
+  await page.reload();
+  await drawer.getByText(fingerprint).waitFor();
+  const groupsUrl = "**/api/v2/alerts/groups?**";
+  await page.route(groupsUrl, route => route.fulfill({ json: [] }));
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await drawer.getByText(/no longer visible/).waitFor();
+  await page.unroute(groupsUrl);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await drawer.getByText(fingerprint).waitFor();
+  await page.goBack();
+  await drawer.waitFor({ state: "hidden" });
   const search = page.getByRole("searchbox");
   await search.fill("platform/main");
-  await routes.nth(1).waitFor({ state: "detached" });
+  await group.click();
+  await routing.click();
+  assert.equal(await routes.count(), 1);
   assert.match(await routes.first().innerText(), /platform/);
+  await close.click();
+  assert.equal(await search.inputValue(), "platform/main");
   await search.fill("nothing-matches");
   await page.getByText("No matching alerts").waitFor();
   await page.getByRole("button", { name: "Clear filters" }).click();
@@ -169,6 +221,44 @@ async function check(page, base, root) {
   await page.goto(base + "/#/alerts");
   await owners.filter({ hasText: "platform" }).waitFor();
   assert.equal(await owners.count(), 1);
+  await picker.selectOption("platform");
+  await group.click();
+  const member = page.locator(".inspect-member").first();
+  await member.click();
+  await routing.click();
+  assert.equal(await routes.count(), 1);
+  await drawer.getByRole("button", { name: "Show all routes" }).click();
+  await routes.first().getByRole("link", { name: "Maintenance" }).waitFor();
+  assert.match(await routes.first().innerText(), /Silenced/);
+  assert.match(await routes.nth(1).innerText(), /Active/i);
+  await screenshot("routing");
+  await page.setViewportSize({ width: 320, height: 610 });
+  assert.equal(await drawer.evaluate(el => el.scrollWidth), 320);
+  await screenshot("routing-mobile");
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await page.route(access, route => route.fulfill({ json: { user: null, admin: false, writable: ["payments"] } }));
+  await refreshAccess();
+  await routes.nth(1).getByText("Create silence").waitFor({ state: "hidden" });
+  const create = routes.first().getByText("Create silence");
+  await create.waitFor();
+  const createQuery = new URLSearchParams((await create.getAttribute("href")).split("?")[1]);
+  assert.equal(createQuery.get("team"), "payments");
+  assert.equal(createQuery.get("selector"), prefill);
+  await page.unroute(access);
+  await close.click();
+  await drawer.waitFor({ state: "hidden" });
+  assert.equal(await picker.inputValue(), "platform");
+  assert.equal(await group.getAttribute("aria-expanded"), "true");
+  assert.ok(await member.evaluate(el => el === document.activeElement));
+  await member.click();
+  await routing.click();
+  await routes.first().getByText("View group").click();
+  await page.waitForURL(/group=/);
+  await member.waitFor();
+  assert.equal(await groups.count(), 1);
+  assert.equal(await group.getAttribute("aria-expanded"), "true");
+  await page.goto(base + "/#/alerts");
+  await group.waitFor();
   await page.locator(".filters-toggle").click();
   await page.getByLabel("Show silenced").check();
   const suppressed = groups.filter({ hasText: "1 suppressed" });
@@ -192,6 +282,21 @@ async function check(page, base, root) {
   await page.request.post(base + "/api/v2/alerts", {
     data: [{ labels: { alertname: "Unmatched", severity: "warning" } }],
   });
+  await page.goto(base + "/#/alerts");
+  await owners.filter({ hasText: "General fallback" }).waitFor();
+  await page.getByRole("button", { name: "Individual alerts" }).click();
+  await groups.nth(1).waitFor();
+  await group.click();
+  await drawer.getByText("1 of 2").waitFor();
+  const firstUrl = page.url();
+  await drawer.getByRole("button", { name: "Next alert" }).click();
+  await drawer.getByText("2 of 2").waitFor();
+  assert.notEqual(page.url(), firstUrl);
+  await drawer.getByRole("button", { name: "Previous alert" }).click();
+  await page.waitForURL(firstUrl);
+  await drawer.locator(".label").filter({ hasText: "severity=" }).click();
+  await drawer.waitFor({ state: "hidden" });
+  assert.match(await page.inputValue("#filter"), /labels.severity/);
   await page.goto(base + "/#/alerts");
   await owners.filter({ hasText: "General fallback" }).waitFor();
   await picker.selectOption("shared");
@@ -304,6 +409,10 @@ async function check(page, base, root) {
   await page.getByRole("link", { name: "View synthetic alerts" }).click();
   await canary.first().waitFor();
   assert.equal(await groups.count(), await canary.count());
+  await page.goto(base + "/#/alerts?view=individual&alert=0000000000000000");
+  await drawer.getByText(/no longer visible/).waitFor();
+  await close.click();
+  await page.waitForURL(base + "/#/alerts?view=individual");
   assert.deepEqual(errors, []);
 }
 

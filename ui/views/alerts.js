@@ -2,39 +2,24 @@ import { html, useLayoutEffect, useMemo, useState } from "../vendor/htm-preact.j
 import { useAccess } from "../access.js";
 import { alertsPath, visibleGroups, useApiResource } from "../api.js";
 import { joinConditions, labelCondition, selectorForLabels } from "../selector.js";
-import { newSilenceAddress, silenceAddress } from "../routes.js";
+import { age, AlertState, Labels, Suppression } from "../components/alert-details.js";
+import { AlertDrawer } from "../components/alert-drawer.js";
+import { newSilenceAddress } from "../routes.js";
 import { Icon, TeamMark, PageHeading, Empty, Search } from "../components/controls.js";
 import { TeamSelect } from "../components/team-select.js";
 import { alertRows } from "../alert-rows.js";
 import { LocalTime } from "../time.js";
 
-function Labels({ labels, onLabel }) {
-  return html`
-    <ul class="labels" aria-label="Labels">
-      ${Object.entries(labels).map(([name, value]) => html`
-        <li key=${name}>
-          <button type="button" class="label"
-            onClick=${() => onLabel(name, value)}><span class="label-key">${name}</span>=${value}</button>
-        </li>
-      `)}
-    </ul>
-  `;
-}
-
-function Alert({ alert, team, onLabel, route }) {
+function Alert({ alert, team, onLabel, onInspect }) {
   const { canSilence } = useAccess();
-  const { state, silencedBy, inhibitedBy, mutedBy } = alert.status;
   const source = alert.generatorURL;
-  const stateLabel = state === "suppressed"
-    ? [inhibitedBy.length && "Inhibited", silencedBy.length && "Silenced",
-      mutedBy.length && "Time muted"].filter(Boolean).join(" · ") || "Suppressed"
-    : state;
   return html`
     <li class="alert">
-      ${route && html`<${Route} group=${route} />`}
       <div class="alert-header">
-        <h4>${alert.labels.instance || alert.labels.alertname || alert.fingerprint}</h4>
-        <span class="state" data-state=${state}>${stateLabel}</span>
+        <h4><button class="inspect-member" type="button" aria-haspopup="dialog" onClick=${() => onInspect(alert.fingerprint)}>
+          ${alert.labels.instance || alert.labels.alertname || alert.fingerprint}<${Icon} name="right" size=${15} />
+        </button></h4>
+        <${AlertState} alert=${alert} />
         ${canSilence(team) && html`<a class="button button-small alert-action" href=${newSilenceAddress({ team, selector: selectorForLabels(alert.labels) })}>Silence alert</a>`}
       </div>
       <${Labels} labels=${alert.labels} onLabel=${onLabel} />
@@ -53,30 +38,10 @@ function Alert({ alert, team, onLabel, route }) {
             ? html`<a href=${source} rel="noopener noreferrer">${source}</a>`
             : source}</dd>
         `}
-        ${silencedBy.length > 0 && html`
-          <dt>Silenced by</dt>
-          <dd>${silencedBy.map((id, index) => html`
-            <span key=${id}>${index > 0 ? ", " : ""}<a href=${silenceAddress(id)}>${id}</a></span>
-          `)}</dd>
-        `}
-        ${inhibitedBy.length > 0 && html`
-          <dt>Inhibited by</dt><dd>${inhibitedBy.join(", ")}</dd>
-        `}
-        ${mutedBy.length > 0 && html`
-          <dt>Muted by time interval</dt><dd>${mutedBy.join(", ")}</dd>
-        `}
+        <${Suppression} alert=${alert} />
       </dl>
     </li>
   `;
-}
-
-function age(milliseconds) {
-  const minutes = Math.floor(milliseconds / 60_000);
-  if (minutes < 1) return "<1m";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ${minutes % 60}m`;
-  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
 function Route({ group }) {
@@ -87,7 +52,7 @@ function Route({ group }) {
   </div>`;
 }
 
-function Row({ row, open, onToggle, onLabel, updatedAt }) {
+function Row({ row, open, onToggle, onLabel, onInspect, updatedAt }) {
   const { canSilence } = useAccess();
   const { title, group, routes, oldest, levels } = row;
   const first = routes[0].alert;
@@ -102,7 +67,8 @@ function Row({ row, open, onToggle, onLabel, updatedAt }) {
   const elapsed = Date.parse(updatedAt) - oldest;
   return html`
     <li class="result">
-      <button type="button" class="result-grid group-toggle" aria-expanded=${open} onClick=${onToggle}>
+      <button type="button" class="result-grid group-toggle" aria-expanded=${group ? open : null}
+        aria-haspopup=${group ? null : "dialog"} onClick=${group ? onToggle : () => onInspect(first.fingerprint)}>
         <span class="row-name">
           <${Icon} name="right" size=${16} />
           <span><strong>${title}</strong>
@@ -122,15 +88,15 @@ function Row({ row, open, onToggle, onLabel, updatedAt }) {
         <span class="quantity">${routes.length}<span> ${unit}${routes.length !== 1 && "s"}</span></span>
         <span class="age">${elapsed >= 0 ? age(elapsed) : "—"}</span>
       </button>
-      ${open && html`<div class="expanded">
-        ${group && html`<div class="group-context">
+      ${group && open && html`<div class="expanded">
+        <div class="group-context">
           <${Route} group=${group} />
           ${canSilence(team) && html`<a class="button button-small" href=${newSilenceAddress({ team, selector: selectorForLabels(group.labels) })}>Silence group</a>`}
           <${Labels} labels=${group.labels} onLabel=${onLabel} />
-        </div>`}
-        <ul class="group-alerts" aria-label=${group ? "Alerts" : "Matching routes"}>
-          ${routes.map(pair => html`<${Alert} key=${group ? pair.alert.fingerprint : pair.group.groupKey}
-            alert=${pair.alert} team=${pair.group.team ?? "shared"} onLabel=${onLabel} route=${!group && pair.group} />`)}
+        </div>
+        <ul class="group-alerts" aria-label="Alerts">
+          ${routes.map(({ alert }) => html`<${Alert} key=${alert.fingerprint}
+            alert=${alert} team=${team} onLabel=${onLabel} onInspect=${onInspect} />`)}
         </ul>
       </div>`}
     </li>
@@ -158,17 +124,20 @@ function NodePicker({ team, node, onChange }) {
   `;
 }
 
-export function Alerts({ onApply, ...options }) {
+export function Alerts({ onApply, onInspect, fingerprint, groupKey, ...options }) {
   const { canSilence } = useAccess();
   const { filter, team, node, silenced, inhibited } = options;
   const [draftFilter, setDraftFilter] = useState(filter);
-  const [opened, setOpened] = useState(() => new Set());
+  const [opened, setOpened] = useState(() => new Set(groupKey ? [groupKey] : []));
   const path = alertsPath(options);
   const { data, error, loading, updatedAt, loadedPath, reload } = useApiResource(path);
   // Keep previous results for a CEL error only within the selected node.
   const loadedNode = new URLSearchParams(loadedPath?.split("?")[1]).get("node") ?? "";
-  const groups = useMemo(() => loadedNode === node ? visibleGroups(data, options) : null,
-    [loadedNode, node, data, silenced, inhibited, options.synthetic]);
+  const groups = useMemo(() => {
+    if (loadedNode !== node) return null;
+    const scoped = groupKey ? data?.filter(group => group.groupKey === groupKey) : data;
+    return visibleGroups(scoped, options);
+  }, [loadedNode, node, data, groupKey, silenced, inhibited, options.synthetic]);
   const stale = error || loadedPath !== path;
   const filterCount = [filter, silenced, inhibited].filter(Boolean).length;
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -216,6 +185,16 @@ export function Alerts({ onApply, ...options }) {
     return [...rows].sort((a, b) => sort.startsWith("-") ? compare[field](b,a) : compare[field](a,b));
   }, [rows, sort]);
 
+  const alerts = useMemo(() => {
+    if (!fingerprint || options.individual) return sorted;
+    const byId = new Map(results.individual.map(row => [row.key, row]));
+    const ids = new Set();
+    for (const row of sorted) {
+      for (const { alert } of row.routes) ids.add(alert.fingerprint);
+    }
+    return Array.from(ids, id => byId.get(id));
+  }, [Boolean(fingerprint), options.individual, sorted, results]);
+
   function column(field, label) {
     const selected = sort === field || sort === "-" + field;
     const reversed = sort === "-" + field;
@@ -235,7 +214,7 @@ export function Alerts({ onApply, ...options }) {
   function reset() {
     setSearch("");
     setDraftFilter("");
-    onApply({ ...options, node: "", filter: "", silenced: false, inhibited: false });
+    onApply({ ...options, node: "", groupKey: "", filter: "", silenced: false, inhibited: false });
   }
 
   return html`
@@ -266,12 +245,15 @@ export function Alerts({ onApply, ...options }) {
       <div class="filter-bar">
         <${Search} value=${search} onChange=${setSearch} placeholder="Search alerts, labels, or routes" />
         <${TeamSelect} />
-        <${NodePicker} team=${team} node=${node} onChange=${node => onApply({ ...options, node })} />
+        <${NodePicker} team=${team} node=${node} onChange=${node => onApply({ ...options, node, groupKey: "" })} />
         <button type="button" class="button filters-toggle" aria-expanded=${filtersOpen}
           aria-controls="alert-filters" onClick=${() => setFiltersOpen(!filtersOpen)}>
           <${Icon} name="filter" size=${16} />Filters ${filterCount > 0 && html`<span class="count">${filterCount}</span>`}
         </button>
       </div>
+      ${groupKey && html`<div class="applied">Selected group <code>${groupKey}</code>
+        <button type="button" class="text-button" onClick=${() => onApply({ ...options, groupKey: "" })}>All groups on this node</button>
+      </div>`}
       ${filterCount > 0 && !filtersOpen && html`<div class="applied">
         ${filter && html`<code>${filter}</code>`}${silenced && "Including silenced "}${inhibited && "Including inhibited"}
         <button type="button" class="text-button" onClick=${reset}>Clear filters</button>
@@ -325,7 +307,7 @@ export function Alerts({ onApply, ...options }) {
         <ul class="groups" aria-label=${options.individual ? "Individual alerts" : "Alert groups"}>
           ${sorted.slice(0, limit).map(row => html`
             <${Row} key=${row.key} row=${row} updatedAt=${updatedAt} open=${opened.has(row.key)}
-              onToggle=${() => toggleGroup(row.key)} onLabel=${addLabel} />
+              onToggle=${() => toggleGroup(row.key)} onLabel=${addLabel} onInspect=${onInspect} />
           `)}
         </ul>
         ${sorted.length > limit && html`<div class="more-results">
@@ -336,5 +318,8 @@ export function Alerts({ onApply, ...options }) {
         </div>`}
       `}
     </section>
+    ${fingerprint && html`<${AlertDrawer} fingerprint=${fingerprint} alerts=${alerts}
+      onInspect=${onInspect} onLabel=${addLabel} loading=${loading} stale=${stale} updatedAt=${updatedAt}
+      scoped=${Boolean(team || node || groupKey || filter || search.trim() || !silenced || !inhibited)} />`}
   `;
 }

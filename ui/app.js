@@ -46,6 +46,8 @@ function Workspace({ user, login }) {
   const query = new URLSearchParams(fragment.slice(path.length + 1));
   const team = query.get("team") ?? "";
   const node = query.get("node") ?? "";
+  const group = query.get("group") ?? "";
+  const fingerprint = query.get("alert") ?? "";
   const teamSearch = team ? `?${new URLSearchParams({ team })}` : "";
   const silenceRoute = /^\/silences\/([^/]+)(\/edit)?$/.exec(path);
 
@@ -54,6 +56,8 @@ function Workspace({ user, login }) {
   function teamLink(next) {
     const params = scoped ? new URLSearchParams(query) : new URLSearchParams();
     params.delete("node");
+    params.delete("group");
+    params.delete("alert");
     if (next) params.set("team", next);
     else params.delete("team");
     return "#" + (scoped ? path : "/alerts") + (params.size ? "?" + params : "");
@@ -72,9 +76,26 @@ function Workspace({ user, login }) {
     setAddress(location.hash);
   }
 
-  function showAlerts({ filter, node, silenced, inhibited, synthetic, individual }) {
+  // Opening the drawer creates one history entry. Moving between alerts
+  // replaces that entry, so Back always returns to the original list.
+  function inspect(next) {
+    if (!next && history.state?.alertDrawer) {
+      history.back();
+      return;
+    }
+    const params = new URLSearchParams(query);
+    if (next) params.set("alert", next);
+    else params.delete("alert");
+    const hash = "#/alerts" + (params.size ? "?" + params : "");
+    if (fingerprint) history.replaceState(next ? history.state : null, "", hash);
+    else history.pushState({ alertDrawer: true }, "", hash);
+    setAddress(location.hash);
+  }
+
+  function showAlerts({ filter, node, silenced, inhibited, synthetic, individual, groupKey = group }) {
     const params = new URLSearchParams();
     if (team) params.set("team", team);
+    if (groupKey) params.set("group", groupKey);
     if (individual) params.set("view", "individual");
     if (filter.trim()) params.set("filter", filter);
     if (node) params.set("node", node);
@@ -82,14 +103,17 @@ function Workspace({ user, login }) {
     if (inhibited) params.set("inhibited", "true");
     if (synthetic) params.set("synthetic", "true");
     const search = params.toString();
-    location.hash = search ? `/alerts?${search}` : "/alerts";
+    const hash = search ? `#/alerts?${search}` : "#/alerts";
+    if (fingerprint) history.replaceState(null, "", hash);
+    else location.hash = hash;
     setAddress(location.hash);
   }
 
   let view;
   switch (path) {
     case "/alerts":
-      view = html`<${Alerts} key=${team} team=${team}
+      view = html`<${Alerts} key=${JSON.stringify([team, group])} team=${team}
+        groupKey=${group} fingerprint=${fingerprint} onInspect=${inspect}
         individual=${query.get("view") === "individual"}
         filter=${query.get("filter") ?? ""}
         node=${team && node && !node.includes("/") ? team + "/" + node : node}

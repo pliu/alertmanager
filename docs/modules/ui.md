@@ -4,6 +4,8 @@
 
 A web page to see alerts and to manage silences. It uses only the public HTTP API.
 
+See the [UI roadmap](../ui-roadmap.md) for proposed improvements and their backend dependencies.
+
 ## Interface
 
 The server serves the UI at `/` and its files under `/ui/`. Views are addressed by URL fragment, so links can be shared and no server routes are needed.
@@ -12,6 +14,8 @@ The server serves the UI at `/` and its files under `/ui/`. Views are addressed 
 |---|---|
 | `#/alerts?team=...&filter=...&node=...&silenced=...&inhibited=...&synthetic=true` | Alert groups including synthetic alerts |
 | `#/alerts?view=individual&team=...` | One row per alert fingerprint and all matching routes |
+| `#/alerts?alert=...` | Investigation drawer for a fingerprint in the current results |
+| `#/alerts?team=...&node=...&group=...` | One expanded group selected by its exact group key |
 | `#/canary` | Recent firing and resolution checks in the [kind deployment](../../deploy/kind/README.md#continuous-delivery-check) |
 | `#/silences?team=...&state=...` | Silences with the state `active` (default), `pending` or `expired` |
 | `#/silences/new?team=...&selector=...` | New silence, optionally with a selector |
@@ -54,6 +58,16 @@ A team selection limits the alert groups and their totals to that routing tree. 
 - **Show synthetic** includes alerts labeled `synthetic="true"` in the list and totals. **Hide synthetic** restores the default. The alert API always includes matching synthetic alerts.
 - "Silence" on a group or an alert opens a new silence with the group’s team and a selector for its labels. For a group without labels, it starts empty.
 - The list is loaded again every 30 seconds while the page is visible. Opened groups stay open by `groupKey`. The UI shows the last successful refresh time and marks retained results as stale when the query changes or a refresh fails.
+
+### Investigating an alert
+
+Choose an individual alert or click a member’s name in an expanded group. **Overview** shows annotations, labels, start and update times, fingerprint and source. Copy the fingerprint, CEL selector or link, or click a label to add it to the list filter.
+
+**Routing** shows one card per matching route. Each card has its own receivers, group labels, group key, suppression reasons and links to applicable silences. **View group** opens that group with suppressed members included. **Create silence** opens a draft for the route’s team when the current user can manage it.
+
+The drawer starts with the list’s filtered results. **Show all routes** requests a separate snapshot of firing groups across teams, including silenced and inhibited alerts. The browser selects the exact fingerprint. **Use list filters** returns to the original scope. The drawer shows current state only. A route match alone cannot confirm notification delivery.
+
+Use the arrows to move between distinct fingerprints in list order. Close with Escape or the close button to return to the original row. Browser Back also closes a drawer opened from the list. The link preserves the fingerprint and URL filters. Local search and sort remain in the current page. If a refresh removes the selected alert, the drawer reports that it is no longer visible.
 
 ### Canary
 

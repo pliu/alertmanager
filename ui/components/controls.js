@@ -2,6 +2,11 @@ import { html } from "../vendor/htm-preact.js";
 
 // Consistent 24-unit line icons, embedded with the rest of the UI.
 const paths = {
+  close: "M6 6l12 12M6 18L18 6",
+  copy: "M9 9h12v12H9zM5 15H3V3h12v2",
+  link: "M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2",
+  external: "M14 3h7v7M21 3L10 14M10 5H4v15h15v-6",
+  left: "M15 5l-7 7 7 7",
   pulse: "M2 12h5l3-9 4 18 3-9h5",
   bell: "M5 10a7 7 0 0 1 14 0c0 5 2 5 2 7H3c0-2 2-2 2-7M10 20a2.3 2.3 0 0 0 4 0",
   quiet: "M3 3l18 18M9 4a7 7 0 0 1 10 6v3M5.5 8C5 14 3 15 3 17h14M10 20a2.3 2.3 0 0 0 4 0",
