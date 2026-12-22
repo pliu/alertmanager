@@ -6,7 +6,7 @@ use crate::team::Scope;
 use chrono::{DateTime, Utc};
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 // Amortize thread handoff across many team evaluations. Cached alerts do no CEL work.
 const CHECKS_PER_JOB: usize = 2048;
@@ -33,17 +33,38 @@ fn large_plans_leave_the_runtime_even_on_one_cpu() {
 
 pub(crate) type MatchMap = HashMap<Fingerprint, Arc<Matches>>;
 
+// A pool belongs to one planner (one configuration generation). The group
+// key includes the route ID. Only cached matches keep a target alive.
+#[derive(Default)]
+struct Targets(Mutex<HashMap<String, Weak<Target>>>);
+
+impl Targets {
+    fn share(&self, target: Target) -> Arc<Target> {
+        // All labels already uniquely identify the alert.
+        if matches!(target.route.group_by, crate::config::GroupBy::All) {
+            return Arc::new(target);
+        }
+        let mut pool = self.0.lock().unwrap();
+        if let Some(existing) = pool.get(&target.key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let target = Arc::new(target);
+        pool.insert(target.key.clone(), Arc::downgrade(&target));
+        target
+    }
+}
+
 pub(crate) struct Matches {
-    pub(super) targets: Vec<Target>,
+    pub(super) targets: Vec<Arc<Target>>,
     pub(super) sources: SourcePlan,
 }
 
 impl Matches {
-    fn new(router: &Router, matcher: &SourceMatcher, labels: &LabelSet) -> Self {
+    fn new(router: &Router, matcher: &SourceMatcher, pool: &Targets, labels: &LabelSet) -> Self {
         let routes = router.find(labels);
         let targets = routes
             .into_iter()
-            .map(|route| Target::new(route, labels))
+            .map(|route| pool.share(Target::new(route, labels)))
             .collect();
         Self {
             targets,
@@ -64,7 +85,7 @@ impl Matches {
 
 pub(crate) struct MatchedTeam<'a> {
     pub scope: Scope,
-    targets: &'a [Target],
+    targets: &'a [Arc<Target>],
 }
 
 impl<'a> MatchedTeam<'a> {
@@ -89,7 +110,12 @@ impl<T: Borrow<Alert>> Lookups<T> {
                     fresh
                         .entry(labels.fingerprint())
                         .or_insert_with(|| {
-                            Arc::new(Matches::new(&planner.router, &planner.matcher, labels))
+                            Arc::new(Matches::new(
+                                &planner.router,
+                                &planner.matcher,
+                                &planner.pool,
+                                labels,
+                            ))
                         })
                         .clone()
                 });
@@ -102,6 +128,7 @@ impl<T: Borrow<Alert>> Lookups<T> {
 pub(super) struct Planner {
     pub(super) router: Arc<Router>,
     matcher: SourceMatcher,
+    pool: Arc<Targets>,
     routes: std::sync::RwLock<HashMap<Fingerprint, Arc<Matches>>>,
 }
 
@@ -110,6 +137,7 @@ impl Planner {
         Self {
             router,
             matcher,
+            pool: Default::default(),
             routes: Default::default(),
         }
     }
@@ -138,6 +166,11 @@ impl Planner {
             .write()
             .unwrap()
             .retain(|fp, _| existing.contains(fp));
+        self.pool
+            .0
+            .lock()
+            .unwrap()
+            .retain(|_, target| target.strong_count() > 0);
     }
 
     // Only snapshot cache hits under the lock. Never hold it across CEL work.
@@ -184,6 +217,7 @@ impl Planner {
         let chunks = missing.chunks(missing.len().div_ceil(jobs)).map(|chunk| {
             let router = self.router.clone();
             let matcher = self.matcher.clone();
+            let pool = self.pool.clone();
             let labels = chunk.to_vec();
             crate::blocking::OPERATIONAL.run(move || {
                 labels
@@ -191,7 +225,7 @@ impl Planner {
                     .map(|labels| {
                         (
                             labels.fingerprint(),
-                            Arc::new(Matches::new(&router, &matcher, &labels)),
+                            Arc::new(Matches::new(&router, &matcher, &pool, &labels)),
                         )
                     })
                     .collect::<Vec<_>>()

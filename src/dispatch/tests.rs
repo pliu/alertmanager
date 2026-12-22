@@ -712,3 +712,23 @@ impl Dispatcher {
         self.activate(&old.finish_drain().await);
     }
 }
+
+#[tokio::test]
+async fn group_targets_are_shared_across_batches_and_retired_with_cached_routes() {
+    let mut root = route(30, 60);
+    root.options.group_by = GroupBy::Labels(Default::default());
+    let (dispatcher, _, _) = scripted(root, []);
+    let planner = &dispatcher.planner;
+    let first = planner.route([alert("a", 1, 0, 60)]);
+    planner.cache_routes(&first, EPOCH);
+    let weak = Arc::downgrade(&first[0].1.targets[0]);
+    drop(first);
+    let second = planner.route([alert("b", 2, 0, 60)]);
+    assert!(Arc::ptr_eq(
+        &weak.upgrade().unwrap(),
+        &second[0].1.targets[0]
+    ));
+    drop(second);
+    planner.retain_routes(&Default::default());
+    assert!(weak.upgrade().is_none());
+}
