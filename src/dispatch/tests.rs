@@ -27,6 +27,7 @@ pub(super) fn at(s: i64) -> DateTime<Utc> {
 
 pub(super) fn route(wait: u64, interval: u64) -> RouteConfig {
     RouteConfig {
+        name: "fallback".into(),
         options: crate::config::RouteOptions {
             group_wait: seconds(wait),
             group_interval: seconds(interval),
@@ -105,27 +106,23 @@ impl Flusher for ScriptedFlusher {
     }
 }
 
-fn scripted(
-    route: RouteConfig,
-    steps: impl Into<VecDeque<Step>>,
-) -> (
+type Scenario = (
     Dispatcher,
     Arc<ScriptedFlusher>,
     mpsc::UnboundedReceiver<Flush>,
-) {
+);
+
+fn scripted(route: RouteConfig, steps: impl Into<VecDeque<Step>>) -> Scenario {
     let result = staged(route, steps);
     result.0.activate(&Deadlines::new());
     result
 }
 
-fn staged(
-    route: RouteConfig,
-    steps: impl Into<VecDeque<Step>>,
-) -> (
-    Dispatcher,
-    Arc<ScriptedFlusher>,
-    mpsc::UnboundedReceiver<Flush>,
-) {
+fn staged(route: RouteConfig, steps: impl Into<VecDeque<Step>>) -> Scenario {
+    staged_with_router(Router::for_test(route, vec![]), steps)
+}
+
+fn staged_with_router(router: Arc<Router>, steps: impl Into<VecDeque<Step>>) -> Scenario {
     let (started, receiver) = mpsc::unbounded_channel();
     let flusher = Arc::new(ScriptedFlusher {
         steps: Mutex::new(steps.into()),
@@ -133,11 +130,7 @@ fn staged(
         active: AtomicUsize::new(0),
     });
     let dispatcher = Dispatcher::staged(
-        Arc::new(Router::from_roots(
-            &route,
-            std::iter::empty(),
-            Default::default(),
-        )),
+        router,
         flusher.clone(),
         Arc::new(TokioClock::new(EPOCH)),
         Inhibitor::new(vec![]),
@@ -171,7 +164,8 @@ async fn first_three_flushes_wait_from_group_creation_then_run_start_to_start() 
     assert_eq!(flushes.recv().await.unwrap().now, at(5));
     assert_eq!(flushes.recv().await.unwrap().now, at(13));
     assert_eq!(flushes.recv().await.unwrap().now, at(21));
-    assert_eq!(dispatcher.stop_and_collect(Duration::ZERO).await.len(), 1);
+    assert_eq!(dispatcher.group_count(), 1);
+    dispatcher.stop(Duration::ZERO).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -181,7 +175,8 @@ async fn group_wait_preserves_durations_longer_than_tokio_sleep_caps() {
     dispatcher.insert(alert("resolved", 1, -2, 0));
 
     assert_eq!(flushes.recv().await.unwrap().now, at(WAIT as i64));
-    assert!(dispatcher.stop_and_collect(seconds(1)).await.is_empty());
+    assert_eq!(dispatcher.group_count(), 0);
+    dispatcher.stop(seconds(1)).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -192,7 +187,8 @@ async fn slow_flush_restarts_immediately_and_resets_the_schedule() {
     assert_eq!(flushes.recv().await.unwrap().now, at(1));
     assert_eq!(flushes.recv().await.unwrap().now, at(8));
     assert_eq!(flushes.recv().await.unwrap().now, at(10));
-    assert_eq!(dispatcher.stop_and_collect(Duration::ZERO).await.len(), 1);
+    assert_eq!(dispatcher.group_count(), 1);
+    dispatcher.stop(Duration::ZERO).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -209,7 +205,7 @@ async fn cancels_flush_after_the_longer_of_the_interval_and_ten_seconds() {
         assert_eq!(retried.now, at(1 + limit));
         assert_eq!(retried.alerts[0].revision, 1);
         assert!(dispatcher.groups().is_empty());
-        assert!(dispatcher.stop_and_collect(Duration::ZERO).await.is_empty());
+        dispatcher.stop(Duration::ZERO).await;
     }
 }
 
@@ -244,9 +240,11 @@ async fn failed_flush_keeps_alerts_and_success_removes_only_unchanged_resolved_a
     remaining.sort_unstable();
     assert_eq!(remaining, [3, 4]);
     assert_eq!(flushes.recv().await.unwrap().now, at(10));
-    let remaining = dispatcher.stop_and_collect(Duration::ZERO).await;
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].revision, 4);
+    let groups = dispatcher.groups();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].alerts.len(), 1);
+    assert_eq!(groups[0].alerts[0].revision, 4);
+    dispatcher.stop(Duration::ZERO).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -271,84 +269,84 @@ async fn logs_flusher_panics_and_retries_the_group() {
         let logged = log.text();
         assert!(logged.lines().last().unwrap().contains(message));
         assert!(dispatcher.groups().is_empty());
-        assert!(dispatcher.stop_and_collect(Duration::ZERO).await.is_empty());
+        dispatcher.stop(Duration::ZERO).await;
     }
     assert_eq!(log.text().matches("flusher panicked group_key=").count(), 2);
 }
 
 #[tokio::test(start_paused = true)]
-async fn stop_keeps_the_result_of_a_flush_that_finishes_within_grace() {
-    let (dispatcher, flusher, mut flushes) = scripted(route(1, 2), [Step::SuccessAfter(4)]);
-    dispatcher.insert(alert("resolved", 1, -2, 0));
-    dispatcher.insert(alert("firing", 2, 0, 500));
-    assert_eq!(flushes.recv().await.unwrap().now, at(1));
+async fn draining_keeps_resolutions_only_when_the_flush_misses_its_grace_deadline() {
+    for (step, grace, elapsed, revisions) in [
+        (Step::SuccessAfter(4), 6, 4, &[2][..]),
+        (Step::Hang, 3, 3, &[1, 2][..]),
+    ] {
+        let (dispatcher, flusher, mut flushes) = scripted(route(1, 2), [step]);
+        dispatcher.insert(alert("resolved", 1, -2, 0));
+        dispatcher.insert(alert("firing", 2, 0, 500));
+        assert_eq!(flushes.recv().await.unwrap().now, at(1));
 
-    let start = Instant::now();
-    let remaining = dispatcher.stop_and_collect(seconds(6)).await;
-    assert_eq!(start.elapsed(), seconds(4));
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].revision, 2);
-    assert_eq!(flusher.active.load(Ordering::SeqCst), 0);
-    assert!(flushes.try_recv().is_err());
-    assert!(dispatcher.groups().is_empty());
-    dispatcher.insert(alert("ignored", 3, -1, 500));
-    assert!(dispatcher.groups().is_empty());
-    assert!(dispatcher.stop_and_collect(seconds(2)).await.is_empty());
+        let start = Instant::now();
+        dispatcher.begin_drain(seconds(grace));
+        assert_eq!(dispatcher.finish_drain().await.len(), 1);
+        assert_eq!(start.elapsed(), seconds(elapsed));
+        let mut remaining: Vec<_> = dispatcher.groups()[0]
+            .alerts
+            .iter()
+            .map(|a| a.revision)
+            .collect();
+        remaining.sort_unstable();
+        assert_eq!(remaining, revisions);
+        assert_eq!(flusher.active.load(Ordering::SeqCst), 0);
+        assert!(flushes.try_recv().is_err());
+
+        dispatcher.stop(Duration::ZERO).await;
+        assert!(dispatcher.groups().is_empty());
+        dispatcher.insert(alert("ignored", 3, -1, 500));
+        assert!(dispatcher.groups().is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn stop_cancels_an_overdue_flush_at_the_shared_grace_deadline() {
-    let (dispatcher, flusher, mut flushes) = scripted(route(1, 2), [Step::Hang]);
-    dispatcher.insert(alert("resolved", 1, -2, 0));
-    assert_eq!(flushes.recv().await.unwrap().now, at(1));
-
-    let start = Instant::now();
-    let remaining = dispatcher.stop_and_collect(seconds(3)).await;
-    assert_eq!(start.elapsed(), seconds(3));
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].revision, 1);
-    assert_eq!(flusher.active.load(Ordering::SeqCst), 0);
-    assert!(flushes.try_recv().is_err());
-    assert!(dispatcher.groups().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn routes_an_alert_to_two_groups_and_deduplicates_the_latest_revision_at_stop() {
-    let mut root = route(10, 20);
-    let first = RouteConfig {
-        name: "by-name".into(),
-        selector: Some(Selector::compile("true").unwrap()),
-        continue_matching: true,
-        options: crate::config::RouteOptions {
-            group_by: GroupBy::All,
-            ..route(10, 20).options
-        },
-        ..route(10, 20)
-    };
-    let second = RouteConfig {
-        name: "all".into(),
-        selector: Some(Selector::compile("true").unwrap()),
-        ..route(10, 20)
-    };
-    root.routes = vec![first.into(), second.into()];
-    let (dispatcher, _, mut flushes) = scripted(root, []);
+async fn reload_deduplicates_the_latest_revision_across_team_branches() {
+    let mut config = crate::config::general_fixture(
+        "route: {name: fallback, group_wait: 10s, group_interval: 20s}",
+    )
+    .unwrap();
+    crate::config::add_test_team(
+        &mut config,
+        r#"
+route:
+  name: root
+  routes:
+    - {name: by-name, selector: 'true', group_by: ['...'], continue: true}
+    - {name: all, selector: 'true'}
+"#,
+    )
+    .unwrap();
+    let (dispatcher, _, mut flushes) =
+        staged_with_router(Arc::new(Router::from_config(&config)), []);
+    dispatcher.activate(&Deadlines::new());
     let latest = alert("both", 2, -2, 500);
     dispatcher.insert(latest.clone());
     dispatcher.insert(alert("both", 1, -2, 0));
 
     let groups = dispatcher.groups();
     assert_eq!(groups.len(), 2);
-    assert_eq!(groups[0].key, "shared/all:{}");
+    assert_eq!(groups[0].key, "team/test/all:{}");
     assert!(groups[0].labels.is_empty());
-    assert_eq!(groups[1].key, r#"shared/by-name:{alertname="both"}"#);
+    assert_eq!(groups[1].key, r#"team/test/by-name:{alertname="both"}"#);
     assert_eq!(groups[1].labels["alertname"], "both");
     for group in groups {
         assert_eq!(group.alerts.len(), 1);
         assert!(Arc::ptr_eq(&group.alerts[0], &latest));
     }
-    let remaining = dispatcher.stop_and_collect(seconds(30)).await;
+    let (next, _, _) = staged(route(10, 20), []);
+    next.reload_from(&dispatcher, seconds(30)).await;
+    let remaining = next.groups();
     assert_eq!(remaining.len(), 1);
-    assert!(Arc::ptr_eq(&remaining[0], &latest));
+    assert_eq!(remaining[0].alerts.len(), 1);
+    assert!(Arc::ptr_eq(&remaining[0].alerts[0], &latest));
+    next.stop(Duration::ZERO).await;
     tick(30).await;
     assert!(flushes.try_recv().is_err());
 }
@@ -401,12 +399,8 @@ fn concurrent_inserts_during_empty_group_removal_are_all_flushed() {
         Arc::new(alert)
     };
 
-    let dispatcher = Arc::new(Dispatcher::new(
-        Arc::new(Router::from_roots(
-            &config,
-            std::iter::empty(),
-            Default::default(),
-        )),
+    let dispatcher = Arc::new(Dispatcher::staged(
+        Router::for_test(config, vec![]),
         Arc::new(Mutex::new(RacingFlusher {
             barrier: barrier.clone(),
             seen,
@@ -416,7 +410,9 @@ fn concurrent_inserts_during_empty_group_removal_are_all_flushed() {
             let _runtime = runtime.enter();
             Arc::new(TokioClock::new(EPOCH))
         },
+        Inhibitor::new(vec![]),
     ));
+    dispatcher.activate(&Deadlines::new());
     let expected = thread::scope(|scope| {
         let (done, mut writers_done) = mpsc::unbounded_channel();
         let mut expected = BTreeSet::new();
@@ -458,11 +454,7 @@ fn concurrent_inserts_during_empty_group_removal_are_all_flushed() {
     }
     assert_eq!(observed, expected);
     assert!(dispatcher.groups().is_empty());
-    assert!(
-        runtime
-            .block_on(dispatcher.stop_and_collect(Duration::ZERO))
-            .is_empty()
-    );
+    runtime.block_on(dispatcher.stop(Duration::ZERO));
 }
 
 #[tokio::test(start_paused = true)]
@@ -488,7 +480,7 @@ async fn aged_firing_member_skips_initial_wait_and_reload_keeps_the_interval() {
     let start = Instant::now();
     let (dispatcher, _, mut flushes) = scripted(route(5, 20), []);
     let alerts = vec![alert("fresh", 1, 0, 100), alert("old", 2, -60, 1)];
-    dispatcher.publish(dispatcher.planner.route(alerts));
+    dispatcher.insert_batch(alerts);
     let initial = flushes.recv().await.unwrap();
     assert_eq!(initial.now, at(0));
     assert_eq!(initial.alerts.len(), 2);
@@ -554,10 +546,7 @@ async fn activation_keeps_members_that_expire_while_a_route_is_being_restored() 
 #[tokio::test(start_paused = true)]
 async fn activation_discards_completed_resolutions_but_keeps_new_revisions() {
     let (old, _, mut sent) = scripted(route(0, 30), [Step::SuccessAfter(3)]);
-    old.publish(
-        old.planner
-            .route([alert("done", 1, -5, 0), alert("updated", 2, -5, 0)]),
-    );
+    old.insert_batch([alert("done", 1, -5, 0), alert("updated", 2, -5, 0)]);
     sent.recv().await.unwrap();
     let (next, _, mut flushes) = staged(route(0, 30), []);
     next.stage_from(&old, Vec::new(), EPOCH).await.unwrap();
@@ -598,21 +587,21 @@ async fn staged_group_wait_starts_at_ingestion_and_elapsed_wait_fires_on_activat
 
 #[tokio::test]
 async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matches() {
-    let (mut dispatcher, _, _) = scripted(route(30, 60), []);
     let root = route(30, 60);
     let mut team = route(30, 60);
     let mut branch = route(30, 60);
+    branch.name = "match".into();
     branch.selector = Some(Selector::compile(r#"labels.alertname.startsWith("match")"#).unwrap());
     branch.options.group_by = GroupBy::All;
     team.routes.push(branch.into());
     let ids: Vec<_> = (0..16)
         .map(|n| crate::team::TeamId::parse(&format!("t{n}")).unwrap())
         .collect();
-    dispatcher.planner.router = Arc::new(Router::from_roots(
-        &root,
-        ids.iter().map(|id| (id, &team)),
-        Default::default(),
-    ));
+    let router = Router::for_test(
+        root,
+        ids.iter().map(|id| team.clone().into_team(id)).collect(),
+    );
+    let (dispatcher, _, _) = staged_with_router(router.clone(), []);
 
     let cached = alert("match-cached", 0, 0, 60);
     let seeded = dispatcher.planner.route([cached.clone()]);
@@ -647,13 +636,12 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
 
     // The same workload through reload must select the
     // same branches, including fallback and repeated fingerprints.
-    let (mut replacement, _, _) = staged(route(30, 60), []);
-    replacement.planner.router = dispatcher.planner.router.clone();
+    let (replacement, _, _) = staged_with_router(router, []);
     let live: Vec<_> = batch
         .iter()
         .map(|(alert, _)| Arc::new(alert.clone()))
         .collect();
-    let expected: std::collections::BTreeSet<_> = batch
+    let expected: BTreeSet<_> = batch
         .iter()
         .flat_map(|(a, m)| {
             m.targets
@@ -665,7 +653,7 @@ async fn parallel_plans_preserve_input_order_and_reuse_cached_and_duplicate_matc
         .stage_from(&dispatcher, live, EPOCH)
         .await
         .unwrap();
-    let actual: std::collections::BTreeSet<_> = replacement
+    let actual: BTreeSet<_> = replacement
         .groups()
         .into_iter()
         .flat_map(|group| {
@@ -706,6 +694,14 @@ async fn preflight_time_determines_which_routes_are_cached() {
 }
 
 impl Dispatcher {
+    fn insert(&self, alert: Arc<Alert>) {
+        self.insert_batch([alert]);
+    }
+
+    fn insert_batch(&self, alerts: impl IntoIterator<Item = Arc<Alert>>) {
+        self.publish_at(self.planner.route(alerts), self.state.clock.now());
+    }
+
     async fn reload_from(&self, old: &Self, grace: Duration) {
         self.stage_from(old, vec![], self.state.clock.now())
             .await

@@ -154,7 +154,9 @@ route:
   group_interval: 2m
   repeat_interval: 1h
 
-time_intervals: [{name: weekends, time_intervals: [{}]}]
+time_intervals:
+  - {name: weekends, time_intervals: [{}]}
+  - {name: business-hours, time_intervals: [{}]}
 "#,
     );
     add_test_team(
@@ -168,7 +170,7 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
       continue: true
       group_wait: 0
       mute_time_intervals: [weekends]
-      active_time_intervals: [weekends]
+      active_time_intervals: [business-hours]
       routes:
         - name: child
           selector: 'true'
@@ -185,7 +187,10 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
     let grandchild = &child.routes[0];
     let great_grandchild = &grandchild.routes[0];
     assert_eq!(root.group_by, GroupBy::All);
+    assert_eq!(root.group_wait, Duration::from_secs(7));
     assert_eq!(child.group_by, GroupBy::All);
+    assert_eq!(child.group_interval, Duration::from_secs(120));
+    assert_eq!(child.repeat_interval, Duration::from_secs(3600));
     assert_eq!(
         child
             .mute_time_intervals
@@ -200,7 +205,7 @@ time_intervals: [{name: weekends, time_intervals: [{}]}]
             .iter()
             .map(|t| t.name())
             .collect::<Vec<_>>(),
-        ["weekends"]
+        ["business-hours"]
     );
     assert!(child.continue_matching);
     for descendant in [grandchild, great_grandchild] {

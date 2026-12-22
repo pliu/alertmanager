@@ -115,8 +115,6 @@ enum DispatchMode {
     Stopping { deadline: Option<Instant> },
 }
 
-type Alerts = BTreeMap<Fingerprint, Arc<Alert>>;
-
 struct Member {
     alert: Arc<Alert>,
     // Only ended members restored to their original branch can be retired by its drain.
@@ -170,13 +168,6 @@ struct DispatchState {
 }
 
 impl Dispatcher {
-    #[cfg(test)]
-    fn new(router: Arc<Router>, notifier: Arc<dyn Flusher>, clock: Arc<dyn Clock>) -> Self {
-        let dispatcher = Self::staged(router, notifier, clock, Inhibitor::new(vec![]));
-        dispatcher.activate(&Deadlines::new());
-        dispatcher
-    }
-
     pub(crate) fn staged(
         router: Arc<Router>,
         notifier: Arc<dyn Flusher>,
@@ -193,11 +184,6 @@ impl Dispatcher {
             }),
             mode: watch::Sender::new(DispatchMode::Staged),
         }
-    }
-
-    #[cfg(test)]
-    fn insert(&self, alert: Arc<Alert>) {
-        self.publish(self.planner.route([alert]));
     }
 
     pub(crate) async fn plan(
@@ -234,11 +220,6 @@ impl Dispatcher {
         // Release expired matches before the target pool checks for live references.
         drop(plans);
         self.planner.retain_routes(existing);
-    }
-
-    #[cfg(test)]
-    fn publish(&self, batch: Batch<Arc<Alert>>) {
-        self.publish_at(batch, self.state.clock.now());
     }
 
     pub(crate) fn publish_at(&self, batch: Batch<Arc<Alert>>, now: DateTime<Utc>) {
@@ -355,15 +336,6 @@ impl Dispatcher {
 impl DispatchState {
     fn groups(&self) -> MutexGuard<'_, BTreeMap<String, Group>> {
         self.groups.lock().expect("dispatch group lock poisoned")
-    }
-}
-
-fn keep_latest(alerts: &mut Alerts, alert: Arc<Alert>) {
-    let latest = alerts
-        .entry(alert.labels.fingerprint())
-        .or_insert_with(|| Arc::clone(&alert));
-    if latest.revision < alert.revision {
-        *latest = alert;
     }
 }
 

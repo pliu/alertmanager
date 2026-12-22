@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use super::*;
 use crate::alerts::test_support::labels;
@@ -26,7 +25,7 @@ fn router_shares_the_compiled_nodes() {
     .unwrap();
     let router = Router::from_config(&config);
     let team = config.teams.values().next().unwrap();
-    assert!(Arc::ptr_eq(&config.route, &router.root));
+    assert!(Arc::ptr_eq(&config.route, &router.fallback));
     let lookup = router.routes_by_id();
     assert_eq!(lookup.len(), config.route_count());
     assert!(!lookup.contains_key("team/test/root"));
@@ -40,11 +39,7 @@ fn router_shares_the_compiled_nodes() {
 #[test]
 fn finds_deepest_matches_in_order_and_respects_continue_at_each_level() {
     let router = parse(
-        r#"
-route:
-  name: fallback
-  receivers: {slack: default}
-"#,
+        "route: {name: fallback}",
         r#"route:
   name: root
   routes:
@@ -87,11 +82,7 @@ route:
 #[test]
 fn reports_a_failing_selector_with_its_route_id_and_tries_later_siblings() {
     let router = parse(
-        r#"
-route:
-  name: fallback
-  receivers: {slack: default}
-"#,
+        "route: {name: fallback}",
         r#"route:
   name: root
   routes:
@@ -116,21 +107,13 @@ route:
 }
 
 #[test]
-fn uses_inherited_grouping_and_formats_the_design_keys() {
+fn inherits_grouping_and_omits_missing_labels_from_group_keys() {
     let router = parse(
         r#"
 route:
   name: fallback
   receivers: {slack: default}
   group_by: [cluster, missing, alertname]
-  group_wait: 7s
-  group_interval: 2m
-  repeat_interval: 20m
-time_intervals:
-  - name: weekends
-    time_intervals: [{weekdays: [saturday, sunday]}]
-  - name: business-hours
-    time_intervals: [{weekdays: ['monday:friday']}]
 "#,
         r#"route:
   name: root
@@ -138,8 +121,6 @@ time_intervals:
     - name: scheduled
       selector: 'labels.team == "db"'
       receivers: {slack: shared/default}
-      mute_time_intervals: [weekends]
-      active_time_intervals: [business-hours]
 "#,
     );
     let labels = labels(&[("cluster", "a"), ("team", "db"), ("alertname", "Down")]);
@@ -147,25 +128,6 @@ time_intervals:
     let route = &routes[0];
     assert_eq!(route.id, "team/test/scheduled");
     assert_eq!(route.receivers["slack"], "shared/default");
-    assert_eq!(route.group_wait, Duration::from_secs(7));
-    assert_eq!(route.group_interval, Duration::from_secs(120));
-    assert_eq!(route.repeat_interval, Duration::from_secs(1200));
-    assert_eq!(
-        route
-            .mute_time_intervals
-            .iter()
-            .map(|t| t.name())
-            .collect::<Vec<_>>(),
-        ["weekends"]
-    );
-    assert_eq!(
-        route
-            .active_time_intervals
-            .iter()
-            .map(|t| t.name())
-            .collect::<Vec<_>>(),
-        ["business-hours"]
-    );
     let group_labels = route.group_labels(&labels);
     assert_eq!(
         group_labels,
@@ -183,12 +145,7 @@ time_intervals:
 #[test]
 fn groups_by_all_or_no_labels_and_quotes_values_as_json() {
     let router = parse(
-        r#"
-route:
-  name: fallback
-  receivers: {slack: default}
-  group_by: ['...']
-"#,
+        "route: {name: fallback, group_by: ['...']}",
         r#"route:
   name: root
   routes:
@@ -217,12 +174,7 @@ route:
 #[test]
 fn delimiters_in_labels_and_node_names_cannot_merge_groups() {
     let router = parse(
-        r#"
-route:
-  name: fallback
-  receivers: {slack: default}
-  group_by: ['...']
-"#,
+        "route: {name: fallback, group_by: ['...']}",
         r#"route:
   name: root
   routes:

@@ -1,16 +1,17 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use alertmanager::alerts::{Alert, LabelSet};
 use alertmanager::config;
+use alertmanager::pipeline::{App, Pipeline, ReloadError};
 use alertmanager::queue::{Notification, NotificationQueue, PublishError};
+use alertmanager::server;
 use alertmanager::store::{
     NotificationEntry, NotificationLog, Outbox, Silence, SilenceStore, StateStore, Store,
     StoreError,
 };
 use alertmanager::time::{SystemClock, TokioClock};
-use alertmanager::{pipeline::App, server};
 use axum::Router;
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -125,23 +126,21 @@ struct TestApp {
 }
 
 impl TestApp {
-    async fn start() -> Self {
-        Self::start_with_flush_gate(None).await
+    fn start() -> Self {
+        Self::start_with_flush_gate(None)
     }
 
-    async fn start_with_flush_gate(gate: Option<Arc<Notify>>) -> Self {
+    fn start_with_flush_gate(gate: Option<Arc<Notify>>) -> Self {
         Self::configured(gate, None, |file| {
             write_team(file, DATA);
             std::fs::write(file, YAML).unwrap();
-            config::load(file).unwrap()
         })
-        .await
     }
 
-    async fn configured(
+    fn configured(
         flush_gate: Option<Arc<Notify>>,
         gate: Option<Arc<Notify>>,
-        configure: impl FnOnce(&std::path::Path) -> config::Config,
+        configure: impl FnOnce(&Path),
     ) -> Self {
         let (sender, deliveries) = mpsc::unbounded_channel();
         struct TestQueue {
@@ -162,7 +161,8 @@ impl TestApp {
         }
         let dir = tempfile::tempdir().unwrap();
         let config_file = dir.path().join("alertmanager.yml");
-        let config = configure(&config_file);
+        configure(&config_file);
+        let config = config::load(&config_file).unwrap();
         let store = Store::in_memory();
         let records = store.clone();
         let store: Arc<dyn StateStore> = match flush_gate {
@@ -187,6 +187,22 @@ impl TestApp {
         }
     }
 
+    async fn reload_until_draining(
+        &self,
+        original: &Pipeline,
+    ) -> JoinHandle<Result<config::ReloadReport, ReloadError>> {
+        let app = self.app.clone();
+        let reload = tokio::spawn(async move { app.reload().await });
+        timeout(TEST_TIMEOUT, async {
+            while !original.is_draining() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("reload did not start draining");
+        reload
+    }
+
     async fn deliver(&mut self) -> Value {
         timeout(TEST_TIMEOUT, self.deliveries.recv())
             .await
@@ -195,7 +211,7 @@ impl TestApp {
     }
 }
 
-fn write_team(file: &std::path::Path, team: &str) {
+fn write_team(file: &Path, team: &str) {
     let dir = file.parent().unwrap().join("teams/data");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("alertmanager.yml"), team).unwrap();
@@ -239,9 +255,7 @@ async fn a_stalled_queue_does_not_block_reload_or_other_groups() {
     let mut server = TestApp::configured(None, Some(gate.clone()), |file| {
         write_team(file, DATA);
         std::fs::write(file, YAML.replace("1h", "100ms")).unwrap();
-        config::load(file).unwrap()
-    })
-    .await;
+    });
     let mut a = firing_alert("A");
     server.app.ingest(vec![a.clone()]).await.unwrap();
     let first = server.deliver().await;
@@ -276,7 +290,7 @@ async fn a_stalled_queue_does_not_block_reload_or_other_groups() {
 
 #[tokio::test]
 async fn reload_keeps_pending_resolved_notification() {
-    let mut server = TestApp::start().await;
+    let mut server = TestApp::start();
     std::fs::write(&server.config_file, YAML.replace("1h", "300ms")).unwrap();
     server.app.reload().await.unwrap();
     let mut alert = firing_alert("DatabaseDown");
@@ -308,7 +322,7 @@ async fn reload_keeps_pending_resolved_notification() {
 
 #[tokio::test]
 async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_working() {
-    let mut server = TestApp::start().await;
+    let mut server = TestApp::start();
     let http = HttpServer::start(server::routes(server.app.clone())).await;
     let client = Client::builder().no_proxy().build().unwrap();
     server
@@ -322,7 +336,7 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
     server.app.reload().await.unwrap();
     let reloaded = server.app.active_pipeline().await;
     assert!(!Arc::ptr_eq(&original, &reloaded));
-    assert_eq!(reloaded.groups().len(), 1);
+    assert_eq!(reloaded.group_count(), 1);
     assert!(
         timeout(Duration::from_millis(150), server.deliveries.recv())
             .await
@@ -369,7 +383,7 @@ async fn unchanged_reload_deduplicates_and_invalid_reload_leaves_pipeline_workin
 
 #[tokio::test]
 async fn server_and_cli_omit_unknown_config_values_from_diagnostics() {
-    let server = TestApp::start().await;
+    let server = TestApp::start();
     let config = format!("{YAML}receivers: [{{token: private-token}}]");
     std::fs::write(&server.config_file, config).unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_amtool"))
@@ -394,7 +408,7 @@ async fn server_and_cli_omit_unknown_config_values_from_diagnostics() {
 #[tokio::test]
 async fn ingestion_during_drain_merges_into_replacement_groups() {
     let gate = Arc::new(Notify::new());
-    let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
+    let mut server = TestApp::start_with_flush_gate(Some(gate.clone()));
     let http = HttpServer::start(server::routes(server.app.clone())).await;
     let original = server.app.active_pipeline().await;
     server.app.ingest(vec![firing_alert("A")]).await.unwrap();
@@ -416,15 +430,7 @@ async fn ingestion_during_drain_merges_into_replacement_groups() {
         DATA.replace("'true'", "'false'"),
     )
     .unwrap();
-    let app = server.app.clone();
-    let reload = tokio::spawn(async move { app.reload().await });
-    timeout(TEST_TIMEOUT, async {
-        while !original.is_draining() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let reload = server.reload_until_draining(&original).await;
 
     // A response must arrive while A still owns the local flush gate.
     let client = Client::builder()
@@ -529,7 +535,7 @@ async fn ingestion_during_drain_merges_into_replacement_groups() {
 #[tokio::test]
 async fn cancelled_reload_waiter_does_not_interrupt_handoff() {
     let gate = Arc::new(Notify::new());
-    let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
+    let mut server = TestApp::start_with_flush_gate(Some(gate.clone()));
     let http = HttpServer::start(server::routes(server.app.clone())).await;
     let original = server.app.active_pipeline().await;
     server
@@ -539,15 +545,7 @@ async fn cancelled_reload_waiter_does_not_interrupt_handoff() {
         .unwrap();
     assert_eq!(server.deliver().await["status"], "firing");
 
-    let app = server.app.clone();
-    let waiter = tokio::spawn(async move { app.reload().await });
-    timeout(TEST_TIMEOUT, async {
-        while !original.is_draining() {
-            sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("reload did not start");
+    let waiter = server.reload_until_draining(&original).await;
 
     waiter.abort();
     let client = Client::builder().no_proxy().build().unwrap();
@@ -585,8 +583,7 @@ async fn cancelled_reload_waiter_does_not_interrupt_handoff() {
     })
     .await
     .unwrap();
-    assert!(!Arc::ptr_eq(&original, &replacement));
-    assert_eq!(replacement.groups().len(), 1);
+    assert_eq!(replacement.group_count(), 1);
     server.app.shutdown().await;
 }
 
@@ -613,16 +610,7 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
         "teams_dir: teams\nroute: {name: fallback, receivers: {slack: db}}",
     )
     .unwrap();
-    let (queue, _events) = alertmanager::queue::in_memory(32.try_into().unwrap());
-    let app = App::new(
-        file.clone(),
-        config::load(&file).unwrap(),
-        store.clone(),
-        Arc::new(TokioClock::new(now)),
-        Url::parse(EXTERNAL_URL).unwrap(),
-        Duration::from_secs(3600),
-        queue,
-    );
+    let (app, _events) = app_with_clock(&file, now, store.clone(), 3600);
     let mut resolved = firing_alert("DatabaseDown");
     resolved.starts_at = now - TimeDelta::seconds(10);
     resolved.ends_at = now;
@@ -641,7 +629,7 @@ async fn maintenance_removes_resolved_alerts_and_purges_expired_records() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_ingestion_publishes_the_last_store_revision() {
-    let server = TestApp::start().await;
+    let server = TestApp::start();
     const WRITERS: u64 = 32;
     let mut writers = tokio::task::JoinSet::new();
     let end = Utc::now();
@@ -682,16 +670,7 @@ async fn no_dead_source_after_reload() {
     write_team(&file, DATA);
     std::fs::write(&file,"teams_dir: teams\nroute: {name: fallback, receivers: {slack: db}, group_wait: 3m}\ninhibit_rules:\n  - selector: 'source.labels.alertname == \"Source\" && target.labels.alertname == \"Target\"'\n").unwrap();
     let now = DateTime::UNIX_EPOCH;
-    let (queue, _events) = alertmanager::queue::in_memory(32.try_into().unwrap());
-    let app = App::new(
-        file.clone(),
-        config::load(&file).unwrap(),
-        Arc::new(Store::in_memory()),
-        Arc::new(TokioClock::new(now)),
-        Url::parse(EXTERNAL_URL).unwrap(),
-        Duration::from_secs(3600),
-        queue,
-    );
+    let (app, _events) = app_with_clock(&file, now, Arc::new(Store::in_memory()), 3600);
     let mut alert = firing_alert("Source");
     alert.starts_at = now - TimeDelta::seconds(1);
     alert.ends_at = now;
@@ -708,29 +687,22 @@ async fn no_dead_source_after_reload() {
         weak.upgrade().is_none(),
         "resolved source retained after dispatcher and store released it"
     );
+    app.shutdown().await;
 }
 
 #[tokio::test]
 async fn shutdown_during_drain_never_installs_replacement() {
     let gate = Arc::new(Notify::new());
-    let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
+    let mut server = TestApp::start_with_flush_gate(Some(gate.clone()));
     let original = server.app.active_pipeline().await;
     server.app.ingest(vec![firing_alert("A")]).await.unwrap();
     server.deliver().await;
-    let app = server.app.clone();
-    let reload = tokio::spawn(async move { app.reload().await });
-    timeout(TEST_TIMEOUT, async {
-        while !original.is_draining() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let reload = server.reload_until_draining(&original).await;
     server.app.begin_shutdown();
     gate.notify_one();
     assert!(matches!(
         reload.await.unwrap(),
-        Err(alertmanager::pipeline::ReloadError::ShuttingDown)
+        Err(ReloadError::ShuttingDown)
     ));
     assert!(Arc::ptr_eq(&original, &server.app.active_pipeline().await));
     server.app.shutdown().await;
@@ -763,16 +735,7 @@ route:
 "#,
     );
     let now = Utc::now();
-    let (queue, _events) = alertmanager::queue::in_memory(32.try_into().unwrap());
-    let app = App::new(
-        file.clone(),
-        config::load(&file).unwrap(),
-        Arc::new(Store::in_memory()),
-        Arc::new(TokioClock::new(now)),
-        Url::parse(EXTERNAL_URL).unwrap(),
-        Duration::from_secs(3600),
-        queue,
-    );
+    let (app, _events) = app_with_clock(&file, now, Arc::new(Store::in_memory()), 3600);
     let mut a = firing_alert("A");
     app.ingest(vec![a.clone()]).await.unwrap();
     sleep(Duration::from_secs(2)).await;
@@ -817,9 +780,7 @@ route:
             )
             .unwrap();
         }
-        config::load(main).unwrap()
-    })
-    .await;
+    });
     let app = recorder.app.clone();
     let http = HttpServer::start(server::routes(app.clone())).await;
     let preview = Client::builder()
@@ -904,16 +865,7 @@ async fn pending_resolution_belongs_to_its_branch_across_refire_and_reload() {
 "#;
         write_team(&file, team);
         let now = Utc::now();
-        let (queue, mut events) = alertmanager::queue::in_memory(32.try_into().unwrap());
-        let app = App::new(
-            file.clone(),
-            config::load(&file).unwrap(),
-            Arc::new(Store::in_memory()),
-            Arc::new(TokioClock::new(now)),
-            Url::parse(EXTERNAL_URL).unwrap(),
-            Duration::from_secs(3600),
-            queue,
-        );
+        let (app, mut events) = app_with_clock(&file, now, Arc::new(Store::in_memory()), 3600);
         let live = firing_alert("A");
         let mut ended = live.clone();
         ended.ends_at = now;
@@ -951,6 +903,25 @@ async fn pending_resolution_belongs_to_its_branch_across_refire_and_reload() {
     }
 }
 
+fn app_with_clock(
+    file: &Path,
+    now: DateTime<Utc>,
+    store: Arc<Store>,
+    retention: u64,
+) -> (App, mpsc::Receiver<Arc<Notification>>) {
+    let (queue, events) = alertmanager::queue::in_memory(32.try_into().unwrap());
+    let app = App::new(
+        file.to_owned(),
+        config::load(file).unwrap(),
+        store,
+        Arc::new(TokioClock::new(now)),
+        Url::parse(EXTERNAL_URL).unwrap(),
+        Duration::from_secs(retention),
+        queue,
+    );
+    (app, events)
+}
+
 fn timed_app(
     retention: u64,
     wait: u64,
@@ -971,18 +942,7 @@ route:
 "
     );
     std::fs::write(&file, yaml).unwrap();
-    let now = Utc::now();
-    let (queue, events) = alertmanager::queue::in_memory(32.try_into().unwrap());
-    let app = App::new(
-        file.clone(),
-        config::load(&file).unwrap(),
-        Arc::new(Store::in_memory()),
-        Arc::new(TokioClock::new(now)),
-        Url::parse(EXTERNAL_URL).unwrap(),
-        Duration::from_secs(retention),
-        queue,
-    );
-    (app, events)
+    app_with_clock(&file, Utc::now(), Arc::new(Store::in_memory()), retention)
 }
 
 #[tokio::test(start_paused = true)]
@@ -1065,18 +1025,9 @@ async fn longer_intervals_renew_history_without_an_extra_publication() {
         std::fs::write(&path, yaml).unwrap()
     };
     write(1, 2);
-    let (queue, mut events) = alertmanager::queue::in_memory(32.try_into().unwrap());
     let store = Arc::new(Store::in_memory());
     let now = Utc::now();
-    let app = App::new(
-        path.clone(),
-        config::load(&path).unwrap(),
-        store.clone(),
-        Arc::new(TokioClock::new(now)),
-        Url::parse(EXTERNAL_URL).unwrap(),
-        Duration::from_secs(1),
-        queue,
-    );
+    let (app, mut events) = app_with_clock(&path, now, store.clone(), 1);
     let mut a = firing_alert("A");
     app.ingest(vec![a.clone()]).await.unwrap();
     let event = events.recv().await.unwrap();
@@ -1102,7 +1053,7 @@ async fn longer_intervals_renew_history_without_an_extra_publication() {
 #[tokio::test(start_paused = true)]
 async fn replay_during_resolution_commit_does_not_publish_twice() {
     let gate = Arc::new(Notify::new());
-    let mut server = TestApp::start_with_flush_gate(Some(gate.clone())).await;
+    let mut server = TestApp::start_with_flush_gate(Some(gate.clone()));
     let mut a = firing_alert("A");
     server.app.ingest(vec![a.clone()]).await.unwrap();
     assert_eq!(server.deliver().await["status"], "firing");

@@ -6,8 +6,6 @@ pub use crate::config::RouteConfig as Route;
 use crate::config::{Config, TeamRoot};
 use crate::selector::{EvalError, LabelMap};
 use crate::selector_diagnostics::{Reporter, SelectorKind};
-#[cfg(test)]
-use crate::team::TeamId;
 
 /// A direct route and the group it selects. Live dispatch uses the same target.
 #[derive(Clone)]
@@ -29,7 +27,7 @@ impl Target {
 }
 
 pub struct Router {
-    root: Arc<Route>,
+    fallback: Arc<Route>,
     teams: Vec<Arc<TeamRoot>>,
     reporter: Reporter,
 }
@@ -41,7 +39,7 @@ impl Router {
 
     pub(crate) fn configured(config: &Config, reporter: Reporter) -> Self {
         Self {
-            root: config.route.clone(),
+            fallback: config.route.clone(),
             teams: config
                 .teams
                 .values()
@@ -52,16 +50,12 @@ impl Router {
     }
 
     #[cfg(test)]
-    pub(super) fn from_roots<'a>(
-        general: &Route,
-        teams: impl Iterator<Item = (&'a TeamId, &'a Route)>,
-        reporter: Reporter,
-    ) -> Self {
-        Self {
-            root: general.clone().into_fallback(),
-            teams: teams.map(|(id, team)| team.clone().into_team(id)).collect(),
-            reporter,
-        }
+    pub(super) fn for_test(fallback: Route, teams: Vec<Arc<TeamRoot>>) -> Arc<Self> {
+        Arc::new(Self {
+            fallback: fallback.into_fallback(),
+            teams,
+            reporter: Reporter::default(),
+        })
     }
 
     // An already owed resolution is independent of current sibling stopping.
@@ -70,7 +64,7 @@ impl Router {
         let mut index = |node: &'a Arc<Route>| {
             routes.insert(node.id.as_str(), node);
         };
-        self.root.visit(&mut index);
+        index(&self.fallback);
         for team in &self.teams {
             team.visit(&mut index);
         }
@@ -103,22 +97,9 @@ impl Router {
             collect_children(&team.routes, &map, &mut matches, &mut on_error);
         }
         if matches.is_empty() {
-            collect_matches(&self.root, &map, &mut matches, &mut on_error);
+            matches.push(self.fallback.clone());
         }
         matches
-    }
-}
-
-fn collect_matches(
-    route: &Arc<Route>,
-    labels: &LabelMap,
-    matches: &mut Vec<Arc<Route>>,
-    on_error: &mut impl FnMut(&Route, &EvalError),
-) {
-    let before = matches.len();
-    collect_children(&route.routes, labels, matches, on_error);
-    if matches.len() == before {
-        matches.push(route.clone());
     }
 }
 
@@ -135,11 +116,16 @@ fn collect_children(
                 .inspect_err(|error| on_error(child, error))
                 .unwrap_or(false)
         });
-        if matched {
-            collect_matches(child, labels, matches, on_error);
-            if !child.continue_matching {
-                break;
-            }
+        if !matched {
+            continue;
+        }
+        let before = matches.len();
+        collect_children(&child.routes, labels, matches, on_error);
+        if matches.len() == before {
+            matches.push(child.clone());
+        }
+        if !child.continue_matching {
+            break;
         }
     }
 }

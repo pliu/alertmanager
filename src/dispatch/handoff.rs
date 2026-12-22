@@ -1,9 +1,24 @@
 //! Preserve membership and scheduling across a configuration change.
-use super::{Alerts, DispatchMode, Dispatcher, Group, Target, keep_latest};
+use super::{DispatchMode, Dispatcher, Group, Target};
 use crate::alerts::{Alert, Fingerprint};
 use chrono::{DateTime, Utc};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
+
+type Alerts = BTreeMap<Fingerprint, Arc<Alert>>;
+
+fn keep_latest(alerts: &mut Alerts, alert: Arc<Alert>) {
+    use std::collections::btree_map::Entry;
+    match alerts.entry(alert.labels.fingerprint()) {
+        Entry::Vacant(slot) => {
+            slot.insert(alert);
+        }
+        Entry::Occupied(mut slot) if slot.get().revision < alert.revision => {
+            slot.insert(alert);
+        }
+        Entry::Occupied(_) => {}
+    }
+}
 
 pub(crate) type Deadlines = BTreeMap<String, Schedule>;
 
@@ -162,15 +177,6 @@ impl Dispatcher {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(super) async fn stop_and_collect(&self, grace: Duration) -> Vec<Arc<Alert>> {
-        self.begin_drain(grace);
-        self.mode.closed().await;
-        let (held, _) = self.preflight(self.state.clock.now());
-        self.state.groups().clear();
-        held.into_values().collect()
-    }
-
     /// Reconcile only inherited revisions with the old dispatcher's final
     /// snapshot. It never saw submissions accepted after preflight.
     pub(crate) fn activate(&self, deadlines: &Deadlines) {
@@ -190,11 +196,7 @@ impl Dispatcher {
 
 #[test]
 fn reconciliation_retains_only_pending_live_and_new_members_without_starting_timers() {
-    use super::{
-        Router,
-        tests::{alert, at, route},
-    };
-    let router = Router::from_roots(&route(5, 8), std::iter::empty(), Default::default());
+    use super::tests::{alert, at, route};
     let pending = alert("pending", 1, 0, 2);
     let delivered = alert("delivered", 2, 0, 2);
     let live = alert("live", 3, 0, 50);
@@ -203,7 +205,7 @@ fn reconciliation_retains_only_pending_live_and_new_members_without_starting_tim
         next_flush: None,
         labels: BTreeMap::new(),
         initial_wake: Some(Arc::default()),
-        route: router.find(&pending.labels).pop().unwrap(),
+        route: route(5, 8).into_fallback(),
         members: BTreeMap::new(),
     };
     group.insert(pending.clone(), true);
