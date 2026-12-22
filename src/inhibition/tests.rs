@@ -15,6 +15,7 @@ fn alert(pairs: &[(&str, &str)], revision: u64, end_seconds: i64) -> Arc<Alert> 
         starts_at: NOW - TimeDelta::seconds(1),
         ends_at: NOW + TimeDelta::seconds(end_seconds),
         ends_at_defaulted: false,
+        refired: false,
         updated_at: NOW,
         revision,
     })

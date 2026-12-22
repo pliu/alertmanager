@@ -19,6 +19,9 @@ pub struct Alert {
     /// Whether the stored deadline came from resolve_timeout.
     #[serde(skip)]
     pub ends_at_defaulted: bool,
+    /// This incident followed a locally observed resolution of the same labels.
+    #[serde(skip)]
+    pub refired: bool,
     #[serde(with = "crate::time::rfc3339_millis")]
     pub updated_at: DateTime<Utc>,
     #[serde(skip)]
@@ -53,9 +56,16 @@ impl Alert {
             starts_at,
             ends_at,
             ends_at_defaulted: end.is_none(),
+            refired: false,
             updated_at: now,
             revision: 0,
         })
+    }
+
+    // A refresh can arrive before any branch has flushed the refire.
+    // Keep the evidence on every revision of this firing incident.
+    pub(crate) fn follows_resolution(&self, previous: &Self, now: DateTime<Utc>) -> bool {
+        self.is_firing(now) && (previous.refired || !previous.is_firing(now))
     }
 
     /// Compare resolutions for one fingerprint. An absent start on a
@@ -106,6 +116,7 @@ impl StoreState {
             {
                 return Arc::clone(existing);
             }
+            alert.refired = alert.follows_resolution(existing, now);
             alert.starts_at = alert.merged_start(existing, now);
             // Keep the explicit deadline on ties so a subsequent refresh
             // without an end time cannot shorten it.
@@ -278,6 +289,7 @@ mod tests {
             starts_at: now() + TimeDelta::seconds(start),
             ends_at: now() + TimeDelta::seconds(end),
             ends_at_defaulted: defaulted,
+            refired: false,
             updated_at: DateTime::UNIX_EPOCH,
             revision: 0,
         }

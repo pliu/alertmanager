@@ -931,6 +931,28 @@ async fn restart_reopens_a_group_when_an_unseen_sibling_returns() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn restart_ignores_resolution_after_a_deduplicated_refire() {
+    let mut s = start().await;
+    let now = Utc::now();
+    let mut previous = alert("a");
+    previous["startsAt"] = json!((now - TimeDelta::minutes(1)).to_rfc3339());
+    s.ingest(std::slice::from_ref(&previous)).await;
+    expect_delivery(&mut s, PRIMARY, "firing", &["a"]).await;
+    let old = resolved(previous, now - TimeDelta::seconds(10));
+    let mut current = alert("a");
+    current["startsAt"] = json!(now.to_rfc3339());
+    s.ingest(&[old.clone(), current.clone(), alert("a")]).await;
+    s.expect_quiet().await;
+    s.stop().await;
+    s.start().await;
+    s.ingest(&[old]).await;
+    s.expect_quiet().await;
+    s.ingest(&[resolved(current, Utc::now())]).await;
+    expect_delivery(&mut s, PRIMARY, "resolved", &["a"]).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn restart_ignores_resolution_from_a_previous_incident() {
     let mut s = start().await;
     let now = Utc::now();

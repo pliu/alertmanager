@@ -66,7 +66,10 @@ pub(super) fn transition(
         let next = deadline(at, flush.route.group_interval).timestamp_millis();
         if !flush.alerts.iter().any(|a| {
             a.is_firing(at)
-                && member(a.labels.fingerprint()).is_some_and(|m| m.expires_at_ms <= next)
+                && member(a.labels.fingerprint()).is_some_and(|m| {
+                    m.expires_at_ms <= next
+                        || (a.refired && a.starts_at.timestamp_millis() > m.starts_at_ms)
+                })
         }) {
             return None;
         }
@@ -124,12 +127,19 @@ pub(super) fn transition(
                     needs_announcement: false,
                 },
             );
-        } else if let Some(m) = next.firing.get_mut(&fp) {
-            m.expires_at_ms = observed.timestamp_millis();
         }
     }
-    for fp in &alerts.muted_firing {
-        if let Some(m) = next.firing.get_mut(fp) {
+    // Muted members and deduplicated firings can advance incident history
+    // without publishing or resetting the group's repeat timer.
+    for a in alerts
+        .muted_firing
+        .iter()
+        .chain(alerts.firing.iter().filter(|_| !send))
+    {
+        if let Some(m) = next.firing.get_mut(&a.labels.fingerprint()) {
+            if a.refired {
+                m.starts_at_ms = m.starts_at_ms.max(a.starts_at.timestamp_millis());
+            }
             m.needs_announcement |= send;
             m.expires_at_ms = observed.timestamp_millis();
         }

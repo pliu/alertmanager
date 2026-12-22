@@ -4,7 +4,7 @@ mod transition;
 use std::{sync::Arc, time::Duration};
 
 use crate::{
-    alerts::{Alert, Fingerprint},
+    alerts::Alert,
     dispatch::{Flush, FlushError, FlushOutcome, Flusher},
     notification_event::Notification,
     silences::Silences,
@@ -52,7 +52,7 @@ struct FlushAlerts {
     firing: Vec<Arc<Alert>>,
     resolved: Vec<Arc<Alert>>,
     muted_resolved: Vec<Arc<Alert>>,
-    muted_firing: Vec<Fingerprint>,
+    muted_firing: Vec<Arc<Alert>>,
 }
 
 fn normalize_external_url(url: &Url) -> String {
@@ -103,7 +103,7 @@ impl Notifier {
                     (true, false) => classified.firing.push(alert.clone()),
                     (false, false) => classified.resolved.push(alert.clone()),
                     (false, true) => classified.muted_resolved.push(alert.clone()),
-                    (true, true) => classified.muted_firing.push(alert.labels.fingerprint()),
+                    (true, true) => classified.muted_firing.push(alert.clone()),
                 }
             }
             if batch.len() == 64 {

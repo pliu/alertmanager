@@ -259,14 +259,15 @@ impl Dispatcher {
                 // A slow branch can still hold a pending resolution after
                 // AlertStore garbage collection forgot its revision.
                 let mut member = alert.clone();
-                if !member.is_firing(now)
-                    && let Some(old) = group.members.get(&member.labels.fingerprint())
-                {
+                if let Some(old) = group.members.get(&member.labels.fingerprint()) {
+                    if !member.refired && member.follows_resolution(&old.alert, now) {
+                        Arc::make_mut(&mut member).refired = true;
+                    }
                     if member.repeats_resolution(&old.alert, now) {
                         continue;
                     }
                     let start = member.merged_start(&old.alert, now);
-                    if start != member.starts_at {
+                    if !member.is_firing(now) && start != member.starts_at {
                         Arc::make_mut(&mut member).starts_at = start;
                     }
                 }

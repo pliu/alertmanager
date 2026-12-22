@@ -33,6 +33,7 @@ fn alert(node: &str, start: i64, end: i64) -> Arc<Alert> {
         starts_at: at(start),
         ends_at: at(end),
         ends_at_defaulted: false,
+        refired: false,
         updated_at: at(start),
         revision: 0,
     })
@@ -402,7 +403,7 @@ fn a_sibling_publication_does_not_forget_muted_firings() {
     let group = flush(vec![a.clone(), b.clone(), hidden.clone()], at(5));
     let classified = FlushAlerts {
         firing: vec![b.clone()],
-        muted_firing: vec![a.labels.fingerprint(), hidden.labels.fingerprint()],
+        muted_firing: vec![a.clone(), hidden.clone()],
         ..Default::default()
     };
     let saved = transition(&group, &classified, Some(&old), at(5), REPEAT)
@@ -530,4 +531,25 @@ fn omits_large_members_and_accounts_for_changes_in_truncation_digits() {
     assert_eq!(actual, expected);
     assert_eq!(actual.firing_count, 11);
     assert_eq!(snapshot(limit - 1).truncated_alerts, 10);
+}
+
+#[test]
+fn deduplicated_refire_advances_history_but_a_restart_refresh_does_not() {
+    let old = alert("a", -1, 1);
+    let history = announced(std::slice::from_ref(&old));
+    let mut new = alert("a", 5, 60);
+    assert!(run(Some(&history), &[new.clone()], &[], &[], 10).is_none());
+    Arc::make_mut(&mut new).refired = true;
+    let change = run(Some(&history), &[new], &[], &[], 10).unwrap();
+    assert!(change.outgoing.is_empty());
+    assert_eq!(change.next.notified_at, history.notified_at);
+    assert!(run(Some(&change.next), &[], &[old], &[], 12).is_none());
+    let resolved = alert("a", 5, 15);
+    assert_eq!(
+        run(Some(&change.next), &[], &[resolved], &[], 20)
+            .unwrap()
+            .outgoing
+            .len(),
+        1
+    );
 }
