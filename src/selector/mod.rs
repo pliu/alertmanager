@@ -71,7 +71,7 @@ impl Selector {
         guard_value(&mut expression);
 
         let empty = LabelSet::empty();
-        validate_result(&expression, &AlertLabels(empty.label_map()), depth, &info)?;
+        validate_result(&expression, &AlertLabels(&empty.label_map()), depth, &info)?;
 
         Ok(Self {
             source: info.source,
@@ -85,11 +85,11 @@ impl Selector {
     }
 
     pub fn matches(&self, labels: &LabelSet) -> Result<bool, EvalError> {
-        evaluate_bool(
-            &self.expression,
-            &AlertLabels(labels.label_map()),
-            self.depth,
-        )
+        self.matches_map(&labels.label_map())
+    }
+
+    pub(crate) fn matches_map(&self, labels: &LabelMap) -> Result<bool, EvalError> {
+        evaluate_bool(&self.expression, &AlertLabels(labels), self.depth)
     }
 }
 

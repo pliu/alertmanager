@@ -126,6 +126,7 @@ impl TeamCache {
         reporter: &Reporter,
     ) -> Vec<Uuid> {
         use std::ops::Bound::{Excluded, Unbounded};
+        let mut map = None;
         for (&sequence, silence) in self
             .silences
             .range((Excluded(alert.checked_through), Unbounded))
@@ -133,7 +134,7 @@ impl TeamCache {
             let Some(selector) = &silence.selector else {
                 continue;
             };
-            match selector.matches(labels) {
+            match selector.matches_map(map.get_or_insert_with(|| labels.label_map())) {
                 Ok(true) => alert.matching.push(sequence),
                 Ok(false) => {}
                 Err(error) => reporter.report(

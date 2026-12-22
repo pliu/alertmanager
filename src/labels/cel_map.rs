@@ -10,12 +10,15 @@ pub struct LabelMap {
 
 impl LabelMap {
     pub fn new(labels: &BTreeMap<String, String>) -> Self {
-        let entries = labels
-            .iter()
+        Self::from_pairs(labels.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    }
+
+    pub(super) fn from_pairs<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
+        let entries = pairs
             .map(|(name, value)| {
                 (
-                    name.clone().into(),
-                    Box::new(CelString::from(value.clone())) as Box<dyn Val>,
+                    name.to_owned().into(),
+                    Box::new(CelString::from(value.to_owned())) as Box<dyn Val>,
                 )
             })
             .collect::<HashMap<_, _>>();

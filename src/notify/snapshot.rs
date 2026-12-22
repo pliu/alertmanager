@@ -32,10 +32,10 @@ impl Notification {
         let mut common_labels = BTreeMap::new();
         let mut common_annotations = BTreeMap::new();
         if let Some(((_, first), rest)) = ordered.split_first() {
-            common_labels = first.labels.as_map().clone();
+            common_labels = first.labels.to_map();
             common_annotations = first.annotations.clone();
             for (_, alert) in rest {
-                common_labels.retain(|name, value| alert.labels.as_map().get(name) == Some(value));
+                common_labels.retain(|name, value| alert.labels.get(name) == value);
                 common_annotations.retain(|name, value| alert.annotations.get(name) == Some(value));
             }
         }
@@ -93,7 +93,12 @@ impl Notification {
                 } else {
                     Status::Firing
                 },
-                labels: member_fields(alert.labels.as_map(), &event.common_labels),
+                labels: alert
+                    .labels
+                    .iter()
+                    .filter(|(name, _)| !event.common_labels.contains_key(*name))
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
                 annotations: member_fields(&alert.annotations, &event.common_annotations),
                 starts_at: alert.starts_at,
                 ends_at: alert.ends_at,

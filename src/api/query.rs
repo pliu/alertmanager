@@ -89,9 +89,13 @@ impl AlertQuery {
     }
 
     pub(super) fn matches_labels(&self, labels: &LabelSet) -> bool {
+        if self.filters.is_empty() {
+            return true;
+        }
+        let map = labels.label_map();
         self.filters
             .iter()
-            .all(|selector| selector.matches(labels).unwrap_or(false))
+            .all(|selector| selector.matches_map(&map).unwrap_or(false))
     }
 
     pub(super) fn matches_receivers<'a>(

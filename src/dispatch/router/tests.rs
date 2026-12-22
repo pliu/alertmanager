@@ -201,7 +201,7 @@ route:
     let all = labels(&[("z", "last"), ("a", "quote\"\nline\\")]);
     let routes = router.find(&all);
     let group_labels = routes[0].group_labels(&all);
-    assert_eq!(&group_labels, all.as_map());
+    assert_eq!(&group_labels, &all.to_map());
     assert_eq!(
         routes[0].group_key(&group_labels),
         r#"shared/fallback:{a="quote\"\nline\\", z="last"}"#
@@ -242,8 +242,8 @@ route:
         ["team/test/node:%7B", "team/test/node:%257B"]
     );
     assert_ne!(
-        routes[0].group_key(first.as_map()),
-        routes[0].group_key(second.as_map())
+        routes[0].group_key(&first.to_map()),
+        routes[0].group_key(&second.to_map())
     );
 }
 

@@ -59,6 +59,9 @@ impl PairSelector {
     }
 
     pub fn source_matches(&self, source: &LabelSet) -> Result<bool, EvalError> {
+        if self.source_filter.is_none() {
+            return Ok(true);
+        }
         self.part_matches(
             self.source_filter.as_ref(),
             &PairLabels {
@@ -69,6 +72,9 @@ impl PairSelector {
     }
 
     pub fn target_matches(&self, target: &LabelSet) -> Result<bool, EvalError> {
+        if self.target_filter.is_none() {
+            return Ok(true);
+        }
         self.part_matches(
             self.target_filter.as_ref(),
             &PairLabels {
@@ -90,7 +96,7 @@ impl PairSelector {
     fn part_matches(
         &self,
         part: Option<&IdedExpr>,
-        labels: &PairLabels<'_>,
+        labels: &PairLabels,
     ) -> Result<bool, EvalError> {
         part.map_or(Ok(true), |expression| {
             evaluate_bool(expression, labels, self.depth)
@@ -98,13 +104,13 @@ impl PairSelector {
     }
 }
 
-struct PairLabels<'a> {
-    source: Option<&'a LabelMap>,
-    target: Option<&'a LabelMap>,
+struct PairLabels {
+    source: Option<LabelMap>,
+    target: Option<LabelMap>,
 }
 
-impl<'a> PairLabels<'a> {
-    fn new(source: &'a LabelSet, target: &'a LabelSet) -> Self {
+impl PairLabels {
+    fn new(source: &LabelSet, target: &LabelSet) -> Self {
         Self {
             source: Some(source.label_map()),
             target: Some(target.label_map()),
@@ -112,11 +118,11 @@ impl<'a> PairLabels<'a> {
     }
 }
 
-impl VariableResolver for PairLabels<'_> {
+impl VariableResolver for PairLabels {
     fn resolve<'b>(&'b self, variable: &str) -> Option<CowVal<'b, 'b>> {
         let labels = match variable {
-            SOURCE_LABELS => self.source,
-            TARGET_LABELS => self.target,
+            SOURCE_LABELS => self.source.as_ref(),
+            TARGET_LABELS => self.target.as_ref(),
             _ => None,
         }?;
         Some(CowVal::Borrowed(&labels.value))

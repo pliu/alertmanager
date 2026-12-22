@@ -115,12 +115,14 @@ impl RouteConfig {
     }
 
     pub fn group_labels(&self, labels: &LabelSet) -> BTreeMap<String, String> {
-        let labels = labels.as_map();
         match &self.group_by {
-            GroupBy::All => labels.clone(),
+            GroupBy::All => labels.to_map(),
             GroupBy::Labels(names) => names
                 .iter()
-                .filter_map(|name| labels.get(name).map(|value| (name.clone(), value.clone())))
+                .filter_map(|name| {
+                    let value = labels.get(name);
+                    (!value.is_empty()).then(|| (name.clone(), value.to_owned()))
+                })
                 .collect(),
         }
     }

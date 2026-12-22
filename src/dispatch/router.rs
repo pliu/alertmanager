@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::alerts::LabelSet;
 pub use crate::config::RouteConfig as Route;
 use crate::config::{Config, TeamRoot};
-use crate::selector::EvalError;
+use crate::selector::{EvalError, LabelMap};
 use crate::selector_diagnostics::{Reporter, SelectorKind};
 #[cfg(test)]
 use crate::team::TeamId;
@@ -95,13 +95,15 @@ impl Router {
         labels: &LabelSet,
         mut on_error: impl FnMut(&Route, &EvalError),
     ) -> Vec<Arc<Route>> {
+        // Reuse one temporary CEL map for every branch of every team.
+        let map = labels.label_map();
         let mut matches = Vec::new();
         // Team roots hold defaults only. Their branches carry all selectors.
         for team in &self.teams {
-            collect_children(&team.routes, labels, &mut matches, &mut on_error);
+            collect_children(&team.routes, &map, &mut matches, &mut on_error);
         }
         if matches.is_empty() {
-            collect_matches(&self.root, labels, &mut matches, &mut on_error);
+            collect_matches(&self.root, &map, &mut matches, &mut on_error);
         }
         matches
     }
@@ -109,7 +111,7 @@ impl Router {
 
 fn collect_matches(
     route: &Arc<Route>,
-    labels: &LabelSet,
+    labels: &LabelMap,
     matches: &mut Vec<Arc<Route>>,
     on_error: &mut impl FnMut(&Route, &EvalError),
 ) {
@@ -122,14 +124,14 @@ fn collect_matches(
 
 fn collect_children(
     branches: &[Arc<Route>],
-    labels: &LabelSet,
+    labels: &LabelMap,
     matches: &mut Vec<Arc<Route>>,
     on_error: &mut impl FnMut(&Route, &EvalError),
 ) {
     for child in branches {
         let matched = child.selector.as_ref().is_some_and(|selector| {
             selector
-                .matches(labels)
+                .matches_map(labels)
                 .inspect_err(|error| on_error(child, error))
                 .unwrap_or(false)
         });

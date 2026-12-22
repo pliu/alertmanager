@@ -240,7 +240,7 @@ fn snapshot_round_trips_with_frozen_status() {
     assert_eq!(json["alerts"][0]["endsAt"], "2026-01-01T10:01:40.000Z");
     assert_eq!(json["alerts"][0]["labels"], serde_json::json!({}));
     assert_eq!(json["alerts"][0]["annotations"], serde_json::json!({}));
-    assert_eq!(&event.common_labels, flush.alerts[0].labels.as_map());
+    assert_eq!(&event.common_labels, &flush.alerts[0].labels.to_map());
     assert_eq!(event.common_annotations, flush.alerts[0].annotations);
     assert_eq!(serde_json::from_value::<Notification>(json).unwrap(), event);
 }
@@ -293,7 +293,7 @@ fn message_includes_all_selected_alerts_and_computes_status_across_the_group() {
         );
         assert_eq!(member.labels.len(), 1);
         assert!(!member.annotations.contains_key("runbook"));
-        assert_eq!(&event.full_labels(member), expected.labels.as_map());
+        assert_eq!(&event.full_labels(member), &expected.labels.to_map());
         assert_eq!(event.full_annotations(member), expected.annotations);
     }
 
