@@ -34,20 +34,44 @@ async function check(page, base, root) {
   }
   await groups.nth(1).waitFor();
   assert.equal(await groups.count(), 2);
-  const owners = page.locator(".group-receiver");
-  assert.match(await owners.first().innerText(), /Team payments .*shared\/local/);
-  assert.match(await owners.nth(1).innerText(), /Team platform .*shared\/local/);
+  const owners = page.locator(".group-toggle .owner");
+  assert.match(await owners.first().innerText(), /payments/);
+  assert.match(await owners.nth(1).innerText(), /platform/);
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await page.getByRole("navigation", { name: "Teams" }).getByText("payments").click();
+  await groups.nth(1).waitFor({ state: "detached" });
+  await page.getByRole("navigation", { name: "Teams" }).getByText("All teams").click();
+  await groups.nth(1).waitFor();
+  await page.getByRole("button", { name: "Individual alerts" }).click();
+  await page.waitForURL(/view=individual/);
+  await groups.nth(1).waitFor({ state: "detached" });
+  assert.equal(await groups.count(), 1);
+  await group.click();
+  const routes = page.locator(".expanded .route");
+  assert.equal(await routes.count(), 2);
+  assert.match(await routes.first().innerText(), /payments \/ main.*shared\/local/s);
+  assert.match(await routes.nth(1).innerText(), /platform \/ main.*shared\/local/s);
+  const search = page.getByRole("searchbox");
+  await search.fill("platform/main");
+  await routes.nth(1).waitFor({ state: "detached" });
+  assert.match(await routes.first().innerText(), /platform/);
+  await search.fill("nothing-matches");
+  await page.getByText("No matching alerts").waitFor();
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await page.getByRole("button", { name: "Alert groups" }).click();
+  await groups.nth(1).waitFor();
   const picker = page.getByRole("combobox", { name: "Team" });
   const node = page.getByRole("combobox", { name: "Routing node" });
   assert.equal(await page.locator("#receiver").count(), 0);
   await node.selectOption("platform/main");
   await page.locator(".alert-totals dd").first().getByText("1", { exact: true }).waitFor();
-  assert.match(await owners.first().innerText(), /Team platform .*Node main/);
+  assert.match(await owners.first().innerText(), /platform/);
+  assert.equal(await group.locator(".node").innerText(), "main");
   assert.equal(new URLSearchParams(new URL(page.url()).hash.split("?")[1]).get("node"), "platform/main");
   await picker.selectOption("payments");
   await page.locator(".alert-totals dd").first().getByText("1", { exact: true }).waitFor();
   assert.equal(await groups.count(), 1);
-  await owners.filter({ hasText: "Team payments" }).waitFor();
+  await owners.filter({ hasText: "payments" }).waitFor();
   assert.equal(await node.inputValue(), "");
   assert.equal(await node.locator("option:checked").textContent(), "All nodes");
   await node.selectOption("payments/main");
@@ -135,14 +159,21 @@ async function check(page, base, root) {
   await page.getByText("No active silences.").waitFor();
   await picker.selectOption("payments");
   await page.locator(".silence-card").waitFor();
+  await search.fill("no match");
+  await page.getByText("No matching silences").waitFor();
+  await search.fill("maintenance");
+  await page.getByRole("link", { name: "View matching alerts" }).click();
+  await groups.filter({ hasText: "1 suppressed" }).waitFor();
+  assert.equal(await picker.inputValue(), "payments");
+  assert.equal(await page.locator("#filter").inputValue(), prefill);
   await page.goto(base + "/#/alerts");
-  await owners.filter({ hasText: "Team platform" }).waitFor();
+  await owners.filter({ hasText: "platform" }).waitFor();
   assert.equal(await owners.count(), 1);
   await page.locator(".filters-toggle").click();
   await page.getByLabel("Show silenced").check();
-  const suppressed = owners.filter({ hasText: "1 suppressed" });
+  const suppressed = groups.filter({ hasText: "1 suppressed" });
   await suppressed.waitFor();
-  assert.match(await suppressed.innerText(), /Team payments/);
+  assert.match(await suppressed.innerText(), /payments/);
   assert.equal(await owners.count(), 2);
   const list = async () => (await page.request.get(base + "/api/v2/silences")).json();
   const [{ id }] = await list();
@@ -162,7 +193,7 @@ async function check(page, base, root) {
     data: [{ labels: { alertname: "Unmatched", severity: "warning" } }],
   });
   await page.goto(base + "/#/alerts");
-  await page.locator(".group-receiver").filter({ hasText: "General fallback" }).waitFor();
+  await owners.filter({ hasText: "General fallback" }).waitFor();
   await picker.selectOption("shared");
   await owners.filter({ hasText: "General fallback" }).waitFor();
   assert.equal(await owners.count(), 1);
@@ -204,7 +235,7 @@ async function check(page, base, root) {
   await node.selectOption("");
   await groups.nth(1).waitFor();
   assert.equal(await picker.inputValue(), "payments");
-  assert.equal(await owners.filter({ hasText: "Team payments" }).count(), 2);
+  assert.equal(await owners.filter({ hasText: "payments" }).count(), 2);
   // A failed retry has different diagnostics from the last applied partial reload.
   await fs.rmdir(path.join(root, "teams/stray.bak"));
   await waitForConfig(c => c.rejectedReloadErrors?.length);
@@ -260,6 +291,8 @@ async function check(page, base, root) {
   await page.getByRole("link", { name: "Canary", exact: true }).click();
   const summary = page.locator(".canary-row");
   await summary.click();
+  assert.deepEqual(await summary.locator(".history-strip span").evaluateAll(
+    cells => cells.map(cell => cell.dataset.health)), ["healthy", "failed"]);
   assert.match(await summary.innerText(), /50% \(1\/2\)/);
   await page.getByText("Unexpected members").waitFor();
   const cells = page.locator(".canary-history tbody tr").first().locator("td");
@@ -268,6 +301,9 @@ async function check(page, base, root) {
   await page.getByText("Verified", { exact: true }).waitFor();
   await page.setViewportSize({ width: 320, height: 610 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await page.getByRole("link", { name: "View synthetic alerts" }).click();
+  await canary.first().waitFor();
+  assert.equal(await groups.count(), await canary.count());
   assert.deepEqual(errors, []);
 }
 

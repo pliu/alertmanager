@@ -69,7 +69,7 @@ Team roots supply timing and grouping defaults only. Declare `receivers` on indi
 
 Give every route a `name`, including the general fallback and each team root. Names must be unique within a tree. Different teams can reuse a name. Avoid slashes, control characters and surrounding whitespace. A group is identified by its team, node name and grouping labels. Editing a selector or moving a node within its team preserves history for matching groups. Renaming a delivery node changes its keys and can repeat firing notifications.
 
-Use the **Team** selector in the UI to filter alert groups and configuration. The selection stays in the URL when you switch between Alerts and Status. Choose **General fallback** for unmatched groups and general settings.
+Use the **Team** selector or desktop sidebar to scope Alerts, Silences and Status. Switch between **Alert groups** and **Individual alerts** to inspect routing and suppression across teams. The selected team stays in the URL. Choose **General fallback** for unmatched groups and general settings.
 
 On Alerts, select a team and leave **Routing node** set to **All nodes** to see groups across its entire tree. Selecting a node shows only groups it delivers directly, excluding its children. Changing teams resets the node selection. CEL and suppression filters still apply.
 

@@ -1,5 +1,6 @@
 import { html } from "../vendor/htm-preact.js";
 import { useApiResource } from "../api.js";
+import { Icon, PageHeading, Empty } from "../components/controls.js";
 import { LocalTime } from "../time.js";
 
 const scenarios = {
@@ -71,7 +72,13 @@ function Scenario({ scenario }) {
         <span><small>Last verified</small>${lastSuccess ? html`<${LocalTime} value=${lastSuccess} />` : "—"}</span>
         <span><small>Latest firing</small>${latency(slowest?.latencyMs)}
           ${slowest?.afterFlushMs != null && html`<small>${latency(slowest.afterFlushMs)} after flush</small>`}</span>
-        <span><small>Success rate</small>${completed ? `${Math.round(100 * passed / completed)}% (${passed}/${completed})` : "—"}</span>
+        <span><small>Success rate</small>${completed ? `${Math.round(100 * passed / completed)}% (${passed}/${completed})` : "—"}
+          <span class="history-strip" aria-label="Recent cycles, newest on the right">
+            ${cycles.slice(0, 30).reverse().map(cycle => html`
+              <span key=${cycle.id} data-health=${state(cycle)}
+                title=${new Date(cycle.startedAt).toLocaleString() + " · " + titles[state(cycle)]}></span>`)}
+          </span>
+        </span>
       </summary>
       <div class="canary-detail">
         <p>${description}</p>
@@ -87,31 +94,30 @@ function Scenario({ scenario }) {
 }
 
 export function Canary() {
-  const { data, loading, error, updatedAt } = useApiResource("canary", { interval: 5000, clearOnNotFound: true });
+  const { data, loading, error, updatedAt, reload } = useApiResource("canary", { interval: 5000, clearOnNotFound: true });
   const health = error ? "unavailable" : data?.health;
   const rows = data?.scenarios ?? [];
   const healthy = rows.filter(s => s.health === "healthy").length;
   return html`
-    <div class="page-heading">
-      <h1>Canary</h1>
-      <a class="button" href="#/alerts?team=canary&synthetic=true">View synthetic alerts</a>
-    </div>
+    <${PageHeading} title="Canary" updatedAt=${updatedAt} stale=${error} reload=${reload} loading=${loading}>
+      <a class="button" href=${"#/alerts?" + new URLSearchParams({ synthetic: true, filter: 'has(labels.synthetic) && labels.synthetic == "true"' })}><${Icon} name="bell" size=${16} />View synthetic alerts</a>
+    </${PageHeading}>
     ${loading && html`<p role="status">Checking delivery…</p>`}
-    ${error && html`<p class="panel empty" role="alert">${error.status === 404
+    ${error && html`<div class="panel" role="alert"><${Empty} icon="pulse" title="Canary unavailable"><p>${error.status === 404
       ? "The canary service is not configured for this deployment."
-      : "Cannot reach the canary. Retrying automatically."}</p>`}
+      : "Cannot reach the canary. Retrying automatically."}</p></${Empty}></div>`}
     ${data && html`
       <section class="panel canary-summary" aria-label="Delivery check">
         <div class="canary-line">
-          <h2>Alertmanager → Kafka</h2>
+          <span class="tile" data-icon="route"><${Icon} name="pulse" size=${22} /></span><h2>Alertmanager → Kafka</h2>
           <span role="status" class="canary-state" data-health=${health}>${titles[health]}</span>
           <span>${healthy} of ${rows.length} scenarios healthy</span>
         </div>
         <p>Each notification must arrive within ${data.deadlineSeconds} seconds. Totals include grouping.
           Time after flush covers publication to Kafka and receipt by the verifier.</p>
         ${data.kafkaError && html`<p class="error">The Kafka consumer is reconnecting.</p>`}
-        <p class="canary-updated">${error ? "Last known results" : "Updated"} · <${LocalTime} value=${updatedAt} /></p>
       </section>
+      <div class="scenarios-heading"><h2>Scenarios</h2><span>Recent cycles · newest on the right</span></div>
       ${rows.map(s => html`<${Scenario} key=${s.name} scenario=${s} />`)}
     `}
   `;

@@ -1,7 +1,8 @@
 import { html, render, useLayoutEffect, useState } from "./vendor/htm-preact.js";
 import { Access } from "./access.js";
 import { useApiResource } from "./api.js";
-import { TeamSelect } from "./components/team-select.js";
+import { Icon, TeamMark } from "./components/controls.js";
+import { TeamScope } from "./components/team-select.js";
 import { Canary } from "./views/canary.js";
 import { Alerts } from "./views/alerts.js";
 import { SilenceForm } from "./views/silence-form.js";
@@ -22,6 +23,17 @@ function App() {
 }
 
 function Workspace({ user, login }) {
+  const teams = useApiResource("teams");
+  const [dark, setDark] = useState(() => {
+    try {
+      const theme = localStorage.getItem("alertmanager.theme");
+      if (theme) return theme === "dark";
+    } catch { /* Browser storage is optional. */ }
+    return matchMedia("(prefers-color-scheme: dark)").matches;
+  });
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  }, [dark]);
   const [address, setAddress] = useState(() => location.hash);
   useLayoutEffect(() => {
     const readAddress = () => setAddress(location.hash);
@@ -37,21 +49,33 @@ function Workspace({ user, login }) {
   const teamSearch = team ? `?${new URLSearchParams({ team })}` : "";
   const silenceRoute = /^\/silences\/([^/]+)(\/edit)?$/.exec(path);
 
-  function changeTeam(next) {
-    query.delete("node");
-    if (next) query.set("team", next);
-    else query.delete("team");
-    location.hash = query.size ? `${path}?${query}` : path;
+  const section = path.startsWith("/silences/") ? "/silences" : path;
+  const scoped = ["/alerts", "/silences", "/status"].includes(path);
+  function teamLink(next) {
+    const params = scoped ? new URLSearchParams(query) : new URLSearchParams();
+    params.delete("node");
+    if (next) params.set("team", next);
+    else params.delete("team");
+    return "#" + (scoped ? path : "/alerts") + (params.size ? "?" + params : "");
   }
+  const nav = [
+    ["/alerts", "Alerts", "bell"], ["/silences", "Silences", "quiet"],
+    ["/canary", "Canary", "pulse"], ["/status", "Status", "server"],
+  ];
+  useLayoutEffect(() => {
+    document.title = (nav.find(([route]) => route === section)?.[1] ?? "Not found") + " · Alertmanager";
+    window.scrollTo(0, 0);
+  }, [path]);
 
   function showSilence(id) {
     location.hash = silenceAddress(id);
     setAddress(location.hash);
   }
 
-  function showAlerts({ filter, node, silenced, inhibited, synthetic }) {
+  function showAlerts({ filter, node, silenced, inhibited, synthetic, individual }) {
     const params = new URLSearchParams();
     if (team) params.set("team", team);
+    if (individual) params.set("view", "individual");
     if (filter.trim()) params.set("filter", filter);
     if (node) params.set("node", node);
     if (silenced) params.set("silenced", "true");
@@ -66,6 +90,7 @@ function Workspace({ user, login }) {
   switch (path) {
     case "/alerts":
       view = html`<${Alerts} key=${team} team=${team}
+        individual=${query.get("view") === "individual"}
         filter=${query.get("filter") ?? ""}
         node=${team && node && !node.includes("/") ? team + "/" + node : node}
         silenced=${query.get("silenced") === "true"}
@@ -101,28 +126,35 @@ function Workspace({ user, login }) {
       event.preventDefault();
       document.getElementById("main-content").focus();
     }}>Skip to content</a>
-    <header class="site-header">
-      <div class="shell header-content">
-        <a class="site-name" href="#/alerts">
-          <span class="site-mark" aria-hidden="true"></span>
-          Alertmanager
-        </a>
-        <nav class="site-nav" aria-label="Main">
-          <a href=${"#/alerts" + teamSearch} aria-current=${path === "/alerts" ? "page" : null}>Alerts</a>
-          <a href=${"#/silences" + teamSearch} aria-current=${path === "/silences" || path.startsWith("/silences/") ? "page" : null}>Silences</a>
-          <a href=${"#/status" + teamSearch} aria-current=${path === "/status" ? "page" : null}>Status</a>
-          <a href="#/canary" aria-current=${path === "/canary" ? "page" : null}>Canary</a>
-          ${login && html`<a href=${"./oauth2/start?rd=" + encodeURIComponent(location.pathname + location.hash)}>Sign in</a>`}
-          ${user && html`<a href=${"./oauth2/sign_out?rd=" + encodeURIComponent(location.pathname)}>Sign out (${user})</a>`}
-        </nav>
-        ${(path === "/alerts" || path === "/status" || path === "/silences") && html`
-          <label class="team-picker"><span>Team</span>
-            <${TeamSelect} aria-label="Team" team=${team} onChange=${changeTeam} />
-          </label>
-        `}
+    <header class="sidebar">
+      <a class="brand" href="#/alerts"><span><${Icon} name="pulse" size=${24} /></span>Alertmanager</a>
+      <nav class="site-nav" aria-label="Main">
+        <h2>Workspace</h2>
+        ${nav.map(([route, label, icon]) => html`
+          <a key=${route} href=${"#" + route + teamSearch} aria-current=${section === route ? "page" : null}>
+            <${Icon} name=${icon} />${label}
+          </a>`)}
+      </nav>
+      <nav class="team-nav" aria-label="Teams">
+        <h2>${scoped ? "Teams" : "Alerts by team"}</h2>
+        ${["", ...(teams.data ?? []), "shared"].map(id => html`
+          <a key=${id} href=${teamLink(id)} aria-current=${scoped && team === id ? "true" : null}>
+            ${id ? html`<${TeamMark} team=${id} />` : html`<${Icon} name="teams" />`}
+            ${id === "shared" ? "General fallback" : id || "All teams"}
+          </a>`)}
+      </nav>
+      <div class="sidebar-footer">
+        ${login && html`<a href=${"./oauth2/start?rd=" + encodeURIComponent(location.pathname + location.hash)}><${Icon} name="login" />Sign in</a>`}
+        ${user && html`<a title=${user} href=${"./oauth2/sign_out?rd=" + encodeURIComponent(location.pathname)}><${Icon} name="login" />Sign out <span>${user}</span></a>`}
+        <button type="button" aria-label=${dark ? "Light mode" : "Dark mode"} onClick=${() => {
+          setDark(!dark);
+          try { localStorage.setItem("alertmanager.theme", dark ? "light" : "dark"); } catch { /* Session only. */ }
+        }}><${Icon} name=${dark ? "sun" : "moon"} /><span>${dark ? "Light mode" : "Dark mode"}</span></button>
       </div>
     </header>
-    <main id="main-content" class="shell" tabindex="-1">${view}</main>
+    <${TeamScope.Provider} value=${{ ...teams, team, onChange: next => { location.hash = teamLink(next); } }}>
+      <main id="main-content" tabindex="-1">${view}</main>
+    </${TeamScope.Provider}>
   `;
 }
 

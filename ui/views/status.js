@@ -1,5 +1,7 @@
 import { html } from "../vendor/htm-preact.js";
 import { useApiResource } from "../api.js";
+import { PageHeading } from "../components/controls.js";
+import { TeamSelect } from "../components/team-select.js";
 import { LocalTime } from "../time.js";
 
 function ReloadRejection({ errors, team }) {
@@ -36,9 +38,11 @@ function TeamReport({ report, team, rejected }) {
 
 export function Status({ team }) {
   const path = team ? `status?${new URLSearchParams({ team })}` : "status";
-  const { data, error, loading } = useApiResource(path, { clearOnNotFound: true });
+  const { data, error, loading, updatedAt, reload } = useApiResource(path, { clearOnNotFound: true });
   return html`
-    <div class="page-heading"><h1>Status</h1></div>
+    <${PageHeading} title="Status" updatedAt=${updatedAt} stale=${error} reload=${reload} loading=${loading}>
+      <${TeamSelect} />
+    </${PageHeading}>
     <div role="status">${loading && html`<p>Loading status…</p>`}</div>
     <div role="alert">${error && html`<p class="error">${error.message}</p>`}</div>
     ${data && html`

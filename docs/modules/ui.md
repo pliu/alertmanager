@@ -11,6 +11,7 @@ The server serves the UI at `/` and its files under `/ui/`. Views are addressed 
 | Address | View |
 |---|---|
 | `#/alerts?team=...&filter=...&node=...&silenced=...&inhibited=...&synthetic=true` | Alert groups including synthetic alerts |
+| `#/alerts?view=individual&team=...` | One row per alert fingerprint and all matching routes |
 | `#/canary` | Recent firing and resolution checks in the [kind deployment](../../deploy/kind/README.md#continuous-delivery-check) |
 | `#/silences?team=...&state=...` | Silences with the state `active` (default), `pending` or `expired` |
 | `#/silences/new?team=...&selector=...` | New silence, optionally with a selector |
@@ -35,7 +36,7 @@ Plain HTML, CSS and JavaScript modules, with Preact and HTM from one file that i
 
 ### Team selection
 
-Alerts and Status share a team selector in the header. The selection travels in the URL and stays active when moving directly between those views. All teams is the default. General fallback selects unmatched groups on Alerts and the general configuration on Status. The picker lists all teams, including retained teams and teams with no firing alerts. Guests can browse every view and choose **Sign in** to manage silences. The UI refreshes permissions from `GET /api/v2/access` and shows silence actions for owners and admins. The creation form lists only writable teams. Permission refreshes preserve drafts and expanded groups for the same user. Temporary access errors pause writes until the next successful refresh.
+Use the team shortcuts in the desktop sidebar or the team picker on Alerts, Silences and Status. The selection travels in the URL and stays active when switching between those views. Canary shows all scenarios. Its team shortcuts open Alerts. All teams is the default. General fallback selects unmatched groups on Alerts and the general configuration on Status. The picker lists all teams, including retained teams and teams with no firing alerts. Guests can browse every view and choose **Sign in** to manage silences. The UI refreshes permissions from `GET /api/v2/access` and shows silence actions for owners and admins. The creation form lists only writable teams. Permission refreshes preserve drafts and expanded groups for the same user. Temporary access errors pause writes until the next successful refresh.
 
 The Routing node picker uses `GET /api/v2/routes` with the selected team. All nodes shows groups from the whole team and is restored whenever the team changes. A single node shows only direct groups, excluding descendants. The URL stores the qualified node name. All teams shows qualified names in the picker to distinguish identically named nodes.
 
@@ -43,7 +44,9 @@ A team selection limits the alert groups and their totals to that routing tree. 
 
 ### Alerts
 
-- Severity badges use distinct nonempty `severity` values from the displayed alerts. `critical` is red, `warning` is amber and other values use the accent color. An alert without the label adds no badge.
+- **Alert groups** groups alerts by routing node and group key. **Individual alerts** shows each fingerprint once. Expand a row to compare receivers, suppression and silence actions across routes. Both views use the same response. The critical total counts distinct fingerprints with critical severity.
+- Search the current results by label, annotation, fingerprint, team, node or receiver. A route match includes all its visible members. Search and sort run locally. The counts cover all matching rows, even when only the first 100 are displayed. Choose **Show more** to load another batch.
+- Severity badges use distinct nonempty `severity` values from the displayed alerts. `critical` is red, `warning` is amber and `info` is blue. An alert without the label adds no badge.
 - Groups show team ownership or general fallback, labels, routing node, its receiver map entries, alert count, severity, age and suppression. Narrow screens use collapsible filters. Opening one shows its alerts with labels, annotations, start time, source link and state. Suppressed alerts name their silences as links, the inhibiting alert, or the time interval.
 - A text field has the CEL filter. It is applied with Enter or a button and kept in the address. An error from the server appears under the field, and the previous results stay visible.
 - Clicking a label adds a condition to the filter: `labels.name == "value"`, joined with `&&`. An existing filter is put in parentheses if it contains `||` or `?`. Names that are not plain identifiers, or are reserved in CEL, use `labels["name"]`. Values are quoted with `JSON.stringify`.
@@ -52,8 +55,13 @@ A team selection limits the alert groups and their totals to that routing tree. 
 - "Silence" on a group or an alert opens a new silence with the group’s team and a selector for its labels. For a group without labels, it starts empty.
 - The list is loaded again every 30 seconds while the page is visible. Opened groups stay open by `groupKey`. The UI shows the last successful refresh time and marks retained results as stale when the query changes or a refresh fails.
 
+### Canary
+
+The delivery panel refreshes every five seconds. Each scenario shows its recent cycles in chronological order, with the newest on the right. Expand a row to compare expected and observed notifications. **View synthetic alerts** shows current synthetic alerts across teams, including both routes for the multi-team check.
+
 ### Silences
 
+- Search within the selected state by team, selector, creator, comment or ID. **View matching alerts** opens Individual alerts with the silence’s team and selector applied, including silenced and inhibited alerts.
 - The list can be filtered by team and shows team, selector, creator, comment, and start and end time. Edit allows changing the end time or duration and comment. Copy to new silence opens a separate draft with the same selector and comment. Ending asks for confirmation. Expired silences have "Create again" instead, which opens a new silence with the same selector and comment.
 - The form requires an owner. If still writable, copying preselects the original owner, which is editable in the new draft. The form also has selector, start, duration or end, creator and comment. The default is now, for 2 hours. Changing the duration changes the end, and the reverse. With Dex the server supplies the creator from the signed-in identity. Only standalone mode remembers a manually entered creator in local storage.
 - Only clicking "Preview matches" requests current matches using `GET /api/v2/alerts?team=...&filter=...`. Changing the team or selector cancels any pending preview and clears the previous results. It shows the number and the first 20 alerts, or the selector error. Saving does not require a preview.
@@ -65,4 +73,4 @@ A team selection limits the alert groups and their totals to that routing tree. 
 - While loading, and if the server cannot be reached, the view says so. Automatic reloading continues and recovers by itself.
 - All data is inserted as text. Links from alerts are active only if they start with `http://` or `https://`, and have `rel="noopener noreferrer"`.
 - The server sends `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'` for the UI.
-- The page works with a keyboard and on narrow screens. It follows the light or dark preference of the system.
+- The page works with a keyboard and on narrow screens. The theme defaults to the system preference. The theme button saves a light or dark override in browser storage when available.

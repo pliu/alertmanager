@@ -1,18 +1,23 @@
-import { html } from "../vendor/htm-preact.js";
-import { useApiResource } from "../api.js";
+import { createContext, html, useContext } from "../vendor/htm-preact.js";
 import { useAccess } from "../access.js";
+import { Icon } from "./controls.js";
 
-export function TeamSelect({ team, onChange, required = false, ...attributes }) {
+export const TeamScope = createContext(null);
+
+export function TeamSelect({ required = false, team: formTeam, onChange: onFormChange, ...attributes }) {
   const { writable } = useAccess();
-  const { data, error } = useApiResource(required ? null : "teams");
+  const { data, error, team, onChange } = useContext(TeamScope);
   const teams = required ? writable : ["shared", ...(data ?? [])];
-  return html`
-    <select ...${attributes} required=${required} value=${team} onChange=${event => onChange(event.currentTarget.value)}>
+  const selected = required ? formTeam : team;
+  const change = required ? onFormChange : onChange;
+  const select = html`
+    <select ...${attributes} aria-label="Team" required=${required}
+      value=${selected} onChange=${event => change(event.currentTarget.value)}>
       <option value="">${required ? "Select a team" : "All teams"}</option>
       ${teams.includes("shared") && html`<option value="shared">General fallback</option>`}
-      ${team && !teams.includes(team) && html`<option disabled value=${team}>${team} (unavailable)</option>`}
+      ${selected && !teams.includes(selected) && html`<option disabled value=${selected}>${selected} (unavailable)</option>`}
       ${teams.filter(id => id !== "shared").map(id => html`<option key=${id} value=${id}>${id}</option>`)}
       ${!required && error && html`<option disabled>Could not refresh teams</option>`}
-    </select>
-  `;
+    </select>`;
+  return required ? select : html`<label class="picker"><${Icon} name="teams" size=${16} />${select}<${Icon} name="down" size=${14} /></label>`;
 }
