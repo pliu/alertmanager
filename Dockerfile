@@ -4,9 +4,11 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY ui ./ui
+ARG ALERTMANAGER_REVISION
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build -j 2 --locked --release --bins && \
+    target/release/alertmanager --version | grep -F "(revision ${ALERTMANAGER_REVISION:-unknown})" && \
     cp target/release/alertmanager target/release/amtool target/release/config-sync target/release/canary target/release/alertmanager-mcp target/release/load-test /usr/local/bin/
 
 FROM build AS project

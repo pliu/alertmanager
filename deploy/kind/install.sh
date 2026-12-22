@@ -7,8 +7,9 @@ address=$(docker port alertmanager-worker 30000/tcp)
 base=.kind/k8s-base
 bash deploy/kind/dex.sh
 repo=localhost:5001/alertmanager-rust
-docker build -t "$repo:dev" .
-docker build --target kind-config --output type=local,dest=.kind/projected .
+revision=$(git rev-parse --short HEAD 2>/dev/null || printf unknown)
+docker build --build-arg ALERTMANAGER_REVISION="$revision" -t "$repo:dev" .
+docker build --build-arg ALERTMANAGER_REVISION="$revision" --target kind-config --output type=local,dest=.kind/projected .
 id=$(docker image inspect "$repo:dev" --format '{{.Id}}')
 image="$repo:${id#sha256:}"
 docker tag "$repo:dev" "$image"

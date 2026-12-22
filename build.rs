@@ -24,6 +24,11 @@ fn main() {
     for name in ["HEAD", "refs", "packed-refs"] {
         track_git_path(name);
     }
-    let revision = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    println!("cargo:rerun-if-env-changed=ALERTMANAGER_REVISION");
+    let revision = std::env::var("ALERTMANAGER_REVISION")
+        .ok()
+        .filter(|value| !value.trim().is_empty() && !value.contains(['\r', '\n']))
+        .or_else(|| git(&["rev-parse", "--short", "HEAD"]))
+        .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=ALERTMANAGER_REVISION={revision}");
 }
