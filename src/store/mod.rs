@@ -463,7 +463,9 @@ impl StoreInner {
             let notifications: Vec<_> = state
                 .notifications
                 .iter()
-                .filter(|(_, record)| record.expires_at <= now)
+                // A pending resolution can pin its exact history across
+                // failed commits. Ordinary readers only defer one purge.
+                .filter(|(_, record)| record.expires_at <= now && Arc::strong_count(record) == 1)
                 .map(|(key, _)| key.clone())
                 .collect();
             (silences, notifications)

@@ -78,6 +78,7 @@ fn run(
         entry,
         at(seconds),
         Duration::from_secs(3600),
+        None,
     )
 }
 
@@ -406,7 +407,7 @@ fn a_sibling_publication_does_not_forget_muted_firings() {
         muted_firing: vec![a.clone(), hidden.clone()],
         ..Default::default()
     };
-    let saved = transition(&group, &classified, Some(&old), at(5), REPEAT)
+    let saved = transition(&group, &classified, Some(&old), at(5), REPEAT, None)
         .unwrap()
         .next;
     assert!(
@@ -443,6 +444,7 @@ fn shorter_intervals_preserve_unseen_member_deadline() {
         Some(&original),
         at(10),
         Duration::from_secs(60),
+        None,
     )
     .unwrap()
     .next;

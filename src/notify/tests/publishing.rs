@@ -385,3 +385,34 @@ async fn truncated_summary_tracks_every_firing_and_resolves_the_whole_group() {
         r#"alertmanager_notification_alerts_truncated_total{node="fallback",team="shared"} 4"#
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn failed_resolution_survives_expiry_and_purge_until_the_next_group_tick() {
+    let store = Arc::new(Store::in_memory());
+    let mut publisher = notifier(store.clone());
+    publisher.retention = Duration::from_secs(1);
+    publisher.store = Arc::new(FailOnce {
+        backing: store.clone(),
+        fail: true.into(),
+    });
+    let tick = |seconds| {
+        let mut f = flush(vec![alert("n", -1, 1)], at(seconds));
+        let r = Arc::make_mut(&mut f.route);
+        r.options.group_interval = Duration::from_secs(10);
+        r.options.repeat_interval = Duration::from_secs(10);
+        f
+    };
+    publisher.flush(tick(0)).await.unwrap();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    publisher.flush(tick(10)).await.unwrap_err();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(store.purge(at(20)).await.unwrap(), 0);
+    publisher.flush(tick(20)).await.unwrap();
+    publisher.flush(tick(30)).await.unwrap();
+    assert_eq!(publisher.flushes.count("resolved"), 1);
+    assert_eq!(
+        store.stats().pending,
+        2,
+        "expect one firing and one resolved"
+    );
+}

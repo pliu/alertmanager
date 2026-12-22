@@ -7,7 +7,7 @@ use crate::{
     time::{checked_add_rfc3339, rfc3339_millis},
 };
 use chrono::{DateTime, Utc};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Priority {
@@ -19,6 +19,7 @@ pub(super) enum Priority {
 #[derive(Debug)]
 pub(super) struct Change {
     pub next: NotificationEntry,
+    pub owed: HashSet<Fingerprint>,
     /// Empty for history-only changes.
     pub outgoing: Vec<(Priority, Arc<Alert>)>,
 }
@@ -43,14 +44,20 @@ pub(super) fn transition(
     old: Option<&NotificationEntry>,
     now: DateTime<Utc>,
     minimum: Duration,
+    retry: Option<&HashSet<Fingerprint>>,
 ) -> Option<Change> {
     let at = flush.now;
     let member = |fp| old.and_then(|entry| entry.member(fp, at));
     // A resolution replayed before its firing refresh after restart must
     // refer to the current incident. This also applies to muted resolutions.
     let owed = |a: &Arc<Alert>| {
-        member(a.labels.fingerprint())
-            .is_some_and(|m| a.ends_at.timestamp_millis() >= m.starts_at_ms)
+        let fp = a.labels.fingerprint();
+        let prior = if retry.is_some_and(|pending| pending.contains(&fp)) {
+            old.and_then(|entry| entry.firing.get(&fp))
+        } else {
+            member(fp)
+        };
+        prior.is_some_and(|m| a.ends_at.timestamp_millis() >= m.starts_at_ms)
     };
     let announce =
         |a: &Arc<Alert>| member(a.labels.fingerprint()).is_none_or(|m| m.needs_announcement);
@@ -144,14 +151,17 @@ pub(super) fn transition(
             m.expires_at_ms = observed.timestamp_millis();
         }
     }
+    let mut pending = HashSet::new();
     for a in &alerts.resolved {
         if owed(a) {
+            pending.insert(a.labels.fingerprint());
             next.firing.remove(&a.labels.fingerprint());
             outgoing.push((Priority::Resolved, a.clone()));
         }
     }
     for a in &alerts.muted_resolved {
         if owed(a) {
+            pending.insert(a.labels.fingerprint());
             next.firing.remove(&a.labels.fingerprint());
         }
     }
@@ -159,5 +169,9 @@ pub(super) fn transition(
         next.expires_at =
             observed.max(DateTime::from_timestamp_millis(last).unwrap_or(rfc3339_millis::MAX));
     }
-    Some(Change { next, outgoing })
+    Some(Change {
+        next,
+        outgoing,
+        owed: pending,
+    })
 }

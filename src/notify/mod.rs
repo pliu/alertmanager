@@ -1,14 +1,18 @@
 mod snapshot;
 mod transition;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use crate::{
-    alerts::Alert,
+    alerts::{Alert, Fingerprint},
     dispatch::{Flush, FlushError, FlushOutcome, Flusher},
     notification_event::Notification,
     silences::Silences,
-    store::{NotificationLog, StoreError},
+    store::{NotificationEntry, NotificationLog, StoreError},
     suppression::Evaluation,
     time::Clock,
 };
@@ -29,7 +33,15 @@ impl Budget {
     }
 }
 
+// Each group has a single flush loop. Hold the exact history and only the
+// resolutions it owed across failed or cancelled writes in this generation.
+struct Pending {
+    history: Arc<NotificationEntry>,
+    members: HashSet<Fingerprint>,
+}
+
 pub(crate) struct Notifier {
+    pending: Mutex<HashMap<String, Pending>>,
     flushes: crate::metrics::FlushMetrics,
     silences: Arc<Silences>,
     store: Arc<dyn NotificationLog>,
@@ -76,6 +88,7 @@ impl Notifier {
         budget: Budget,
     ) -> Self {
         Self {
+            pending: Mutex::default(),
             flushes,
             silences,
             store,
@@ -117,13 +130,40 @@ impl Notifier {
         let alerts = self.classify(flush).await;
         // A previously cancelled write can win between the read and commit.
         // Re-evaluate once with the same pinned members and suppression state.
-        match self.attempt(flush, &alerts).await {
+        let result = match self.attempt(flush, &alerts).await {
             Err(CommitError::Store(StoreError::StaleNotification)) => {
                 self.attempt(flush, &alerts).await
             }
             result => result,
         }
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string());
+        if result.is_ok() {
+            self.pending.lock().unwrap().remove(&flush.group_key);
+        }
+        result
+    }
+
+    fn decide(
+        &self,
+        flush: &Flush,
+        alerts: &FlushAlerts,
+        entry: Option<&Arc<NotificationEntry>>,
+    ) -> Option<Change> {
+        let retry = entry.and_then(|old| {
+            let pending = self.pending.lock().unwrap();
+            pending
+                .get(&flush.group_key)
+                .filter(|p| Arc::ptr_eq(&p.history, old) || p.history == *old)
+                .map(|p| p.members.clone())
+        });
+        transition(
+            flush,
+            alerts,
+            entry.map(Arc::as_ref),
+            self.clock.now(),
+            self.retention,
+            retry.as_ref(),
+        )
     }
 
     async fn attempt(
@@ -137,13 +177,7 @@ impl Notifier {
             FlushOutcome::Skipped
         };
         let mut entry = self.store.notification(&flush.group_key);
-        let mut action = transition(
-            flush,
-            alerts,
-            entry.as_deref(),
-            self.clock.now(),
-            self.retention,
-        );
+        let mut action = self.decide(flush, alerts, entry.as_ref());
         // Writes compare history during commit. A skip needs its own check:
         // a cancelled flush may still be committing a firing or resolution.
         if action.is_none() {
@@ -153,17 +187,28 @@ impl Notifier {
                 return Ok(skipped);
             }
             entry = settled;
-            action = transition(
-                flush,
-                alerts,
-                entry.as_deref(),
-                self.clock.now(),
-                self.retention,
-            );
+            action = self.decide(flush, alerts, entry.as_ref());
         }
-        let Some(Change { next, outgoing }) = action else {
+        let Some(Change {
+            next,
+            outgoing,
+            owed,
+        }) = action
+        else {
             return Ok(skipped);
         };
+        if !owed.is_empty() {
+            self.pending.lock().unwrap().insert(
+                flush.group_key.clone(),
+                Pending {
+                    history: entry
+                        .as_ref()
+                        .expect("owed resolutions require history")
+                        .clone(),
+                    members: owed,
+                },
+            );
+        }
         let event = if outgoing.is_empty() {
             None
         } else {
