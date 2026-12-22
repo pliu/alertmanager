@@ -97,6 +97,7 @@ async function check(page, base, root) {
   await page.unroute(groupsUrl);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await drawer.getByText(fingerprint).waitFor();
+  await checkRouting(page, drawer, screenshot, fingerprint);
   await page.goBack();
   await drawer.waitFor({ state: "hidden" });
   const search = page.getByRole("searchbox");
@@ -475,6 +476,97 @@ async function check(page, base, root) {
   assert.deepEqual(errors, []);
 }
 
+async function checkRouting(page, drawer, screenshot, fingerprint) {
+  const writes = [];
+  const track = request => {
+    if (request.method() === "POST") writes.push([new URL(request.url()).pathname, request.postDataJSON()]);
+  };
+  page.on("request", track);
+  await drawer.getByRole("link", { name: "Test routing" }).click();
+  const tree = page.getByRole("navigation", { name: "Routing tree" });
+  const details = page.locator(".route-details");
+  const labels = page.getByLabel("Labels (JSON)");
+  const preview = page.locator(".route-predictions");
+  const run = page.getByRole("button", { name: "Run test" });
+  const original = { alertname: "ApiDown", severity: "critical", service: "payments" };
+  await page.waitForFunction(() => document.querySelector("#routing-labels")?.value.includes("ApiDown"));
+  assert.deepEqual(JSON.parse(await labels.inputValue()), original);
+  assert.equal(await page.getByLabel("Use existing alert").locator("option").count(), 2);
+  assert.equal(writes.length, 0);
+  await run.click();
+  await preview.getByText("platform/main", { exact: true }).waitFor();
+  await preview.getByText("payments/main", { exact: true }).waitFor();
+  assert.deepEqual(writes, [["/api/v2/alerts/dry-run", [{ labels: original }]]]);
+  assert.equal(await preview.locator("article").count(), 2);
+  await screenshot("routing-test");
+  await labels.fill('{"bad":1}');
+  await run.click();
+  await page.getByText(/object with string values/).waitFor();
+  assert.equal(await preview.locator("article").count(), 0);
+  assert.equal(writes.length, 1);
+  await labels.fill('{"alertname":"InvalidPort","port":"bad"}');
+  await run.click();
+  await preview.getByText("shared/fallback", { exact: true }).waitFor();
+  await preview.getByText("Selector errors").waitFor();
+  await page.getByLabel("Use existing alert").selectOption(fingerprint);
+  assert.deepEqual(JSON.parse(await labels.inputValue()), original);
+  await page.getByRole("button", { name: "Close tester" }).click();
+  await tree.getByRole("link", { name: "east 0" }).waitFor();
+  assert.equal(await tree.locator("a").count(), 5);
+  assert.equal(await tree.getByRole("link", { name: "main 1" }).count(), 2);
+  assert.match(await details.innerText(), /payments \/ main.*labels.severity.*shared\/local/s);
+  await page.locator(".group-link").getByText("alertname=ApiDown").waitFor();
+  await screenshot("explorer");
+  await tree.getByRole("link", { name: "east 0" }).click();
+  await details.getByText("All labels").waitFor();
+  assert.match(await details.innerText(), /labels.region.*#east.*7s/s);
+  await page.getByText("No visible groups", { exact: false }).waitFor();
+  await page.setViewportSize({ width: 320, height: 700 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  const teamPicker = page.getByRole("combobox", { name: "Team" });
+  assert.ok((await teamPicker.boundingBox()).width >= 140);
+  await screenshot("explorer-mobile");
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await page.getByRole("combobox", { name: "Team" }).selectOption("payments");
+  await tree.getByRole("link", { name: "archive 0" }).waitFor();
+  assert.equal(await tree.locator("a").count(), 3);
+  await page.getByLabel("Routing node").selectOption("payments/east");
+  await details.getByText("#east", { exact: false }).waitFor();
+  await page.reload();
+  await details.getByText("All labels").waitFor();
+  await page.getByRole("button", { name: "Test routing" }).click();
+  await labels.fill(JSON.stringify({ ...original, region: "east" }));
+  await run.click();
+  await preview.getByText("payments/east", { exact: true }).waitFor();
+  await preview.getByText("platform/main", { exact: true }).waitFor();
+  assert.equal(await preview.locator("article").count(), 2);
+  await preview.getByRole("link", { name: "platform/main" }).click();
+  await details.getByText("platform / main", { exact: false }).waitFor();
+  assert.equal(await tree.locator("a").count(), 1);
+  assert.deepEqual(JSON.parse(await labels.inputValue()), { ...original, region: "east" });
+  await preview.getByRole("link", { name: "payments/east" }).click();
+  await details.getByText("All labels").waitFor();
+  await page.setViewportSize({ width: 320, height: 700 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await screenshot("tester-mobile");
+  await page.setViewportSize({ width: 1366, height: 768 });
+  assert.equal(writes.length, 3);
+  assert.ok(writes.every(([path]) => path.endsWith("/alerts/dry-run")));
+  page.off("request", track);
+  await page.getByRole("button", { name: "Close tester" }).click();
+  await tree.getByRole("link", { name: "main 1" }).click();
+  await page.getByRole("button", { name: "Show synthetic" }).click();
+  await page.getByRole("button", { name: "Hide synthetic" }).waitFor();
+  assert.match(await page.locator(".group-link").getAttribute("href"), /synthetic=true/);
+  await page.locator(".group-link").click();
+  await page.locator(".group-alerts").waitFor();
+  assert.equal(await page.getByLabel("Routing node").inputValue(), "payments/main");
+  // Reopen the original list and drawer for the Back navigation check.
+  await page.goto(page.url().split("#")[0] + "#/alerts?view=individual");
+  await page.locator(".group-toggle").first().click();
+  await drawer.getByText(fingerprint).waitFor();
+}
+
 async function main() {
   const binary = process.argv[2] || "target/release/alertmanager";
   await fs.access(binary, fs.constants.X_OK);
@@ -486,7 +578,11 @@ async function main() {
     await fs.mkdir(dir, { recursive: true });
     const branches = [{ name: "main", selector: 'labels.severity == "critical"', receivers: {slack:"shared/local"} }];
     if (team === "payments") {
-      branches.push({ name: "archive", selector: 'labels.service == "archive"', receivers: {slack:"shared/local"} });
+      branches[0].routes = [{
+        name: "east", selector: 'has(labels.region) && labels.region == "east"',
+        group_by: ["..."], group_wait: "7s", receivers: { slack: "#east" },
+      }];
+      branches.push({ name: "archive", selector: 'labels.service == "archive" || (has(labels.port) && int(labels.port) > 80)', receivers: {slack:"shared/local"} });
     }
     await fs.writeFile(path.join(dir, "alertmanager.yml"),
       `route:\n  name: root\n  routes: ${JSON.stringify(branches)}\n`);

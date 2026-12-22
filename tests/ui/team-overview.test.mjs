@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { teamConfiguration, teamOverview } from "../../ui/team-overview.js";
+import { teamConfiguration } from "../../ui/configuration.js";
+import { teamOverview } from "../../ui/team-overview.js";
 
 const ids = ["payments", "platform", "idle"];
 const alert = { fingerprint: "a", labels: { severity: "Critical" } };
@@ -58,13 +59,35 @@ teams:
 `);
   assert.deepEqual(config.get("shared").owners, ["oncall"]);
   assert.equal(config.get("shared").nodes[0].name, "default");
-  assert.deepEqual(config.get("payments"), {
-    owners: ["003", "pay: ops"],
-    nodes: [
-      { name: "checkout", receivers: [["pagerduty", "payments"]] },
-      { name: "idle", receivers: [] },
-    ],
-  });
-  assert.deepEqual(config.get("platform"), { owners: [], nodes: [] });
+  const { owners, nodes, branches } = config.get("payments");
+  assert.deepEqual(owners, ["003", "pay: ops"]);
+  assert.deepEqual(nodes.map(node => node.name), ["checkout", "idle"]);
+  assert.deepEqual(nodes[0].receivers, { pagerduty: "payments" });
+  assert.deepEqual(branches, [nodes[0]]);
+  assert.equal(branches[0].routes[0], nodes[1]);
+  assert.deepEqual(config.get("platform").nodes, []);
   await assert.rejects(teamConfiguration("teams: ["));
+});
+
+test("scoped trees preserve effective settings without adding a fallback", async () => {
+  const config = await teamConfiguration(`
+teams:
+  payments:
+    name: defaults
+    routes:
+      - name: checkout
+        selector: 'labels.service == "pay"'
+        continue: false
+        group_by: ['...']
+        group_wait: 3s
+        receivers: {channel: '007'}
+        routes: []
+`);
+  assert.deepEqual([...config.keys()], ["payments"]);
+  const [node] = config.get("payments").branches;
+  assert.equal(node.continue, "false");
+  assert.deepEqual(node.group_by, ["..."]);
+  assert.equal(node.receivers.channel, "007");
+  assert.equal(node.selector, 'labels.service == "pay"');
+  assert.equal(node.group_wait, "3s");
 });

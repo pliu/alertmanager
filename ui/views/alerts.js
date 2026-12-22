@@ -6,6 +6,7 @@ import { age, AlertState, Labels, Suppression } from "../components/alert-detail
 import { AlertDrawer } from "../components/alert-drawer.js";
 import { newSilenceAddress } from "../routes.js";
 import { Icon, TeamMark, PageHeading, Empty, Search, Metrics, SyntheticToggle } from "../components/controls.js";
+import { NodePicker } from "../components/node-picker.js";
 import { TeamSelect } from "../components/team-select.js";
 import { alertRows } from "../alert-rows.js";
 import { LocalTime } from "../time.js";
@@ -100,27 +101,6 @@ function Row({ row, open, onToggle, onLabel, onInspect, updatedAt }) {
         </ul>
       </div>`}
     </li>
-  `;
-}
-
-function NodePicker({ team, node, onChange }) {
-  const path = team ? `routes?${new URLSearchParams({ team })}` : "routes";
-  const { data: nodes, error } = useApiResource(path);
-  return html`
-    <label class="picker node-picker">
-      <${Icon} name="route" size=${16} />
-      <select id="node" aria-label="Routing node" value=${node}
-        onChange=${event => onChange(event.currentTarget.value)}>
-        <option value="">All nodes</option>
-        ${node && !nodes?.includes(node) && html`
-          <option value=${node}>${node}${nodes ? " (unavailable)" : ""}</option>
-        `}
-        ${nodes?.map(id => html`
-          <option key=${id} value=${id}>${team ? id.slice(id.indexOf("/") + 1) : id}</option>
-        `)}
-        ${error && html`<option disabled>Could not refresh nodes</option>`}
-      </select><${Icon} name="down" size=${14} />
-    </label>
   `;
 }
 

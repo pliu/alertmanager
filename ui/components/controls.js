@@ -83,3 +83,10 @@ export function SyntheticToggle({ enabled, onToggle }) {
     <span aria-hidden="true"></span>${enabled ? "Hide synthetic" : "Show synthetic"}
   </button>`;
 }
+
+export function RouteFields({ values, empty }) {
+  const entries = Object.entries(values);
+  if (!entries.length) return empty;
+  return html`<div class="route">${entries.map(([key, value]) =>
+    html`<code key=${key}>${key}=${value}</code>`)}</div>`;
+}

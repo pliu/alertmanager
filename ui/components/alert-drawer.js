@@ -1,7 +1,7 @@
 import { html, useLayoutEffect, useMemo, useRef, useState } from "../vendor/htm-preact.js";
 import { useAccess } from "../access.js";
 import { useApiResource } from "../api.js";
-import { groupAddress, newSilenceAddress } from "../routes.js";
+import { groupAddress, newSilenceAddress, routingAddress } from "../routes.js";
 import { selectorForLabels } from "../selector.js";
 import { apiTime, LocalTime } from "../time.js";
 import { age, AlertState, Labels, Suppression } from "./alert-details.js";
@@ -58,6 +58,9 @@ function Overview({ alert, onLabel }) {
           : source}</dd>`}
       </dl>
       <div class="drawer-actions">
+        <a class="button button-small" href=${routingAddress({
+          fingerprint: alert.fingerprint, synthetic: alert.labels.synthetic === "true",
+        })}><${Icon} name="route" size=${15} />Test routing</a>
         <${Copy} label="Copy fingerprint" value=${alert.fingerprint} />
         <${Copy} label="Copy selector" value=${selectorForLabels(alert.labels)} />
       </div>
@@ -91,7 +94,7 @@ function Routing({ routes, onLabel }) {
           <dt>Group key</dt><dd><code>${group.groupKey}</code></dd>
         </dl>
         <div class="drawer-actions">
-          <a class="button button-small" href=${groupAddress(group, alert)}><${Icon} name="layers" size=${15} />View group</a>
+          <a class="button button-small" href=${groupAddress(group, alert.labels.synthetic === "true")}><${Icon} name="layers" size=${15} />View group</a>
           ${!uncertain && canSilence(team) && html`
             <a class="button button-small" href=${newSilenceAddress({ team, selector: selectorForLabels(alert.labels) })}>
               <${Icon} name="quiet" size=${15} />Create silence

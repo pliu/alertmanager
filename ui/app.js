@@ -5,6 +5,7 @@ import { Icon, TeamMark } from "./components/controls.js";
 import { TeamScope } from "./components/team-select.js";
 import { Canary } from "./views/canary.js";
 import { Alerts } from "./views/alerts.js";
+import { Routing } from "./views/routing.js";
 import { SilenceForm } from "./views/silence-form.js";
 import { silenceAddress } from "./routes.js";
 import { Silence, Silences } from "./views/silences.js";
@@ -49,7 +50,8 @@ function Workspace({ user, login }) {
   const [path] = fragment.split("?", 1);
   const query = new URLSearchParams(fragment.slice(path.length + 1));
   const team = query.get("team") ?? "";
-  const node = query.get("node") ?? "";
+  const rawNode = query.get("node") ?? "";
+  const node = team && rawNode && !rawNode.includes("/") ? team + "/" + rawNode : rawNode;
   const group = query.get("group") ?? "";
   const receiver = query.get("receiver") ?? "";
   const fingerprint = query.get("alert") ?? "";
@@ -57,7 +59,7 @@ function Workspace({ user, login }) {
   const silenceRoute = /^\/silences\/([^/]+)(\/edit)?$/.exec(path);
 
   const section = path.startsWith("/silences/") ? "/silences" : path;
-  const scoped = ["/alerts", "/silences", "/status", "/teams"].includes(path);
+  const scoped = ["/alerts", "/silences", "/status", "/teams", "/routing"].includes(path);
   function teamLink(next) {
     const params = scoped ? new URLSearchParams(query) : new URLSearchParams();
     params.delete("node");
@@ -70,7 +72,8 @@ function Workspace({ user, login }) {
   }
   const nav = [
     ["/alerts", "Alerts", "bell"], ["/silences", "Silences", "quiet"],
-    ["/teams", "Teams", "teams"], ["/canary", "Canary", "pulse"], ["/status", "Status", "server"],
+    ["/teams", "Teams", "teams"], ["/routing", "Routing", "route"],
+    ["/canary", "Canary", "pulse"], ["/status", "Status", "server"],
   ];
   useLayoutEffect(() => {
     document.title = (nav.find(([route]) => route === section)?.[1] ?? "Not found") + " · Alertmanager";
@@ -123,12 +126,16 @@ function Workspace({ user, login }) {
         groupKey=${group} receiverKey=${receiver} fingerprint=${fingerprint} onInspect=${inspect}
         individual=${query.get("view") === "individual"}
         filter=${query.get("filter") ?? ""}
-        node=${team && node && !node.includes("/") ? team + "/" + node : node}
+        node=${node}
         silenced=${query.get("silenced") === "true"}
         inhibited=${query.get("inhibited") === "true"}
         synthetic=${query.get("synthetic") === "true"}
         onApply=${showAlerts}
       />`;
+      break;
+    case "/routing":
+      view = html`<${Routing} team=${team} node=${node} fingerprint=${fingerprint}
+        synthetic=${query.get("synthetic") === "true"} />`;
       break;
     case "/teams":
       view = html`<${Teams} synthetic=${query.get("synthetic") === "true"} />`;

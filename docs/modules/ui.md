@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-A web page to see alerts and to manage silences. It uses only the public HTTP API.
+A web page for investigating alerts, exploring and testing routes, and managing silences. It uses only the public HTTP API.
 
 See the [UI roadmap](../ui-roadmap.md) for proposed improvements and their backend dependencies.
 
@@ -19,6 +19,8 @@ The server serves the UI at `/` and its files under `/ui/`. Views are addressed 
 | `#/alerts?team=...&receiver=...` | Groups with the exact receiver key in that team |
 | `#/teams` | Team overview, including idle teams and the general fallback |
 | `#/teams?team=...&synthetic=true` | One expanded team with synthetic alerts included in the overview |
+| `#/routing?team=...&node=...` | Effective routing tree and current groups for a qualified node |
+| `#/routing?alert=...` | Routing tester prefilled from a visible alert fingerprint |
 | `#/canary` | Recent firing and resolution checks in the [kind deployment](../../deploy/kind/README.md#continuous-delivery-check) |
 | `#/silences?team=...&state=...` | Silences with the state `active` (default), `pending` or `expired` |
 | `#/silences/new?team=...&selector=...` | New silence, optionally with a selector |
@@ -37,13 +39,13 @@ An empty fragment opens `#/alerts`. An unknown one shows "Not found" with a link
 
 ### Technology
 
-Plain HTML, CSS and JavaScript modules, with bundled Preact and HTM. Teams loads the bundled js-yaml parser on demand to read the effective configuration. There is no frontend build step, and Node.js is not needed. The page loads nothing from other servers.
+Plain HTML, CSS and JavaScript modules, with bundled Preact and HTM. Teams and Routing load the bundled js-yaml parser on demand to read the effective configuration. There is no frontend build step, and Node.js is not needed. The page loads nothing from other servers.
 
 `app.js` handles navigation and `api.js` handles requests. Pages live in `views/` and share the team picker in `components/team-select.js`. The modules `routes.js`, `time.js`, `duration.js` and `selector.js` provide links, timestamp display, duration arithmetic and selector construction.
 
 ### Team selection
 
-Use the team shortcuts in the desktop sidebar or the team picker on Alerts, Silences and Status. The selection travels in the URL and stays active when switching between those views. Canary shows all scenarios. Its team shortcuts open Alerts. All teams is the default. General fallback selects unmatched groups on Alerts and the general configuration on Status. The picker lists all teams, including retained teams and teams with no firing alerts. Guests can browse every view and choose **Sign in** to manage silences. The UI refreshes permissions from `GET /api/v2/access` and shows silence actions for owners and admins. The creation form lists only writable teams. Permission refreshes preserve drafts and expanded groups for the same user. Temporary access errors pause writes until the next successful refresh.
+Use the team shortcuts in the desktop sidebar or the team picker on Alerts, Silences, Routing and Status. The selection travels in the URL and stays active when switching between those views. Canary shows all scenarios. Its team shortcuts open Alerts. All teams is the default. General fallback selects unmatched groups on Alerts and the general configuration on Status. The picker lists all teams, including retained teams and teams with no firing alerts. Guests can browse every view and choose **Sign in** to manage silences. The UI refreshes permissions from `GET /api/v2/access` and shows silence actions for owners and admins. The creation form lists only writable teams. Permission refreshes preserve drafts and expanded groups for the same user. Temporary access errors pause writes until the next successful refresh.
 
 The Routing node picker uses `GET /api/v2/routes` with the selected team. All nodes shows groups from the whole team and is restored whenever the team changes. A single node shows only direct groups, excluding descendants. The URL stores the qualified node name. All teams shows qualified names in the picker to distinguish identically named nodes.
 
@@ -57,6 +59,16 @@ Open **Teams** to compare firing alerts, critical alerts, active silences and re
 - Select a count to open the matching alerts or active silences. A node opens its groups. Selecting a receiver opens all groups in that team with the same receiver key. The configuration badge links to the team's effective configuration.
 - Owner groups come from the current configuration. **Your access** comes from the server's permission check. Only users with write access see **New silence**. A retained team uses its previous configuration. The reload notice links to diagnostics for skipped teams and rejected reloads.
 - The page shares the workspace's team and access requests and fetches the full groups, active silences and status collections once per refresh. The timestamp reflects the oldest successful data refresh. Missing counts appear as a dash.
+
+### Routing
+
+Open **Routing** or expand a team in **Teams** and choose **Explore routing**. The node picker uses `GET /api/v2/routes`. The tree uses the effective YAML from Status to show nested branches in configuration order, including idle nodes. Team roots supply defaults. The general fallback receives an alert only when no team matches.
+
+Select a node to inspect its CEL selector, sibling matching behavior, grouping keys, timers, time intervals and receivers. Counts include suppressed groups assigned directly to that node. **Show synthetic** includes canaries. Select a group to open its members in Alerts.
+
+Choose **Test routing** and paste a JSON object of label names and string values, such as `{"alertname":"ApiDown","severity":"critical"}`. You can also select an existing alert or open **Test routing** from the [investigation drawer](#investigating-an-alert). The drawer link carries the fingerprint. Edited labels stay in the form.
+
+**Run test** submits one alert to the [dry-run endpoint](api.md#previewing-alerts). It evaluates **all teams**, even when the tree shows one team. Each prediction links to the matching node and shows its group key, grouping labels and receivers. A selector error counts as a failed match and can appear alongside a fallback prediction. Testing never ingests an alert and cannot confirm suppression, deduplication or delivery.
 
 ### Alerts
 

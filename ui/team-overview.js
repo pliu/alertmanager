@@ -1,26 +1,3 @@
-// Parse only the effective document from /status. Treat scalars as strings
-// so team IDs, owner groups and receiver values keep their exact spelling.
-export async function teamConfiguration(yaml) {
-  const { load, FAILSAFE_SCHEMA } = await import("./vendor/js-yaml.js");
-  const config = load(yaml, { schema: FAILSAFE_SCHEMA });
-  const result = new Map();
-  function add(id, owners, branches) {
-    const nodes = [];
-    function visit(route) {
-      nodes.push({ name: route.name, receivers: Object.entries(route.receivers) });
-      route.routes.forEach(visit);
-    }
-    branches.forEach(visit);
-    result.set(id, { owners: owners ?? [], nodes });
-  }
-  // Team roots supply defaults only. The general fallback is itself a destination.
-  add("shared", config.owner_groups, [config.route]);
-  for (const [id, team] of Object.entries(config.teams ?? {})) {
-    add(id, team.owner_groups, team.routes);
-  }
-  return result;
-}
-
 // Count a fingerprint once per team and once globally. Repeated matches on
 // different nodes still contribute to each node's individual count.
 export function teamOverview(teams, groups, silences, synthetic) {

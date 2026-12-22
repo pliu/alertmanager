@@ -6,7 +6,7 @@ The [investigation drawer](modules/ui.md#investigating-an-alert) lets an enginee
 |---|---|---|
 | Implemented | 1. Alert investigation drawer | UI only for current alerts |
 | Implemented | 2. [Team overview](modules/ui.md#teams) | UI only using existing APIs |
-| P0 | 3. Routing explorer and tester | Existing dry run. A structured tree API may help |
+| Implemented | 3. [Routing explorer and tester](modules/ui.md#routing) | UI only using existing APIs |
 | P0 | 6. Canary health across views | UI only with the canary service configured |
 | P0 | 7. Account and permissions | UI only for current identity and permissions |
 | P1 | 5. Advanced filters and saved views | UI only for browser-local views |
@@ -39,7 +39,7 @@ Combine the teams, groups, silences and status responses in the browser. Fetch e
 
 Display the selected team's effective route tree, including idle branches. Selecting a node should reveal its CEL selector, grouping keys, timing settings, receiver map and current matching groups.
 
-Use `GET /api/v2/routes` for selectable node names. The hierarchy and settings are available as redacted YAML in `GET /api/v2/status?team=…`. Evaluate a structured API if parsing YAML in the browser would duplicate routing logic.
+Use `GET /api/v2/routes` for selectable node names. Teams and Routing share the parser for the redacted YAML in `GET /api/v2/status?team=…`. The server evaluates all selectors and decides which groups match.
 
 Let engineers paste labels or start with an existing alert and choose **Test routing**. Use the [dry-run endpoint](modules/api.md#previewing-alerts) to show predicted groups, receivers and selector errors. A dry run cannot verify suppression, deduplication or delivery.
 

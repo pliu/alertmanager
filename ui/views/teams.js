@@ -1,10 +1,11 @@
-import { html, useContext, useEffect, useMemo, useState } from "../vendor/htm-preact.js";
+import { html, useContext, useMemo, useState } from "../vendor/htm-preact.js";
 import { useAccess } from "../access.js";
 import { useApiResource } from "../api.js";
-import { teamConfiguration, teamOverview } from "../team-overview.js";
+import { useTeamConfiguration } from "../configuration.js";
+import { teamOverview } from "../team-overview.js";
 import { TeamScope } from "../components/team-select.js";
 import { Empty, Icon, Metrics, PageHeading, Search, SyntheticToggle, TeamMark } from "../components/controls.js";
-import { newSilenceAddress } from "../routes.js";
+import { newSilenceAddress, routingAddress } from "../routes.js";
 
 function teamName(id) {
   return id === "shared" ? "General fallback" : id;
@@ -33,6 +34,7 @@ function TeamDetails({ row, info, synthetic, writable }) {
   return html`<div class="team-detail">
     <div class="team-links">
       <h3>Routing nodes</h3>
+      <a class="button button-small" href=${routingAddress({ team, synthetic })}>Explore routing</a>
       <a class="button button-small" href=${alertLink(team, synthetic)}>Alert groups</a>
       <a class="button button-small" href=${"#/status?" + new URLSearchParams({ team })}>Configuration</a>
       ${writable && html`<a class="button button-small" href=${newSilenceAddress({ team })}>
@@ -48,8 +50,8 @@ function TeamDetails({ row, info, synthetic, writable }) {
               <span class="count">${row.nodes ? row.nodes.get(name) ?? 0 : "—"}</span>
             </a>
             <div class="team-receivers">
-              ${!receivers.length && "No receivers"}
-              ${receivers.map(([key, value]) => html`<a key=${key}
+              ${!Object.keys(receivers).length && "No receivers"}
+              ${Object.entries(receivers).map(([key, value]) => html`<a key=${key}
                 title=${"View all " + key + " groups for " + teamName(team)}
                 href=${alertLink(team, synthetic, { receiver: key })}><code>${key}=${value}</code></a>`)}
             </div>
@@ -99,18 +101,7 @@ export function Teams({ synthetic }) {
   const status = useApiResource("status");
   const config = status.data?.config;
   const [search, setSearch] = useState("");
-  const [details, setDetails] = useState({});
-  useEffect(() => {
-    let current = true;
-    setDetails({});
-    if (config?.original) {
-      teamConfiguration(config.original).then(
-        data => { if (current) setDetails({ data }); },
-        () => { if (current) setDetails({ error: true }); },
-      );
-    }
-    return () => { current = false; };
-  }, [config?.original]);
+  const details = useTeamConfiguration(config?.original);
 
   const overview = useMemo(() => teamOverview(teams.data ?? [], groups.data, silences.data, synthetic),
     [teams.data, groups.data, silences.data, synthetic]);
