@@ -111,6 +111,20 @@ fn all_scenarios_must_pass_and_each_reports_latency_and_freshness() {
         m.metrics(now + sec(126))
             .contains("alertmanager_canary_healthy 1")
     );
+    m.kafka_error = true;
+    let outage = m.snapshot(now + sec(126));
+    assert_eq!(outage["health"], "failed");
+    let gauges = m.metrics(now + sec(126));
+    for scenario in outage["scenarios"].as_array().unwrap() {
+        assert_eq!(scenario["health"], "failed");
+        assert_eq!(scenario["lastOutcome"], "healthy");
+        assert!(gauges.contains(&format!(
+            "alertmanager_canary_scenario_healthy{{scenario={}}} 0",
+            scenario["name"]
+        )));
+    }
+    m.kafka_error = false;
+    assert_eq!(m.snapshot(now + sec(126))["health"], "healthy");
     assert_eq!(m.snapshot(now + sec(166))["health"], "failed");
 }
 

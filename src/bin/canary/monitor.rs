@@ -252,21 +252,25 @@ impl History {
         self.cycles.truncate(HISTORY);
     }
 
-    fn health(&self, now: DateTime<Utc>) -> &'static str {
-        if self.cycles.front().is_some_and(|c| {
-            now > c.started_at + TimeDelta::seconds(self.scenario.period() + DEADLINE)
-        }) {
+    fn last_outcome(&self) -> Option<&'static str> {
+        self.cycles.iter().find_map(|cycle| {
+            if cycle.error.is_some() {
+                Some("failed")
+            } else {
+                cycle.completed().map(|_| "healthy")
+            }
+        })
+    }
+
+    fn health(&self, now: DateTime<Utc>, kafka_error: bool) -> &'static str {
+        if kafka_error
+            || self.cycles.front().is_some_and(|c| {
+                now > c.started_at + TimeDelta::seconds(self.scenario.period() + DEADLINE)
+            })
+        {
             return "failed";
         }
-        for cycle in &self.cycles {
-            if cycle.error.is_some() {
-                return "failed";
-            }
-            if cycle.completed().is_some() {
-                return "healthy";
-            }
-        }
-        "starting"
+        self.last_outcome().unwrap_or("starting")
     }
 
     fn last_success(&self) -> Option<DateTime<Utc>> {
@@ -325,9 +329,17 @@ impl Monitor {
                 cycle.check_deadlines(now);
             }
         }
-        if self.kafka_error || self.histories.iter().any(|h| h.health(now) == "failed") {
+        if self
+            .histories
+            .iter()
+            .any(|h| h.health(now, self.kafka_error) == "failed")
+        {
             "failed"
-        } else if self.histories.iter().all(|h| h.health(now) == "healthy") {
+        } else if self
+            .histories
+            .iter()
+            .all(|h| h.health(now, self.kafka_error) == "healthy")
+        {
             "healthy"
         } else {
             "starting"
@@ -344,7 +356,7 @@ impl Monitor {
         );
         for h in &self.histories {
             let name = h.scenario.node();
-            let ok = u8::from(!self.kafka_error && h.health(now) == "healthy");
+            let ok = u8::from(h.health(now, self.kafka_error) == "healthy");
             writeln!(
                 metrics,
                 "alertmanager_canary_scenario_healthy{{scenario=\"{name}\"}} {ok}"
@@ -363,7 +375,7 @@ impl Monitor {
             .map(|h| {
                 json!({
                     "name":h.scenario.node(), "intervalSeconds":h.scenario.period(),
-                    "health":h.health(now),"lastSuccess":h.last_success(),"cycles":h.cycles,
+                    "health":h.health(now, self.kafka_error), "lastOutcome":h.last_outcome(), "lastSuccess":h.last_success(),"cycles":h.cycles,
                 })
             })
             .collect();
