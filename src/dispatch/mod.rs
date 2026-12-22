@@ -335,6 +335,10 @@ impl Dispatcher {
         }
     }
 
+    pub(crate) fn has_group(&self, key: &str) -> bool {
+        self.state.groups().contains_key(key)
+    }
+
     pub(crate) fn group_count(&self) -> usize {
         self.state.groups().len()
     }

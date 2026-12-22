@@ -34,7 +34,7 @@ impl Budget {
 }
 
 // Each group has a single flush loop. Hold the exact history and only the
-// resolutions it owed across failed or cancelled writes in this generation.
+// resolutions it owed across failed or cancelled writes and reloads.
 struct Pending {
     history: Arc<NotificationEntry>,
     members: HashSet<Fingerprint>,
@@ -78,6 +78,14 @@ fn normalize_external_url(url: &Url) -> String {
 }
 
 impl Notifier {
+    // Only called between drain and activation. No old or new timer can
+    // concurrently create or clear a retry. Release pins for removed groups.
+    pub(crate) fn inherit_retries(&self, previous: &Self, retained: impl Fn(&str) -> bool) {
+        let mut retries = std::mem::take(&mut *previous.pending.lock().unwrap());
+        retries.retain(|key, _| retained(key));
+        *self.pending.lock().unwrap() = retries;
+    }
+
     pub(crate) fn build(
         silences: Arc<Silences>,
         store: Arc<dyn NotificationLog>,

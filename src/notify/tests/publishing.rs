@@ -405,6 +405,10 @@ async fn failed_resolution_survives_expiry_and_purge_until_the_next_group_tick()
     publisher.flush(tick(0)).await.unwrap();
     tokio::time::advance(Duration::from_secs(10)).await;
     publisher.flush(tick(10)).await.unwrap_err();
+    let replacement = notifier(store.clone());
+    replacement.inherit_retries(&publisher, |key| key == tick(0).group_key);
+    drop(publisher);
+    let publisher = replacement;
     tokio::time::advance(Duration::from_secs(10)).await;
     assert_eq!(store.purge(at(20)).await.unwrap(), 0);
     publisher.flush(tick(20)).await.unwrap();

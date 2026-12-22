@@ -37,6 +37,7 @@ pub struct App {
 pub struct Pipeline {
     pub config: Arc<Config>,
     dispatcher: Dispatcher,
+    notifier: Arc<Notifier>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -210,13 +211,14 @@ impl PipelineResources {
         let router = Arc::new(Router::configured(&config, self.metrics.reporter.clone()));
         let inhibitor =
             Inhibitor::with_reporter(config.inhibit_rules.clone(), self.metrics.reporter.clone());
-        let dispatcher = Dispatcher::staged(
-            router,
-            Arc::new(self.notifier(&config)),
-            self.clock.clone(),
-            inhibitor,
-        );
-        Arc::new(Pipeline { config, dispatcher })
+        let notifier = Arc::new(self.notifier(&config));
+        let dispatcher =
+            Dispatcher::staged(router, notifier.clone(), self.clock.clone(), inhibitor);
+        Arc::new(Pipeline {
+            config,
+            dispatcher,
+            notifier,
+        })
     }
 }
 

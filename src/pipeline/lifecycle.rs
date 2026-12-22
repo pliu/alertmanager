@@ -49,6 +49,11 @@ impl Handoff {
 
 impl Drained {
     fn activate(self, pipelines: &mut Pipelines) -> Arc<Pipeline> {
+        self.replacement
+            .notifier
+            .inherit_retries(&pipelines.active.notifier, |key| {
+                self.replacement.dispatcher.has_group(key)
+            });
         self.replacement.dispatcher.activate(&self.deadlines);
         pipelines.active = self.replacement.clone();
         pipelines.rejected_reload = None;
