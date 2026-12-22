@@ -230,6 +230,7 @@ async function check(page, base, root) {
   await page.getByText("No matching silences").waitFor();
   await search.fill("maintenance");
   await page.getByRole("link", { name: "View matching alerts" }).click();
+  await page.getByRole("button", { name: "Hide synthetic" }).waitFor();
   await groups.filter({ hasText: "1 suppressed" }).waitFor();
   assert.equal(await picker.inputValue(), "payments");
   assert.equal(await page.locator("#filter").inputValue(), prefill);

@@ -16,7 +16,7 @@ function SilenceCard({ silence, onEnd, detail = false }) {
   const [error, setError] = useState(null);
   const address = silenceAddress(id);
   const matches = new URLSearchParams({
-    team: silence.team, filter: selector, silenced: true, inhibited: true, view: "individual",
+    team: silence.team, filter: selector, silenced: true, inhibited: true, synthetic: true, view: "individual",
   });
   const copy = newSilenceAddress({ team: canSilence(silence.team) ? silence.team : "", selector, comment });
 
