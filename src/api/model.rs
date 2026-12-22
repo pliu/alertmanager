@@ -51,7 +51,7 @@ pub struct SilenceRequest<T> {
     pub comment: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertStatus {
     pub state: crate::suppression::AlertState,

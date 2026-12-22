@@ -788,7 +788,20 @@ route:
         .collect::<Vec<_>>();
     let regular = get(&router, GROUPS, &[], StatusCode::OK).await;
     assert_eq!(streamed.len(), regular.as_array().unwrap().len());
-    for (summary, group) in streamed.iter().zip(regular.as_array().unwrap()) {
+    for (index, (summary, group)) in streamed.iter().zip(regular.as_array().unwrap()).enumerate() {
+        let page = get(
+            &router,
+            GROUPS,
+            &[
+                ("limit", "1"),
+                ("memberLimit", "100"),
+                ("offset", &index.to_string()),
+            ],
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(page["items"][0]["alerts"], group["alerts"]);
+        assert_eq!(page["items"][0]["groupKey"], group["groupKey"]);
         assert_eq!(summary["groupKey"], group["groupKey"]);
         assert_eq!(summary["alerts"], json!([]));
         let members = group["alerts"].as_array().unwrap();

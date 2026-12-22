@@ -21,26 +21,53 @@ pub(super) struct AlertQuery {
     pub(super) page: Page,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SortKey {
+    Age,
+    Count,
+    Name,
+}
+
 #[derive(Default)]
 pub(super) struct Page {
     pub limit: Option<usize>,
     pub offset: usize,
     pub member_limit: usize,
     pub member_offset: usize,
-    pub ndjson: bool,
+    ndjson: bool,
     pub hide_synthetic: bool,
     pub group_key: Option<String>,
     pub receiver_key: Option<String>,
     pub focus: Option<String>,
     pub fingerprint: Option<String>,
     pub search: String,
-    pub sort: String,
-    pub individual: bool,
+    pub sort: Option<(SortKey, bool)>,
+    individual: bool,
     pub overview: bool,
     pub either: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Output {
+    Full,
+    Summary,
+    Individual,
+    Stream,
+}
+
 impl Page {
+    pub fn output(&self) -> Output {
+        if self.ndjson {
+            Output::Stream
+        } else if self.individual {
+            Output::Individual
+        } else if self.limit.is_some() {
+            Output::Summary
+        } else {
+            Output::Full
+        }
+    }
+
     pub fn contains(&self, index: usize) -> bool {
         index >= self.offset && self.limit.is_none_or(|limit| index - self.offset < limit)
     }
@@ -124,14 +151,15 @@ impl AlertQuery {
                         "focus" if groups => page.focus = Some(value.into_owned()),
                         "fingerprint" => page.fingerprint = Some(value.into_owned()),
                         "search" if groups => page.search = value.trim().to_lowercase(),
-                        "sort"
-                            if groups
-                                && matches!(
-                                    value.as_ref(),
-                                    "" | "age" | "-age" | "name" | "-name" | "count" | "-count"
-                                ) =>
-                        {
-                            page.sort = value.into_owned()
+                        "sort" if groups && value.is_empty() => {}
+                        "sort" if groups => {
+                            let key = match value.strip_prefix('-').unwrap_or(&value) {
+                                "age" => SortKey::Age,
+                                "count" => SortKey::Count,
+                                "name" => SortKey::Name,
+                                _ => return Err(ApiError::bad_request("sort: invalid parameter")),
+                            };
+                            page.sort = Some((key, value.starts_with('-')));
                         }
                         "individual" if groups => page.individual = parse_bool(&name, &value)?,
                         "overview" if groups => page.overview = parse_bool(&name, &value)?,
@@ -158,7 +186,7 @@ impl AlertQuery {
                     || page.individual
                     || page.overview
                     || !page.search.is_empty()
-                    || !page.sort.is_empty()))
+                    || page.sort.is_some()))
             || (page.member_offset > 0 && page.member_limit == 0)
         {
             return Err(ApiError::bad_request(

@@ -60,6 +60,10 @@ pub(crate) struct Matches {
 }
 
 impl Matches {
+    pub(crate) fn has_multiple_targets(&self) -> bool {
+        self.targets.len() > 1
+    }
+
     fn new(router: &Router, matcher: &SourceMatcher, pool: &Targets, labels: &LabelSet) -> Self {
         let routes = router.find(labels);
         let targets = routes

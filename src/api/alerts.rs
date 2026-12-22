@@ -1,4 +1,5 @@
 mod pages;
+mod selection;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -15,12 +16,11 @@ use crate::alerts::Alert;
 use crate::config::Config;
 use crate::dispatch::Matches;
 use crate::pipeline::App;
-use crate::suppression::{AlertEvaluation, AlertState, Causes, Evaluation};
-use crate::team::Scope;
+use crate::suppression::{AlertState, Causes, Evaluation};
 use crate::time::{rfc3339_millis, truncate_to_millis};
 
 use super::error::ApiError;
-use super::query::AlertQuery;
+use super::query::{AlertQuery, Output, SortKey};
 use super::read_json_body;
 
 use super::model::{AlertRequest, AlertStatus, AlertView, DryRun, GroupMatch, GroupView, Receiver};
@@ -201,7 +201,7 @@ pub(super) async fn list(
             }
         }
     }
-    if query.page.ndjson {
+    if query.page.output() == Output::Stream {
         return Ok(ndjson(result));
     }
     if query.page.limit.is_some() {
@@ -222,7 +222,6 @@ pub(super) async fn groups(
         })
         .await;
     let mut groups = snapshot.items;
-    let now = evaluation.now();
     groups.retain(|group| {
         query.matches_receivers(group.route.receivers.keys())
             && query
@@ -232,47 +231,33 @@ pub(super) async fn groups(
                 .is_none_or(|key| group.route.receivers.contains_key(key))
     });
     groups.sort_unstable_by(|a, b| (&a.labels, &a.key).cmp(&(&b.labels, &b.key)));
-    let mut result = Vec::new();
-    if query.page.limit.is_some() || query.page.ndjson {
-        return Ok(pages::groups(&query, &groups, &snapshot.matches_by_alert, &evaluation).await);
+    let matches = &snapshot.matches_by_alert;
+    let selected = selection::select(&query, &groups, matches, &evaluation).await;
+    if query.page.output() != Output::Full {
+        return Ok(pages::groups(&query, selected, matches).await);
     }
-    // Label filters and inhibition are global. Silences depend on the owner.
-    let mut common = HashMap::new();
+    let mut result = Vec::with_capacity(selected.len());
+    let mut fields = HashMap::new();
     let mut scanned = 0usize;
-    for group in groups {
-        let muted_by = group.route.muted_by_time(now);
-        let mut alerts = Vec::new();
-        for alert in &group.alerts {
+    for s in selected {
+        let group = s.group;
+        let mut alerts = Vec::with_capacity(s.members.len());
+        for alert in &s.members {
             scanned += 1;
-            if scanned.is_multiple_of(64) {
+            if scanned.is_multiple_of(128) {
                 tokio::task::yield_now().await;
             }
-            if !alert.is_firing(now) {
-                continue;
-            }
             let fp = alert.labels.fingerprint();
-            let alert_data = common.entry(fp).or_insert_with(|| {
-                Common::evaluate(
-                    alert,
-                    snapshot.matches_by_alert.get(&fp)?,
-                    &evaluation,
-                    &query,
-                )
+            let fields = fields
+                .entry(fp)
+                .or_insert_with(|| SharedFields::new(alert, &matches[&fp], &query));
+            alerts.push(AlertView {
+                fields: fields.clone(),
+                status: s.status(alert),
             });
-            if let Some(view) = alert_data
-                .as_ref()
-                .and_then(|data| data.view(&query, std::iter::once(group.route.scope()), &muted_by))
-            {
-                alerts.push(view);
-            }
-        }
-        if alerts.is_empty()
-            || (!query.muted && !alerts.iter().any(|a| a.status.state == AlertState::Active))
-        {
-            continue;
         }
         result.push(GroupView {
-            destination: GroupMatch::new(&group.route, group.key, group.labels),
+            destination: GroupMatch::new(&group.route, group.key.clone(), group.labels.clone()),
             route_labels: BTreeMap::new(),
             alerts,
         });
@@ -281,6 +266,15 @@ pub(super) async fn groups(
 }
 
 impl AlertStatus {
+    fn active() -> Self {
+        Self {
+            state: AlertState::Active,
+            silenced_by: vec![],
+            inhibited_by: vec![],
+            muted_by: vec![],
+        }
+    }
+
     fn new(causes: Causes, muted_by: &[String]) -> Self {
         Self {
             state: causes.state(muted_by),
@@ -332,39 +326,6 @@ impl SharedFields {
                     .map(|name| Receiver { name: name.clone() })
                     .collect()
             },
-        })
-    }
-}
-
-struct Common<'a> {
-    suppression: AlertEvaluation<'a>,
-    fields: Arc<SharedFields>,
-}
-
-impl<'a> Common<'a> {
-    fn evaluate(
-        alert: &Arc<Alert>,
-        matches: &Matches,
-        evaluation: &'a Evaluation<'_>,
-        query: &AlertQuery,
-    ) -> Option<Self> {
-        query.matches_labels(&alert.labels).then(|| Self {
-            suppression: evaluation.alert(&alert.labels),
-            fields: SharedFields::new(alert, matches, query),
-        })
-    }
-
-    fn view(
-        &self,
-        query: &AlertQuery,
-        teams: impl Iterator<Item = Scope>,
-        muted_by: &[String],
-    ) -> Option<AlertView<SharedFields>> {
-        let causes = self.suppression.causes(teams);
-        let status = AlertStatus::new(causes, muted_by);
-        status.included(query).then(|| AlertView {
-            fields: self.fields.clone(),
-            status,
         })
     }
 }
