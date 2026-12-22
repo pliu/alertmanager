@@ -15,6 +15,8 @@ target/release/alertmanager --config-file examples/alertmanager.yml \
   --listen-address=127.0.0.1:9093 --data-dir data
 ```
 
+For a server-only build, use `cargo build --locked --release --no-default-features --bin alertmanager`. This skips the Kubernetes client, MCP SDK and tools’ HTTP client. Each tool has a feature matching its binary name. For example, `cargo build --locked --no-default-features --features alertmanager-mcp --bin alertmanager-mcp` builds the MCP server without the Kubernetes client. The default build includes all six binaries.
+
 In another terminal, send an alert and open [the UI](http://127.0.0.1:9093/).
 
 ```sh
