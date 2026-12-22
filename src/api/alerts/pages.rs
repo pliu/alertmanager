@@ -61,6 +61,7 @@ struct Summary {
     destination: GroupMatch,
     group_by: crate::config::GroupBy,
     title: String,
+    #[serde(with = "crate::time::rfc3339_millis")]
     oldest: DateTime<Utc>,
     levels: BTreeSet<String>,
     alert_count: usize,

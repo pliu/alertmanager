@@ -1329,3 +1329,21 @@ async fn focused_pages_include_the_target_and_honor_explicit_continuations() {
     .await;
     assert_eq!(missing["items"], json!([]));
 }
+
+#[tokio::test]
+async fn group_age_preserves_milliseconds_on_leap_seconds() {
+    let (_, router) = setup(BASIC);
+    for fraction in ["000", "123"] {
+        let start = format!("2016-12-31T23:59:60.{fraction}Z");
+        let body = json!([{"labels":{"alertname":fraction},"startsAt":start}]);
+        empty_ok(post(&router, body.to_string()).await).await;
+        let page = get(
+            &router,
+            GROUPS,
+            &[("limit", "1"), ("search", fraction)],
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(page["items"][0]["oldest"], start);
+    }
+}
