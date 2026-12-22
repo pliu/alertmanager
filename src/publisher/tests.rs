@@ -128,3 +128,96 @@ async fn acknowledgement_panic_retries_only_the_delete() {
     stop.send(()).unwrap();
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn shutdown_waits_for_the_last_acknowledgement_to_return() {
+    use crate::queue::NotificationId;
+    use crate::store::{OutboxStats, StoreError};
+    use std::collections::HashSet;
+    use tokio::sync::Notify;
+    use tokio::time::Instant;
+
+    struct DelayedAck {
+        store: Store,
+        committed: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Outbox for DelayedAck {
+        fn stats(&self) -> OutboxStats {
+            self.store.stats()
+        }
+        fn changed(&self) -> &Notify {
+            self.store.changed()
+        }
+        fn defer(&self, event: &Notification, until: Instant) {
+            self.store.defer(event, until);
+        }
+        async fn heads(
+            &self,
+            skip: &HashSet<NotificationId>,
+            limit: usize,
+        ) -> Result<(Vec<Arc<Notification>>, Option<Instant>), StoreError> {
+            self.store.heads(skip, limit).await
+        }
+        async fn acknowledge(&self, event: &Notification) -> Result<(), StoreError> {
+            self.store.acknowledge(event).await?;
+            // The index is empty while this task still owns the store.
+            self.committed.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    let outbox = Arc::new(DelayedAck {
+        store: Store::in_memory(),
+        committed: Notify::new(),
+        release: Notify::new(),
+    });
+    enqueue(&outbox.store, Status::Firing).await;
+    let (queue, _rx) = queue::in_memory(1.try_into().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let publisher = super::run(
+        outbox.clone(),
+        queue,
+        Metrics::new().publications,
+        stopped,
+        Duration::from_secs(5),
+    );
+    tokio::pin!(publisher);
+    tokio::select! {
+        _ = &mut publisher => panic!("publisher exited before shutdown"),
+        _ = outbox.committed.notified() => {}
+    }
+    assert!(outbox.is_empty());
+    stop.send(()).unwrap();
+    assert!(futures_util::poll!(&mut publisher).is_pending());
+    outbox.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), publisher)
+        .await
+        .unwrap();
+    assert_eq!(Arc::strong_count(&outbox), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_stops_at_grace_and_keeps_unpublished_events_for_retry() {
+    let store = Arc::new(Store::in_memory());
+    enqueue(&store, Status::Firing).await;
+    let (queue, rx) = queue::in_memory(1.try_into().unwrap());
+    drop(rx);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let grace = Duration::from_secs(1);
+    let publisher = super::run(
+        store.clone(),
+        queue,
+        Metrics::new().publications,
+        stopped,
+        grace,
+    );
+    stop.send(()).unwrap();
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(grace * 2, publisher).await.unwrap();
+    assert!(started.elapsed() >= grace);
+    assert_eq!(store.stats().pending, 1);
+}

@@ -3,7 +3,7 @@ use futures_util::FutureExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
@@ -24,14 +24,19 @@ pub(crate) async fn run(
     stop: oneshot::Receiver<()>,
     grace: Duration,
 ) {
+    let (drain, mut draining) = watch::channel(false);
     let worker = async {
         loop {
             // A failed worker drops its outstanding tasks. The durable
             // outbox supplies any unacknowledged events on restart.
-            let result = std::panic::AssertUnwindSafe(publish_ready(&outbox, &queue, &metrics))
-                .catch_unwind()
-                .await;
-            metrics.storage_failed.inc();
+            let result = std::panic::AssertUnwindSafe(publish_ready(
+                &outbox,
+                &queue,
+                &metrics,
+                &mut draining,
+            ))
+            .catch_unwind()
+            .await;
             match result {
                 Ok(Err(err)) => {
                     tracing::error!(%err, "publication task failed, restarting publisher")
@@ -39,6 +44,7 @@ pub(crate) async fn run(
                 Err(_) => tracing::error!("outbox worker panicked, restarting publisher"),
                 Ok(Ok(())) => return,
             }
+            metrics.storage_failed.inc();
             sleep(FIRST_RETRY).await;
         }
     };
@@ -47,31 +53,28 @@ pub(crate) async fn run(
         _ = &mut worker => return,
         result = stop => if result.is_err() { return; },
     }
-    if !outbox.is_empty() {
-        // Any incomplete attempts remain on disk. A broker outage cannot
-        // hold shutdown open indefinitely.
-        let wait = async {
-            while !outbox.is_empty() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::select! {
-            _ = worker => {}
-            _ = timeout(grace, wait) => {}
-        }
-    }
+    // Let the worker finish any in-flight storage calls. If the broker stays
+    // unavailable, unacknowledged records remain on disk for the next startup.
+    drain.send_replace(true);
+    let _ = timeout(grace, worker).await;
 }
 
 async fn publish_ready(
     outbox: &Arc<dyn Outbox>,
     queue: &Arc<dyn NotificationQueue>,
     metrics: &PublishMetrics,
+    draining: &mut watch::Receiver<bool>,
 ) -> Result<(), tokio::task::JoinError> {
     // Independent groups can publish and acknowledge concurrently.
     let mut active = JoinSet::new();
     let mut busy = HashSet::new();
     let mut retries = HashMap::new();
     loop {
+        // The index can reach zero before the last acknowledgement returns.
+        // Join the send tasks as well before releasing the database.
+        if *draining.borrow_and_update() && active.is_empty() && outbox.is_empty() {
+            return Ok(());
+        }
         let mut wake = None;
         if active.len() < CONCURRENCY {
             match outbox.heads(&busy, CONCURRENCY - active.len()).await {
@@ -111,6 +114,7 @@ async fn publish_ready(
                     }
                 }
             }
+            _ = draining.changed() => {}
             _ = outbox.changed().notified(), if active.len() < CONCURRENCY => {}
             _ = async { sleep_until(wake.unwrap()).await }, if wake.is_some() && active.len() < CONCURRENCY => {}
         }
