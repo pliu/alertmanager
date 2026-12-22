@@ -1,6 +1,8 @@
 //! Independent Alertmanager HTTP sender and Kafka verifier for the kind cluster.
 mod monitor;
 mod scenario;
+#[path = "../support/shutdown.rs"]
+mod shutdown;
 
 use alertmanager::notification_event::Notification;
 use axum::{Json, Router, routing::get};
@@ -133,21 +135,11 @@ async fn send(state: Shared, http: reqwest::Client, base: String) {
     futures_util::future::join_all(ALL.map(|scenario| run(&state, &http, &url, scenario))).await;
 }
 
-async fn shutdown() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = signal(SignalKind::terminate()).expect("register SIGTERM");
-        tokio::select! {
-            _ = terminate.recv() => {},
-            _ = tokio::signal::ctrl_c() => {},
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
-}
-
-async fn consume(state: Shared, brokers: String) -> Result<(), confluent_kafka::common::Error> {
+async fn consume(
+    state: Shared,
+    brokers: String,
+    stop: &mut tokio::sync::watch::Receiver<()>,
+) -> Result<(), confluent_kafka::common::Error> {
     let properties = [
         ("bootstrap.servers", brokers.as_str()),
         ("group.id", "alertmanager-canary"),
@@ -163,18 +155,13 @@ async fn consume(state: Shared, brokers: String) -> Result<(), confluent_kafka::
         ByteArrayDeserializer::new(),
         ByteArrayDeserializer::new(),
     )?;
-    let result = async {
+    let read = async {
         let partitions = consumer.partitions_for(TOPIC).await?.len();
         consumer
             .subscribe_with_topics(vec![TOPIC.to_owned()])
             .await?;
-        let stop = shutdown();
-        tokio::pin!(stop);
         loop {
-            let records = tokio::select! {
-                _ = &mut stop => return Ok(()),
-                records = consumer.poll(Duration::from_secs(1)) => records?,
-            };
+            let records = consumer.poll(Duration::from_secs(1)).await?;
             let mut monitor = state.lock().unwrap();
             monitor.kafka_error = false;
             monitor.assigned = partitions > 0 && consumer.assignment().len() == partitions;
@@ -187,8 +174,11 @@ async fn consume(state: Shared, brokers: String) -> Result<(), confluent_kafka::
                 }
             }
         }
-    }
-    .await;
+    };
+    let result = tokio::select! {
+        _ = stop.changed() => Ok(()),
+        result = read => result,
+    };
     // Release assignments on SIGTERM instead of waiting for session expiry.
     consumer.close().await?;
     result
@@ -197,21 +187,29 @@ async fn consume(state: Shared, brokers: String) -> Result<(), confluent_kafka::
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    let shutdown = shutdown::listen();
     let state = Shared::default();
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    // Closing this channel interrupts discovery, polling and reconnect delays.
+    let (stop, mut stopped) = tokio::sync::watch::channel(());
     let reader = state.clone();
     let mut kafka = tokio::spawn(async move {
-        while let Err(error) = consume(reader.clone(), args.kafka_brokers.clone()).await {
+        while let Err(error) =
+            consume(reader.clone(), args.kafka_brokers.clone(), &mut stopped).await
+        {
             {
                 let mut monitor = reader.lock().unwrap();
                 monitor.assigned = false;
                 monitor.kafka_error = true;
             }
             eprintln!("Kafka consumer failed: {error}");
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::select! {
+                _ = stopped.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
         }
     });
     let mut sender = tokio::spawn(send(state.clone(), http, args.alertmanager_url));
@@ -230,6 +228,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         result = axum::serve(listener,app) => result?,
         result = &mut kafka => result?,
         result = &mut sender => result?,
+        _ = shutdown => {
+            sender.abort();
+            drop(stop);
+            match tokio::time::timeout(Duration::from_secs(2), &mut kafka).await {
+                Ok(result) => result?,
+                Err(_) => kafka.abort(),
+            }
+        }
     }
     Ok(())
 }

@@ -1,5 +1,7 @@
 //! Stateless, read-only MCP over Streamable HTTP. Runs separately from Alertmanager.
 mod cache;
+#[path = "../support/shutdown.rs"]
+mod shutdown;
 mod tools;
 
 use axum::{
@@ -146,6 +148,7 @@ fn router(cache: Cache, canary: bool, hosts: Vec<String>) -> Router {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    let shutdown = shutdown::listen();
     let cache = Cache::default();
     let app = router(cache.clone(), args.canary_url.is_some(), args.allowed_host);
     let poller = Poller::new(
@@ -157,7 +160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let listener = tokio::net::TcpListener::bind(args.listen_address).await?;
     tokio::select! {
-        result = axum::serve(listener,app) => result?,
+        result = axum::serve(listener,app).with_graceful_shutdown(shutdown) => result?,
         result = tokio::spawn(poller.run()) => result?,
     }
     Ok(())

@@ -1,4 +1,7 @@
 //! Publish labelled ConfigMaps as complete file snapshots for Alertmanager.
+#[path = "support/shutdown.rs"]
+mod shutdown;
+
 use alertmanager::{config, team::TeamId};
 use futures_util::StreamExt;
 use k8s_openapi::api::core::v1::ConfigMap;
@@ -83,6 +86,13 @@ fn publish<'a>(root: &Path, maps: impl Iterator<Item = &'a ConfigMap>) -> Result
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    tokio::select! {
+        _ = shutdown::listen() => Ok(()),
+        result = sync_config() => result,
+    }
+}
+
+async fn sync_config() -> Result<()> {
     let client = Client::try_from(Config::incluster()?)?;
     let maps = Api::<ConfigMap>::default_namespaced(client);
     let config = watcher::Config::default().labels("alertmanager-config=rust-alertmanager");

@@ -313,3 +313,23 @@ mod unix {
         assert_eq!(server.wait(Duration::from_secs(8)).await.code(), Some(1));
     }
 }
+
+#[cfg(all(unix, feature = "alertmanager-mcp"))]
+#[tokio::test]
+async fn mcp_exits_on_sigterm_while_waiting_for_upstream() {
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut process = process::ServerProcess(
+        Command::new(env!("CARGO_BIN_EXE_alertmanager-mcp"))
+            .args(["--listen-address", "127.0.0.1:0", "--alertmanager-url"])
+            .arg(format!("http://{}", upstream.local_addr().unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+    // Hold the poller's first connection open without sending a response.
+    let (_socket, _) = tokio::time::timeout(Duration::from_secs(5), upstream.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    process.signal("TERM");
+    assert!(process.wait(Duration::from_secs(3)).await.success());
+}
