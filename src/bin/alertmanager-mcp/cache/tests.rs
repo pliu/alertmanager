@@ -407,3 +407,54 @@ async fn streams_large_snapshots_and_joins_members_beyond_the_first_page() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn joins_only_matching_revisions_and_distinguishes_incomplete_members_from_truncated_groups()
+{
+    let cache = Cache::default();
+    let app = crate::router(cache.clone(), false, vec![]);
+    let server = Uuid::new_v4();
+    let publish = |source, row, total, generation, index| {
+        let mut snap = snapshot(Value::Null);
+        snap.data = Arc::new(Data::Rows {
+            rows: vec![serde_json::value::to_raw_value(&row).unwrap()],
+            total,
+            generation: Some(generation),
+            index,
+        });
+        cache.publish(source, Some(snap));
+    };
+    let alert = json!({"fingerprint":"0000000000000001","labels":{"alertname":"Down"},"snapshotRevision":7});
+    publish(
+        Source::Alerts,
+        alert,
+        1,
+        server,
+        HashMap::from([(
+            1,
+            IndexedAlert {
+                position: 0,
+                synthetic: false,
+                revision: Some(7),
+            },
+        )]),
+    );
+    for (generation, revision, total, incomplete) in [
+        (server, 7, 1, false),
+        (server, 8, 1, true),
+        (Uuid::new_v4(), 7, 1, true),
+        (server, 7, 2, false),
+    ] {
+        let group = json!({"node":"main","alertCount":1,"members":["0000000000000001"],"memberRevisions":[revision]});
+        publish(Source::Groups, group, total, generation, HashMap::new());
+        let result = call(&app, "list_alert_groups", json!({})).await;
+        let out = &result["result"]["structuredContent"];
+        assert_eq!(out["partial"], incomplete || total > 1, "{result}");
+        assert_eq!(out["partial"], out["data"]["partial"]);
+        assert_eq!(out["data"]["membersPartial"], incomplete);
+        assert_eq!(
+            out["data"]["items"].as_array().unwrap().is_empty(),
+            incomplete
+        );
+    }
+}

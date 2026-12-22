@@ -157,20 +157,36 @@ impl Groups {
         &self,
         group: &Value,
         alerts: &Data,
+        group_generation: Option<uuid::Uuid>,
         limit: usize,
         deadline: Instant,
         partial: &mut bool,
     ) -> Result<Option<Value>, &'static str> {
-        let Data::Rows { rows, index, total } = alerts else {
+        let Data::Rows {
+            rows,
+            index,
+            total,
+            generation,
+        } = alerts
+        else {
             return Err("Missing alert index");
         };
+        if group_generation != *generation {
+            *partial = true;
+            return Ok(None);
+        }
         *partial |= rows.len() < *total;
         let offset = self.member_offset.unwrap_or_default();
         let mut count = 0;
         let mut members = Vec::new();
         let mut bytes = 0;
         let mut full = false;
-        for member in group["members"].as_array().ok_or("Missing group members")? {
+        for (i, member) in group["members"]
+            .as_array()
+            .ok_or("Missing group members")?
+            .iter()
+            .enumerate()
+        {
             if Instant::now() >= deadline {
                 return Err("Query timed out");
             }
@@ -179,11 +195,16 @@ impl Groups {
             }
             let id = member.as_str().ok_or("Missing member fingerprint")?;
             let fp = u64::from_str_radix(id, 16).map_err(|_| "Invalid fingerprint")?;
-            let Some(&(pos, synthetic)) = index.get(&fp) else {
+            let Some(indexed) = index.get(&fp) else {
                 *partial = true;
                 continue;
             };
-            if synthetic && !self.alerts.include_synthetic {
+            if group["memberRevisions"][i].as_u64() != indexed.revision {
+                *partial = true;
+                continue;
+            }
+            let pos = indexed.position;
+            if indexed.synthetic && !self.alerts.include_synthetic {
                 continue;
             }
             let suppressed = &group["suppression"][id];
@@ -228,7 +249,9 @@ impl Groups {
                 .as_object()
                 .ok_or("Invalid group")?
                 .iter()
-                .filter(|(k, _)| !matches!(k.as_str(), "members" | "suppression"))
+                .filter(|(k, _)| {
+                    !matches!(k.as_str(), "members" | "memberRevisions" | "suppression")
+                })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         );
@@ -357,7 +380,12 @@ impl Queries {
             if let Data::Rows { rows, total, .. } = snap.data.as_ref() {
                 result["snapshotTotal"] = json!(total);
                 result["snapshotCached"] = json!(rows.len());
-                result["partial"] = json!(rows.len() < *total || result["data"]["partial"] == true);
+                let partial = rows.len() < *total || result["data"]["membersPartial"] == true;
+                result["partial"] = json!(partial);
+                if result["data"].get("membersPartial").is_some() {
+                    // Keep the old nested field as an alias for the whole result.
+                    result["data"]["partial"] = json!(partial);
+                }
                 if result["partial"] == true {
                     result["warning"] = json!(
                         "Partial snapshot. Filters and nextOffset cover only cached rows and available members. Missing matches are inconclusive."
@@ -429,8 +457,15 @@ impl Queries {
                 {
                     return Ok(None);
                 }
-                if let Some(alerts) = &linked {
-                    return q.join(group, &alerts.data, limit, deadline, &mut partial);
+                if let (Some(alerts), Data::Rows { generation, .. }) = (&linked, data) {
+                    return q.join(
+                        group,
+                        &alerts.data,
+                        *generation,
+                        limit,
+                        deadline,
+                        &mut partial,
+                    );
                 }
                 // Legacy upstream arrays already include the complete members.
                 let mut group = group.clone();
@@ -453,7 +488,14 @@ impl Queries {
             if let Some(alerts) = linked {
                 result["alertsSnapshotAt"] = json!(alerts.captured);
                 result["alertsStale"] = json!(alerts.stale);
-                result["partial"] = json!(partial);
+                result["membersPartial"] = json!(partial);
+                result["revisionChecked"] = json!(matches!(
+                    data,
+                    Data::Rows {
+                        generation: Some(_),
+                        ..
+                    }
+                ));
             }
             Ok(result)
         })

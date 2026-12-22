@@ -1,4 +1,5 @@
 //! Only this module can contact upstream services. Tool handlers get a read handle.
+use alertmanager::api::model::snapshot::{AlertRow, GENERATION_HEADER, GroupRow, IndexFields};
 use chrono::{DateTime, Utc};
 use reqwest::{Client, Url, redirect::Policy};
 use serde_json::{Value, value::RawValue};
@@ -8,6 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, sleep_until};
+use uuid::Uuid;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 const MIB: usize = 1024 * 1024;
@@ -87,8 +89,8 @@ pub enum Data {
     Rows {
         rows: Vec<Box<RawValue>>,
         total: usize,
-        // Alert fingerprint -> position and synthetic flag. Group streams have no index.
-        index: HashMap<u64, (usize, bool)>,
+        generation: Option<Uuid>,
+        index: HashMap<u64, IndexedAlert>,
     },
 }
 
@@ -101,26 +103,11 @@ impl Data {
     }
 }
 
-// Validate shape without allocating a JSON tree for every label and annotation.
-#[derive(serde::Deserialize)]
-struct AlertRecord<'a> {
-    fingerprint: &'a str,
-    labels: LabelFlags,
-}
-
-#[derive(serde::Deserialize)]
-struct LabelFlags {
-    synthetic: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GroupRecord<'a> {
-    #[serde(rename = "node")]
-    _node: String,
-    alert_count: usize,
-    #[serde(borrow)]
-    members: Vec<&'a str>,
+#[derive(Clone, Copy)]
+pub struct IndexedAlert {
+    pub position: usize,
+    pub synthetic: bool,
+    pub revision: Option<u64>,
 }
 
 type FetchError = Box<dyn std::error::Error + Send + Sync>;
@@ -130,6 +117,11 @@ async fn read_rows(
     source: Source,
     budget: usize,
 ) -> Result<Data, FetchError> {
+    let generation = response
+        .headers()
+        .get(GENERATION_HEADER)
+        .map(|h| h.to_str()?.parse::<Uuid>().map_err(FetchError::from))
+        .transpose()?;
     let total = response
         .headers()
         .get("x-total-count")
@@ -146,7 +138,12 @@ async fn read_rows(
                 if rows.len() >= total {
                     return Err("invalid snapshot total".into());
                 }
-                return Ok(Data::Rows { rows, total, index });
+                return Ok(Data::Rows {
+                    rows,
+                    total,
+                    index,
+                    generation,
+                });
             }
             remaining -= part.len();
             line.extend_from_slice(part);
@@ -155,24 +152,22 @@ async fn read_rows(
             }
             let raw: Box<RawValue> = serde_json::from_slice(&line)?;
             let valid = if source == Source::Alerts {
-                let alert: AlertRecord = serde_json::from_str(raw.get())?;
-                let id = u64::from_str_radix(alert.fingerprint, 16)?;
-                index
-                    .insert(
-                        id,
-                        (
-                            rows.len(),
-                            alert.labels.synthetic.as_deref() == Some("true"),
-                        ),
-                    )
-                    .is_none()
+                let alert: AlertRow<IndexFields<'_>> = serde_json::from_str(raw.get())?;
+                let id = u64::from_str_radix(alert.fields.fingerprint, 16)?;
+                alert.snapshot_revision.is_some() == generation.is_some()
+                    && index
+                        .insert(
+                            id,
+                            IndexedAlert {
+                                position: rows.len(),
+                                synthetic: alert.fields.labels.synthetic.as_deref() == Some("true"),
+                                revision: alert.snapshot_revision,
+                            },
+                        )
+                        .is_none()
             } else {
-                let group: GroupRecord = serde_json::from_str(raw.get())?;
-                group.alert_count == group.members.len()
-                    && group
-                        .members
-                        .iter()
-                        .all(|id| u64::from_str_radix(id, 16).is_ok())
+                let group: GroupRow = serde_json::from_str(raw.get())?;
+                group.valid(generation)
             };
             if !valid || rows.len() >= total {
                 return Err("invalid snapshot row".into());
@@ -184,7 +179,12 @@ async fn read_rows(
     if !line.is_empty() || rows.len() != total {
         return Err("incomplete snapshot stream".into());
     }
-    Ok(Data::Rows { rows, total, index })
+    Ok(Data::Rows {
+        rows,
+        total,
+        index,
+        generation,
+    })
 }
 
 #[derive(Clone)]

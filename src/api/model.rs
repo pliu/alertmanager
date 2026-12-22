@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub mod snapshot;
 pub use crate::dispatch::RouteError;
 
 /// One distinct receiver map key, in route traversal order.

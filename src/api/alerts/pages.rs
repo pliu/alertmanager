@@ -68,8 +68,8 @@ struct Summary {
     suppressed_count: usize,
     synthetic_count: usize,
     alerts: Vec<AlertView<SharedFields>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    members: Vec<String>,
+    #[serde(flatten)]
+    membership: Option<Membership<String>>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     suppression: HashMap<String, AlertStatus>,
 }
@@ -188,14 +188,14 @@ pub(super) async fn groups(
                 .filter(|a| a.labels.get("synthetic") == "true")
                 .count(),
             alerts,
-            members: if page.output() == Output::Stream {
-                s.members
+            membership: (page.output() == Output::Stream).then(|| Membership {
+                members: s
+                    .members
                     .iter()
                     .map(|a| a.labels.fingerprint().to_string())
-                    .collect()
-            } else {
-                Vec::new()
-            },
+                    .collect(),
+                member_revisions: s.members.iter().map(|a| a.revision).collect(),
+            }),
             suppression: if page.output() == Output::Stream {
                 s.suppression
                     .into_iter()

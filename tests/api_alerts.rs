@@ -1260,11 +1260,31 @@ async fn snapshot_stream_preserves_complete_rows_and_counts() {
         ("/api/v2/alerts/groups?format=ndjson&memberLimit=1", 1),
     ] {
         let response = request(&router, Method::GET, url, None, Body::empty()).await;
+        use alertmanager::api::model::snapshot::{
+            AlertRow, GENERATION_HEADER, GroupRow, IndexFields,
+        };
+        let generation = response.headers()[GENERATION_HEADER]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
         assert_eq!(response.headers()["x-total-count"], total.to_string());
         let bytes = axum::body::to_bytes(response.into_body(), 10000)
             .await
             .unwrap();
-        let rows = std::str::from_utf8(&bytes)
+        for line in std::str::from_utf8(&bytes).unwrap().lines() {
+            if total == 1 {
+                assert!(
+                    serde_json::from_str::<GroupRow>(line)
+                        .unwrap()
+                        .valid(Some(generation))
+                );
+            } else {
+                let row = serde_json::from_str::<AlertRow<IndexFields>>(line).unwrap();
+                assert!(row.snapshot_revision.is_some());
+            }
+        }
+        let mut rows = std::str::from_utf8(&bytes)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -1274,6 +1294,9 @@ async fn snapshot_stream_preserves_complete_rows_and_counts() {
             assert_eq!(rows[0]["alertCount"], 2);
             assert_eq!(rows[0]["alerts"].as_array().unwrap().len(), 1);
         } else {
+            for alert in &mut rows {
+                alert.as_object_mut().unwrap().remove("snapshotRevision");
+            }
             assert_eq!(json!(rows), get(&router, ALERTS, &[], StatusCode::OK).await);
         }
     }

@@ -41,6 +41,10 @@ Each successful call returns `source`, `snapshotAt` (UTC fetch start), `stale` a
 
 ## Alert and group snapshots
 
+Versioned NDJSON streams share an `x-alertmanager-snapshot-v1` process UUID. The alert stream supplies `snapshotRevision`, and the group stream supplies `memberRevisions` in fingerprint order. MCP omits mismatched members and reports a partial result until the poller catches up. Legacy unversioned streams can still join by fingerprint alone. Check `data.revisionChecked` before relying on revision consistency.
+
+For group results, `data.membersPartial` indicates an incomplete alert cache or join. Both `partial` and the compatibility alias `data.partial` also cover a truncated group cache. An empty partial result cannot establish that an alert is absent.
+
 The poller reads [newline-delimited JSON](api.md#paging-alerts-and-groups) and stores each alert once. The alert index maps a fingerprint to its full JSON record. A group stores its routing metadata, every member fingerprint and the suppression status of each suppressed member. A query joins these records in memory and filters before paging. A member can be active on one route and suppressed on another. Tool calls never fetch more data from Alertmanager.
 
 The default encoded data budgets are **128 MiB for alerts** and **32 MiB for groups**. Set `--alerts-cache-mib` or `--groups-cache-mib` to tune them. These budgets exclude indexes, in-flight refreshes and snapshots held by readers. Other endpoints and older servers returning a regular JSON array retain the 2 MiB response limit.

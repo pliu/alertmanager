@@ -23,6 +23,7 @@ use super::error::ApiError;
 use super::query::{AlertQuery, Output, SortKey};
 use super::read_json_body;
 
+use super::model::snapshot::{AlertRow, GENERATION_HEADER, Membership};
 use super::model::{AlertRequest, AlertStatus, AlertView, DryRun, GroupMatch, GroupView, Receiver};
 
 // Compare with Go's zero time before rounding an explicit instant to milliseconds.
@@ -202,7 +203,15 @@ pub(super) async fn list(
         }
     }
     if query.page.output() == Output::Stream {
-        return Ok(ndjson(result));
+        return Ok(ndjson(
+            result
+                .into_iter()
+                .map(|fields| AlertRow {
+                    snapshot_revision: Some(fields.fields.alert.revision),
+                    fields,
+                })
+                .collect(),
+        ));
     }
     if query.page.limit.is_some() {
         return Ok(pages::response(result, total, query.page.offset, None));
@@ -337,8 +346,15 @@ fn json_array<T: serde::Serialize + Send + 'static>(rows: Vec<T>) -> Response {
 }
 
 fn ndjson<T: serde::Serialize + Send + 'static>(rows: Vec<T>) -> Response {
+    // Revision counters restart at process startup. Never compare them
+    // across upstream restarts or different replicas.
+    static GENERATION: std::sync::LazyLock<uuid::Uuid> =
+        std::sync::LazyLock::new(uuid::Uuid::new_v4);
     let total = rows.len();
     let mut response = stream_rows(rows, true);
+    response
+        .headers_mut()
+        .insert(GENERATION_HEADER, GENERATION.to_string().parse().unwrap());
     response.headers_mut().insert("x-total-count", total.into());
     response
 }
