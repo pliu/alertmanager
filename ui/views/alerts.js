@@ -5,7 +5,7 @@ import { joinConditions, labelCondition, selectorForLabels } from "../selector.j
 import { age, AlertState, Labels, Suppression } from "../components/alert-details.js";
 import { AlertDrawer } from "../components/alert-drawer.js";
 import { newSilenceAddress } from "../routes.js";
-import { Icon, TeamMark, PageHeading, Empty, Search } from "../components/controls.js";
+import { Icon, TeamMark, PageHeading, Empty, Search, Metrics, SyntheticToggle } from "../components/controls.js";
 import { TeamSelect } from "../components/team-select.js";
 import { alertRows } from "../alert-rows.js";
 import { LocalTime } from "../time.js";
@@ -124,7 +124,7 @@ function NodePicker({ team, node, onChange }) {
   `;
 }
 
-export function Alerts({ onApply, onInspect, fingerprint, groupKey, ...options }) {
+export function Alerts({ onApply, onInspect, fingerprint, groupKey, receiverKey, ...options }) {
   const { canSilence } = useAccess();
   const { filter, team, node, silenced, inhibited } = options;
   const [draftFilter, setDraftFilter] = useState(filter);
@@ -135,9 +135,11 @@ export function Alerts({ onApply, onInspect, fingerprint, groupKey, ...options }
   const loadedNode = new URLSearchParams(loadedPath?.split("?")[1]).get("node") ?? "";
   const groups = useMemo(() => {
     if (loadedNode !== node) return null;
-    const scoped = groupKey ? data?.filter(group => group.groupKey === groupKey) : data;
+    let scoped = data;
+    if (groupKey) scoped = scoped?.filter(group => group.groupKey === groupKey);
+    if (receiverKey) scoped = scoped?.filter(group => Object.hasOwn(group.receivers, receiverKey));
     return visibleGroups(scoped, options);
-  }, [loadedNode, node, data, groupKey, silenced, inhibited, options.synthetic]);
+  }, [loadedNode, node, data, groupKey, receiverKey, silenced, inhibited, options.synthetic]);
   const stale = error || loadedPath !== path;
   const filterCount = [filter, silenced, inhibited].filter(Boolean).length;
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -210,24 +212,18 @@ export function Alerts({ onApply, onInspect, fingerprint, groupKey, ...options }
     ["Critical alerts", results.critical, "critical"],
     ["Routing nodes", results.nodes, "route"],
   ];
-  const filtered = search.trim() || filterCount || node;
+  const filtered = search.trim() || filterCount || node || receiverKey;
   function reset() {
     setSearch("");
     setDraftFilter("");
-    onApply({ ...options, node: "", groupKey: "", filter: "", silenced: false, inhibited: false });
+    onApply({ ...options, node: "", groupKey: "", receiverKey: "", filter: "", silenced: false, inhibited: false });
   }
 
   return html`
     <${PageHeading} title="Alerts" updatedAt=${groups && updatedAt} stale=${stale} reload=${reload} loading=${loading}>
       ${canSilence(team) && html`<a class="button apply" href=${newSilenceAddress({ team })}><${Icon} name="plus" size=${16} />New silence</a>`}
     </${PageHeading}>
-    <dl class="overview alert-totals" aria-label="Filtered alert totals">
-      ${metrics.map(([name, value, icon]) => html`
-        <div key=${name} class="panel metric">
-          <dt><span class="tile" data-icon=${icon}><${Icon} name=${icon} size=${20} /></span>${name}</dt>
-          <dd>${groups ? value : "—"}</dd>
-        </div>`)}
-    </dl>
+    <${Metrics} label="Filtered alert totals" items=${metrics} loading=${!groups} />
     <section class="panel results" aria-label="Alerts">
       <div class="panel-heading">
         <div class="tabs" role="group" aria-label="Alert view">
@@ -237,10 +233,7 @@ export function Alerts({ onApply, onInspect, fingerprint, groupKey, ...options }
               <${Icon} name=${icon} size=${16} />${label}
             </button>`)}
         </div>
-        <button type="button" class="synthetic-toggle" aria-pressed=${options.synthetic}
-          onClick=${() => onApply({ ...options, synthetic: !options.synthetic })}>
-          <span aria-hidden="true"></span>${options.synthetic ? "Hide synthetic" : "Show synthetic"}
-        </button>
+        <${SyntheticToggle} enabled=${options.synthetic} onToggle=${() => onApply({ ...options, synthetic: !options.synthetic })} />
       </div>
       <div class="filter-bar">
         <${Search} value=${search} onChange=${setSearch} placeholder="Search alerts, labels, or routes" />
@@ -251,6 +244,9 @@ export function Alerts({ onApply, onInspect, fingerprint, groupKey, ...options }
           <${Icon} name="filter" size=${16} />Filters ${filterCount > 0 && html`<span class="count">${filterCount}</span>`}
         </button>
       </div>
+      ${receiverKey && html`<div class="applied">Receiver <code>${receiverKey}</code>
+        <button type="button" class="text-button" onClick=${() => onApply({ ...options, receiverKey: "" })}>All receivers</button>
+      </div>`}
       ${groupKey && html`<div class="applied">Selected group <code>${groupKey}</code>
         <button type="button" class="text-button" onClick=${() => onApply({ ...options, groupKey: "" })}>All groups on this node</button>
       </div>`}
@@ -320,6 +316,6 @@ export function Alerts({ onApply, onInspect, fingerprint, groupKey, ...options }
     </section>
     ${fingerprint && html`<${AlertDrawer} fingerprint=${fingerprint} alerts=${alerts}
       onInspect=${onInspect} onLabel=${addLabel} loading=${loading} stale=${stale} updatedAt=${updatedAt}
-      scoped=${Boolean(team || node || groupKey || filter || search.trim() || !silenced || !inhibited)} />`}
+      scoped=${Boolean(team || node || groupKey || receiverKey || filter || search.trim() || !silenced || !inhibited)} />`}
   `;
 }

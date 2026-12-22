@@ -265,6 +265,44 @@ async function check(page, base, root) {
   await suppressed.waitFor();
   assert.match(await suppressed.innerText(), /payments/);
   assert.equal(await owners.count(), 2);
+  const teamsLink = page.getByRole("link", { name: "Teams", exact: true });
+  const paymentsRow = page.locator(".team-entry").filter({ hasText: "payments" });
+  const platformRow = page.locator(".team-entry").filter({ hasText: "platform" });
+  await teamsLink.click();
+  await paymentsRow.getByRole("link", { name: "payments · 1 Silences" }).waitFor();
+  await paymentsRow.getByRole("link", { name: "payments · 1 Firing" }).waitFor();
+  await platformRow.getByRole("link", { name: "platform · 1 Critical" }).waitFor();
+  assert.deepEqual(await page.locator(".alert-totals dd").allTextContents(), ["2", "1", "1", "1"]);
+  await paymentsRow.locator(".team-toggle").click();
+  await paymentsRow.getByRole("link", { name: "archive 0" }).waitFor();
+  await screenshot("teams");
+  await page.setViewportSize({ width: 320, height: 700 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await screenshot("teams-mobile");
+  await page.setViewportSize({ width: 1366, height: 768 });
+  const requested = [];
+  const countRequests = request => requested.push(new URL(request.url()).pathname);
+  page.on("request", countRequests);
+  const collections = ["access", "alerts/groups", "silences", "status", "teams"].map(path => "/api/v2/" + path);
+  await Promise.all([
+    ...collections.map(path => page.waitForResponse(response => new URL(response.url()).pathname === path)),
+    page.getByRole("button", { name: "Refresh" }).click(),
+  ]);
+  page.off("request", countRequests);
+  assert.deepEqual(requested.sort(), collections);
+  await paymentsRow.locator(".team-receivers a").first().click();
+  await group.waitFor();
+  assert.equal(await picker.inputValue(), "payments");
+  assert.equal(await page.locator(".applied code").textContent(), "slack");
+  await page.goBack();
+  await paymentsRow.getByRole("link", { name: "payments · 1 Critical" }).click();
+  await group.waitFor();
+  assert.equal(await groups.count(), 1);
+  assert.match(await group.innerText(), /ApiDown/);
+  await page.goBack();
+  await paymentsRow.getByRole("link", { name: "payments · 1 Silences" }).click();
+  await page.locator(".silence-card").waitFor();
+  assert.equal(await picker.inputValue(), "payments");
   const list = async () => (await page.request.get(base + "/api/v2/silences")).json();
   const [{ id }] = await list();
   await page.goto(base + "/#/silences/" + id + "/edit");
@@ -320,6 +358,9 @@ async function check(page, base, root) {
   assert.deepEqual(report.retained, ["payments"]);
   assert.deepEqual(report.skipped, ["broken"]);
   assert.ok(report.errors.length > 0);
+  await teamsLink.click();
+  await paymentsRow.getByText("Retained", { exact: true }).waitFor();
+  await page.getByText("Skipped · broken").waitFor();
   await page.goto(base + "/#/status");
   await page.getByText(/Using previous version .*payments/).waitFor();
   await page.getByText(/Skipped teams .*broken/).waitFor();
@@ -369,6 +410,11 @@ async function check(page, base, root) {
     data: [{ labels: { alertname: "AlertmanagerCanary", synthetic: "true", severity: "info" } }],
   });
   assert.equal(synthetic.status(), 200);
+  await teamsLink.click();
+  const fallback = page.locator(".team-entry").filter({ hasText: "General fallback" });
+  await fallback.getByRole("link", { name: "General fallback · 2 Firing" }).waitFor();
+  await page.getByRole("button", { name: "Show synthetic" }).click();
+  await fallback.getByRole("link", { name: "General fallback · 3 Firing" }).waitFor();
   await page.getByRole("link", { name: "Canary", exact: true }).click();
   await page.getByText(/canary service is not configured/).waitFor();
   await page.goto(base + "/#/alerts");
@@ -413,6 +459,19 @@ async function check(page, base, root) {
   await drawer.getByText(/no longer visible/).waitFor();
   await close.click();
   await page.waitForURL(base + "/#/alerts?view=individual");
+  await fs.appendFile(path.join(root, "teams/platform/alertmanager.yml"), "\nowner_groups: [operators]\n");
+  await waitForConfig(c => c.original.includes("operators"));
+  await refreshAccess();
+  await teamsLink.click();
+  await platformRow.getByText("operators", { exact: true }).waitFor();
+  await platformRow.getByText("Read only", { exact: true }).waitFor();
+  await search.fill("OPERATORS");
+  await fallback.waitFor({ state: "hidden" });
+  await platformRow.locator(".team-toggle").click();
+  assert.equal(await platformRow.getByText("New silence").count(), 0);
+  await platformRow.locator(".team-node").click();
+  await group.waitFor();
+  assert.equal(await node.inputValue(), "platform/main");
   assert.deepEqual(errors, []);
 }
 

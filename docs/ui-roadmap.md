@@ -5,7 +5,7 @@ The [investigation drawer](modules/ui.md#investigating-an-alert) lets an enginee
 | Priority | Proposed work | Backend scope |
 |---|---|---|
 | Implemented | 1. Alert investigation drawer | UI only for current alerts |
-| P0 | 2. Team overview | Existing APIs for live counts and reload state |
+| Implemented | 2. [Team overview](modules/ui.md#teams) | UI only using existing APIs |
 | P0 | 3. Routing explorer and tester | Existing dry run. A structured tree API may help |
 | P0 | 6. Canary health across views | UI only with the canary service configured |
 | P0 | 7. Account and permissions | UI only for current identity and permissions |

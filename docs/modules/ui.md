@@ -16,6 +16,9 @@ The server serves the UI at `/` and its files under `/ui/`. Views are addressed 
 | `#/alerts?view=individual&team=...` | One row per alert fingerprint and all matching routes |
 | `#/alerts?alert=...` | Investigation drawer for a fingerprint in the current results |
 | `#/alerts?team=...&node=...&group=...` | One expanded group selected by its exact group key |
+| `#/alerts?team=...&receiver=...` | Groups with the exact receiver key in that team |
+| `#/teams` | Team overview, including idle teams and the general fallback |
+| `#/teams?team=...&synthetic=true` | One expanded team with synthetic alerts included in the overview |
 | `#/canary` | Recent firing and resolution checks in the [kind deployment](../../deploy/kind/README.md#continuous-delivery-check) |
 | `#/silences?team=...&state=...` | Silences with the state `active` (default), `pending` or `expired` |
 | `#/silences/new?team=...&selector=...` | New silence, optionally with a selector |
@@ -34,7 +37,7 @@ An empty fragment opens `#/alerts`. An unknown one shows "Not found" with a link
 
 ### Technology
 
-Plain HTML, CSS and JavaScript modules, with Preact and HTM from one file that is stored in the repository. There is no build step, and Node.js is not needed. The page loads nothing from other servers.
+Plain HTML, CSS and JavaScript modules, with bundled Preact and HTM. Teams loads the bundled js-yaml parser on demand to read the effective configuration. There is no frontend build step, and Node.js is not needed. The page loads nothing from other servers.
 
 `app.js` handles navigation and `api.js` handles requests. Pages live in `views/` and share the team picker in `components/team-select.js`. The modules `routes.js`, `time.js`, `duration.js` and `selector.js` provide links, timestamp display, duration arithmetic and selector construction.
 
@@ -45,6 +48,15 @@ Use the team shortcuts in the desktop sidebar or the team picker on Alerts, Sile
 The Routing node picker uses `GET /api/v2/routes` with the selected team. All nodes shows groups from the whole team and is restored whenever the team changes. A single node shows only direct groups, excluding descendants. The URL stores the qualified node name. All teams shows qualified names in the picker to distinguish identically named nodes.
 
 A team selection limits the alert groups and their totals to that routing tree. Status shows the effective tree, each node’s receiver map and referenced time intervals. All teams lists applied, retained, skipped and removed teams. A rejected reload shows a separate warning above the active configuration. The latest errors replace older diagnostics on screen. A filtered view links to the full error list. The next accepted reload clears the warning. If the selected team returns HTTP 404, Status clears its cached configuration. A transient refresh failure leaves the last known configuration visible with a stale label.
+
+### Teams
+
+Open **Teams** to compare firing alerts, critical alerts, active silences and reload status across teams. Search by team ID or owner group. Expand a row to see all its routing nodes, including idle ones. Team roots supply defaults and are excluded from the node list. The general fallback has its own row and is excluded from the loaded team count.
+
+- Firing counts include suppressed alerts. A fingerprint counts once per matching team and once overall. **Show synthetic** includes canary traffic. Searching narrows the rows and keeps the overall totals visible.
+- Select a count to open the matching alerts or active silences. A node opens its groups. Selecting a receiver opens all groups in that team with the same receiver key. The configuration badge links to the team's effective configuration.
+- Owner groups come from the current configuration. **Your access** comes from the server's permission check. Only users with write access see **New silence**. A retained team uses its previous configuration. The reload notice links to diagnostics for skipped teams and rejected reloads.
+- The page shares the workspace's team and access requests and fetches the full groups, active silences and status collections once per refresh. The timestamp reflects the oldest successful data refresh. Missing counts appear as a dash.
 
 ### Alerts
 

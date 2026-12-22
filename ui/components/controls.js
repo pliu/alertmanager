@@ -67,3 +67,19 @@ export function Empty({ icon, title, children }) {
     <h2>${title}</h2>${children}
   </div>`;
 }
+
+export function Metrics({ label, items, loading }) {
+  return html`<dl class="overview alert-totals" aria-label=${label}>
+    ${items.map(([name, value, icon]) => html`
+      <div key=${name} class="panel metric">
+        <dt><span class="tile" data-icon=${icon}><${Icon} name=${icon} size=${20} /></span>${name}</dt>
+        <dd>${loading ? "—" : value ?? "—"}</dd>
+      </div>`)}
+  </dl>`;
+}
+
+export function SyntheticToggle({ enabled, onToggle }) {
+  return html`<button type="button" class="synthetic-toggle" aria-pressed=${enabled} onClick=${onToggle}>
+    <span aria-hidden="true"></span>${enabled ? "Hide synthetic" : "Show synthetic"}
+  </button>`;
+}

@@ -9,14 +9,18 @@ import { SilenceForm } from "./views/silence-form.js";
 import { silenceAddress } from "./routes.js";
 import { Silence, Silences } from "./views/silences.js";
 import { Status } from "./views/status.js";
+import { Teams } from "./views/teams.js";
 
 const guest = { user: null, writable: [], admin: false };
 
 function App() {
-  const { data, error } = useApiResource("access");
+  const { data, error, reload } = useApiResource("access");
   // The proxy returns 401 from the identity endpoint for a guest.
   // Public views must keep working while login is unavailable.
-  const access = { ...(data ?? guest), uncertain: Boolean(error && data) };
+  const access = {
+    ...(data ?? guest), uncertain: Boolean(error && data),
+    known: error ? error.status === 401 : Boolean(data), reload,
+  };
   return html`<${Access.Provider} value=${access}>
     <${Workspace} key=${access.user} user=${access.user} login=${error?.status === 401} />
   </${Access.Provider}>`;
@@ -47,16 +51,18 @@ function Workspace({ user, login }) {
   const team = query.get("team") ?? "";
   const node = query.get("node") ?? "";
   const group = query.get("group") ?? "";
+  const receiver = query.get("receiver") ?? "";
   const fingerprint = query.get("alert") ?? "";
   const teamSearch = team ? `?${new URLSearchParams({ team })}` : "";
   const silenceRoute = /^\/silences\/([^/]+)(\/edit)?$/.exec(path);
 
   const section = path.startsWith("/silences/") ? "/silences" : path;
-  const scoped = ["/alerts", "/silences", "/status"].includes(path);
+  const scoped = ["/alerts", "/silences", "/status", "/teams"].includes(path);
   function teamLink(next) {
     const params = scoped ? new URLSearchParams(query) : new URLSearchParams();
     params.delete("node");
     params.delete("group");
+    params.delete("receiver");
     params.delete("alert");
     if (next) params.set("team", next);
     else params.delete("team");
@@ -64,7 +70,7 @@ function Workspace({ user, login }) {
   }
   const nav = [
     ["/alerts", "Alerts", "bell"], ["/silences", "Silences", "quiet"],
-    ["/canary", "Canary", "pulse"], ["/status", "Status", "server"],
+    ["/teams", "Teams", "teams"], ["/canary", "Canary", "pulse"], ["/status", "Status", "server"],
   ];
   useLayoutEffect(() => {
     document.title = (nav.find(([route]) => route === section)?.[1] ?? "Not found") + " · Alertmanager";
@@ -92,10 +98,11 @@ function Workspace({ user, login }) {
     setAddress(location.hash);
   }
 
-  function showAlerts({ filter, node, silenced, inhibited, synthetic, individual, groupKey = group }) {
+  function showAlerts({ filter, node, silenced, inhibited, synthetic, individual, groupKey = group, receiverKey = receiver }) {
     const params = new URLSearchParams();
     if (team) params.set("team", team);
     if (groupKey) params.set("group", groupKey);
+    if (receiverKey) params.set("receiver", receiverKey);
     if (individual) params.set("view", "individual");
     if (filter.trim()) params.set("filter", filter);
     if (node) params.set("node", node);
@@ -113,7 +120,7 @@ function Workspace({ user, login }) {
   switch (path) {
     case "/alerts":
       view = html`<${Alerts} key=${JSON.stringify([team, group])} team=${team}
-        groupKey=${group} fingerprint=${fingerprint} onInspect=${inspect}
+        groupKey=${group} receiverKey=${receiver} fingerprint=${fingerprint} onInspect=${inspect}
         individual=${query.get("view") === "individual"}
         filter=${query.get("filter") ?? ""}
         node=${team && node && !node.includes("/") ? team + "/" + node : node}
@@ -122,6 +129,9 @@ function Workspace({ user, login }) {
         synthetic=${query.get("synthetic") === "true"}
         onApply=${showAlerts}
       />`;
+      break;
+    case "/teams":
+      view = html`<${Teams} synthetic=${query.get("synthetic") === "true"} />`;
       break;
     case "/canary":
       view = html`<${Canary} />`;
@@ -155,12 +165,12 @@ function Workspace({ user, login }) {
       <nav class="site-nav" aria-label="Main">
         <h2>Workspace</h2>
         ${nav.map(([route, label, icon]) => html`
-          <a key=${route} href=${"#" + route + teamSearch} aria-current=${section === route ? "page" : null}>
+          <a key=${route} href=${"#" + route + (route === "/teams" ? "" : teamSearch)} aria-current=${section === route ? "page" : null}>
             <${Icon} name=${icon} />${label}
           </a>`)}
       </nav>
       <nav class="team-nav" aria-label="Teams">
-        <h2>${scoped ? "Teams" : "Alerts by team"}</h2>
+        <h2>${scoped ? "Team shortcuts" : "Alerts by team"}</h2>
         ${["", ...(teams.data ?? []), "shared"].map(id => html`
           <a key=${id} href=${teamLink(id)} aria-current=${scoped && team === id ? "true" : null}>
             ${id ? html`<${TeamMark} team=${id} />` : html`<${Icon} name="teams" />`}
