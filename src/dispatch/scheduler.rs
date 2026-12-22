@@ -60,7 +60,12 @@ impl DispatchState {
                 .alerts
                 .iter()
                 .filter(|alert| !alert.is_firing(flush.now))
-                .map(|alert| (alert.labels.fingerprint(), alert.revision))
+                .map(|alert| {
+                    // Pin the observation before publishing. A clock rollback
+                    // cannot reopen this revision on another branch or reload.
+                    alert.expired.get_or_init(|| ());
+                    (alert.labels.fingerprint(), alert.revision)
+                })
                 .collect::<Vec<_>>();
             let interval = flush.route.group_interval;
             next_flush = started_at.checked_add(interval);

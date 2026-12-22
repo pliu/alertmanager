@@ -223,6 +223,7 @@ fn firing_alert(name: &str) -> Alert {
         ends_at: now + TimeDelta::hours(1),
         ends_at_defaulted: false,
         refired: false,
+        expired: Default::default(),
         updated_at: now,
         revision: 0,
     }

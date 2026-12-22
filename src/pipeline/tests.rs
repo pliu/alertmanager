@@ -841,3 +841,61 @@ async fn distinct_publication_labels_survive_reload_with_equal_concatenations() 
     assert_eq!(event.node, "renamed");
     app.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn clock_rollback_after_expiry_cannot_reopen_a_revision_on_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alertmanager.yml");
+    fs::write(&path,"teams_dir: teams\nroute: {name: fallback, receivers: {slack: ops}, group_wait: 0s, group_interval: 1s, repeat_interval: 60s}\n").unwrap();
+    fs::create_dir_all(dir.path().join("teams")).unwrap();
+    fs::write(
+        dir.path().join("teams/team-dev.yml"),
+        "route: {name: root, routes: [{name: main, selector: 'false', receivers: {slack: ops}}]}",
+    )
+    .unwrap();
+    let (queue, mut events) = crate::queue::in_memory(32.try_into().unwrap());
+    let clock = Arc::new(TestClock::default());
+    let app = Arc::new(App::new(
+        path.clone(),
+        config::load(&path).unwrap(),
+        Arc::new(Store::in_memory()),
+        clock.clone(),
+        "http://localhost".parse().unwrap(),
+        RETENTION,
+        queue,
+    ));
+    let router = server::routes(app.clone());
+    empty_ok(
+        post(
+            &router,
+            r#"[{"labels":{"alertname":"Test"},"endsAt":"2026-01-01T10:00:05Z"}]"#,
+        )
+        .await,
+    )
+    .await;
+    let first = timeout(DEADLINE, events.recv()).await.unwrap().unwrap();
+    clock.0.store(6, Ordering::Relaxed);
+    let second = timeout(DEADLINE, events.recv()).await.unwrap().unwrap();
+    assert_eq!(first.status, crate::queue::Status::Firing);
+    assert_eq!(second.status, crate::queue::Status::Resolved);
+    timeout(DEADLINE, async {
+        while !app.group_snapshot(|_| true).await.0.items.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    clock.0.store(3, Ordering::Relaxed);
+    assert!(app.alert_snapshot().await.0.items.is_empty());
+    app.reload().await.unwrap();
+    assert!(app.group_snapshot(|_| true).await.0.items.is_empty());
+    assert!(
+        timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+    empty_ok(post(&router, r#"[{"labels":{"alertname":"Test"}}]"#).await).await;
+    let next = timeout(DEADLINE, events.recv()).await.unwrap().unwrap();
+    assert_eq!(next.status, crate::queue::Status::Firing);
+    app.shutdown().await;
+}

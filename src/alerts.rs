@@ -22,6 +22,9 @@ pub struct Alert {
     /// This incident followed a locally observed resolution of the same labels.
     #[serde(skip)]
     pub refired: bool,
+    /// Shared by every branch holding this revision. A refresh has its own latch.
+    #[serde(skip)]
+    pub expired: std::sync::OnceLock<()>,
     #[serde(with = "crate::time::rfc3339_millis")]
     pub updated_at: DateTime<Utc>,
     #[serde(skip)]
@@ -57,6 +60,7 @@ impl Alert {
             ends_at,
             ends_at_defaulted: end.is_none(),
             refired: false,
+            expired: Default::default(),
             updated_at: now,
             revision: 0,
         })
@@ -92,7 +96,9 @@ impl Alert {
     pub fn is_firing(&self, now: DateTime<Utc>) -> bool {
         // A backwards clock step cannot undo a resolution that was already
         // explicit at registration. A new firing still creates a new revision.
-        self.ends_at > now && (self.revision == 0 || self.ends_at > self.updated_at)
+        self.ends_at > now
+            && (self.revision == 0 || self.ends_at > self.updated_at)
+            && self.expired.get().is_none()
     }
 }
 
@@ -134,6 +140,7 @@ impl StoreState {
             .checked_add(1)
             .expect("alert revisions exhausted");
         alert.revision = self.revision;
+        alert.expired = Default::default();
         alert.updated_at = now;
 
         let alert = Arc::new(alert);
@@ -290,6 +297,7 @@ mod tests {
             ends_at: now() + TimeDelta::seconds(end),
             ends_at_defaulted: defaulted,
             refired: false,
+            expired: Default::default(),
             updated_at: DateTime::UNIX_EPOCH,
             revision: 0,
         }

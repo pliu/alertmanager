@@ -34,6 +34,7 @@ fn alert(node: &str, start: i64, end: i64) -> Arc<Alert> {
         ends_at: at(end),
         ends_at_defaulted: false,
         refired: false,
+        expired: Default::default(),
         updated_at: at(start),
         revision: 0,
     })

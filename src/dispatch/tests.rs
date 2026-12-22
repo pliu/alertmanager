@@ -45,6 +45,7 @@ pub(super) fn alert(name: &str, revision: u64, start: i64, end: i64) -> Arc<Aler
         ends_at: at(end),
         ends_at_defaulted: false,
         refired: false,
+        expired: Default::default(),
         updated_at: EPOCH,
         revision,
     })
