@@ -34,13 +34,24 @@ struct Inner {
     refreshing: AsyncMutex<()>,
 }
 
+pub enum SilenceEnd {
+    At(DateTime<Utc>),
+    After(Duration),
+}
+
+impl From<DateTime<Utc>> for SilenceEnd {
+    fn from(t: DateTime<Utc>) -> Self {
+        Self::At(t)
+    }
+}
+
 #[derive(Debug, Clone)]
-pub struct SilenceInput {
+pub struct SilenceInput<T = DateTime<Utc>> {
     pub team: Scope,
     pub id: Option<Uuid>,
     pub selector: String,
     pub starts_at: Option<DateTime<Utc>>,
-    pub ends_at: DateTime<Utc>,
+    pub ends_at: T,
     pub created_by: String,
     pub comment: String,
 }
@@ -116,9 +127,9 @@ impl Silences {
         self.set_if_current(input, None).await
     }
 
-    pub async fn set_if_current(
+    pub async fn set_if_current<T: Into<SilenceEnd> + Send + 'static>(
         &self,
-        input: SilenceInput,
+        input: SilenceInput<T>,
         expected: Option<DateTime<Utc>>,
     ) -> Result<Uuid, SilenceError> {
         let inner = self.inner.clone();
@@ -275,9 +286,9 @@ impl Inner {
         next
     }
 
-    async fn set(
+    async fn set<T: Into<SilenceEnd>>(
         &self,
-        input: SilenceInput,
+        input: SilenceInput<T>,
         expected: Option<DateTime<Utc>>,
         validation: Result<(), SilenceError>,
     ) -> Result<Uuid, SilenceError> {
@@ -325,7 +336,19 @@ impl Inner {
             return Err(SilenceError::Invalid("comment must not be empty".into()));
         }
 
-        let ends_at = truncate_to_millis(input.ends_at);
+        let ends_at = match input.ends_at.into() {
+            SilenceEnd::At(end) => truncate_to_millis(end),
+            SilenceEnd::After(duration) if previous.is_none() && start.is_none() => {
+                checked_add_rfc3339(now, duration).map_err(|_| {
+                    SilenceError::Invalid("durationMs puts the end out of range".into())
+                })?
+            }
+            SilenceEnd::After(_) => {
+                return Err(SilenceError::Invalid(
+                    "durationMs requires a new silence starting now".into(),
+                ));
+            }
+        };
         rfc3339_millis::validate_year(&ends_at)
             .map_err(|error| SilenceError::Invalid(format!("ends_at: {error}")))?;
         if ends_at <= starts_at || ends_at <= now {

@@ -55,7 +55,7 @@ function initialTiming(silence) {
   const start = apiTime(originalStart);
   const end = apiTime(originalEnd);
   return {
-    start: localInput(start.timestamp, start.leapSecond),
+    start: silence ? localInput(start.timestamp, start.leapSecond) : "",
     duration: formatDuration(end.timestamp - start.timestamp),
     end: localInput(end.timestamp, end.leapSecond),
     basis: silence ? "end" : "duration",
@@ -95,7 +95,9 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
   const saveRequest = useRef(null);
   const form = useRef(null);
 
-  const startInput = parseLocalInput(timing.start, timing.originalStart);
+  const startNow = !silence && !timing.start.trim();
+  const relative = startNow && timing.basis === "duration";
+  const startInput = startNow ? { timestamp: Date.now() } : parseLocalInput(timing.start, timing.originalStart);
   const start = startInput?.timestamp ?? null;
   const parsedDuration = parseDuration(timing.duration);
   const enteredEnd = timing.basis === "end" ? parseLocalInput(timing.end, timing.originalEnd) : null;
@@ -173,7 +175,7 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
       form.current.querySelector(`#silence-${invalid}`).focus();
       return;
     }
-    if (end <= Date.now()) {
+    if (!relative && end <= Date.now()) {
       setSaveError({ field: "end", message: "The end must be in the future." });
       form.current.querySelector("#silence-end").focus();
       return;
@@ -188,7 +190,7 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
       expectedUpdatedAt: silence?.updatedAt,
       selector,
       startsAt: startInput.wire,
-      endsAt: enteredEnd?.wire ?? new Date(end).toISOString(),
+      ...(relative ? { durationMs: parsedDuration } : { endsAt: enteredEnd?.wire ?? new Date(end).toISOString() }),
       createdBy,
       comment,
     }, controller.signal);
@@ -257,15 +259,15 @@ export function SilenceForm({ silence, initialTeam = "", stale = false, selector
         `}
       </div>
       <${Field} id="silence-start" label="Start (local time)" error=${fieldError("start")}
-        hint="Use YYYY-MM-DD HH:MM. Seconds and milliseconds are optional.">
-        ${attributes => html`<input ...${attributes} type="text" required readOnly=${!!silence} value=${timing.start}
+        hint="Leave blank to start when saved. For a scheduled start, use YYYY-MM-DD HH:MM.">
+        ${attributes => html`<input ...${attributes} type="text" placeholder="Now" readOnly=${!!silence} value=${timing.start}
           onInput=${event => changeTiming("start", event.currentTarget.value)} />`}
       </${Field}>
       <${Field} id="silence-duration" label="Duration" error=${fieldError("duration")} hint="For example, 2h or 1h30m.">
         ${attributes => html`<input ...${attributes} type="text" value=${duration}
           onInput=${event => changeTiming("duration", event.currentTarget.value)} />`}
       </${Field}>
-      <${Field} id="silence-end" label="End (local time)" error=${fieldError("end")}>
+      <${Field} id="silence-end" label=${relative ? "Estimated end (local time)" : "End (local time)"} error=${fieldError("end")}>
         ${attributes => html`<input ...${attributes} type="text" required value=${endInput}
           aria-describedby=${["silence-start-hint", attributes["aria-describedby"]].filter(Boolean).join(" ")}
           onInput=${event => changeTiming("end", event.currentTarget.value)} />`}

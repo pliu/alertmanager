@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::auth::{Access, Principal};
 use crate::pipeline::App;
-use crate::silences::{SilenceError, SilenceInput, SilenceState, state};
+use crate::silences::{SilenceEnd, SilenceError, SilenceInput, SilenceState, state};
 use crate::store::Silence;
 use crate::time::rfc3339_millis;
 
@@ -21,7 +21,7 @@ use super::{Timestamp, read_json_body};
 use super::model::{SilenceRequest, SilenceResult, SilenceStatus, SilenceView};
 
 impl SilenceRequest<Timestamp> {
-    fn parse(body: &[u8]) -> Result<(SilenceInput, Option<DateTime<Utc>>), ApiError> {
+    fn parse(body: &[u8]) -> Result<(SilenceInput<SilenceEnd>, Option<DateTime<Utc>>), ApiError> {
         // Serde also accepts positional arrays for structs. Require one JSON object.
         if body.trim_ascii_start().first() != Some(&b'{') {
             return Err(ApiError::bad_request("invalid silence: expected an object"));
@@ -42,7 +42,17 @@ impl SilenceRequest<Timestamp> {
                     .transpose()?,
                 selector: input.selector,
                 starts_at: input.starts_at.map(|time| time.0),
-                ends_at: input.ends_at.0,
+                ends_at: match (input.ends_at, input.duration_ms) {
+                    (Some(at), None) => SilenceEnd::At(at.0),
+                    (None, Some(ms)) if ms > 0 => {
+                        SilenceEnd::After(std::time::Duration::from_millis(ms))
+                    }
+                    _ => {
+                        return Err(ApiError::bad_request(
+                            "invalid silence: supply exactly one of endsAt or positive durationMs",
+                        ));
+                    }
+                },
                 created_by: input.created_by,
                 comment: input.comment,
             },
@@ -61,7 +71,6 @@ pub(super) async fn set(
     let (mut input, expected) = SilenceRequest::parse(&body)?;
     let config = app.incoming_config().await;
     let access = principal.access(&config)?;
-    App::validate_silence_team(&config, &input).map_err(silence_error)?;
     if let Some(id) = input.id {
         let existing = owned_silence(&app, &access, id).await?;
         if access.user.is_some() {
@@ -74,8 +83,7 @@ pub(super) async fn set(
         return Err(StatusCode::FORBIDDEN.into());
     }
     let id = app
-        .silences()
-        .set_if_current(input, expected)
+        .write_silence(&config, input, expected)
         .await
         .map_err(silence_error)?;
     Ok(Json(SilenceResult { id: id.to_string() }))

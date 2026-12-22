@@ -546,3 +546,36 @@ async fn conditional_edits_cannot_overwrite_updates_or_revive_ended_silences() {
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["status"]["state"], "expired");
 }
+
+#[tokio::test(start_paused = true)]
+async fn duration_uses_one_server_clock_at_submission_and_only_for_new_silences() {
+    let router = setup(Arc::new(Store::in_memory()));
+    let mut body = input(END);
+    body["durationMs"] = json!(600000);
+    assert_eq!(
+        post(&router, SILENCES, &body).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    body.as_object_mut().unwrap().remove("endsAt");
+    tokio::time::advance(Duration::from_secs(480)).await;
+    let id = set(&router, &body).await;
+    let saved = get(&router, &format!("{SILENCE}/{id}"), StatusCode::OK).await;
+    assert_eq!(saved["startsAt"], "2026-01-01T10:08:00.000Z");
+    assert_eq!(saved["endsAt"], "2026-01-01T10:18:00.000Z");
+    for extra in [
+        json!({"id":id}),
+        json!({"startsAt":END}),
+        json!({"durationMs":0}),
+        json!({"durationMs":u64::MAX}),
+    ] {
+        let mut invalid = body.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(
+            post(&router, SILENCES, &invalid).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+}

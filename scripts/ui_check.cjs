@@ -204,7 +204,20 @@ async function check(page, base, root) {
   assert.equal(await page.inputValue("#silence-comment"), "Maintenance");
   await page.unroute(access);
   await refreshAccess();
+  assert.equal(await page.inputValue("#silence-start"), "");
+  await page.fill("#silence-duration", "10m");
+  await page.evaluate(() => {
+    const now = Date.now;
+    Date.now = () => now() + 8 * 60_000;
+    window.restoreTime = () => { Date.now = now; };
+  });
+  const saving = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/api/v2/silences"));
   await page.click('button[type="submit"]');
+  const submitted = (await saving).postDataJSON();
+  assert.equal(submitted.durationMs, 600_000);
+  assert.equal(submitted.startsAt, undefined);
+  assert.equal(submitted.endsAt, undefined);
+  await page.evaluate(() => window.restoreTime());
   await page.locator(".silence-card").getByText("payments", { exact: true }).waitFor();
   await page.getByRole("link", { name: "Copy to new silence" }).click();
   assert.equal(await page.inputValue("#silence-team"), "payments");

@@ -134,14 +134,15 @@ impl App {
         expected: Option<DateTime<Utc>>,
     ) -> Result<uuid::Uuid, SilenceError> {
         let config = self.incoming_config().await;
-        Self::validate_silence_team(&config, &input)?;
-        self.silences().set_if_current(input, expected).await
+        self.write_silence(&config, input, expected).await
     }
 
-    pub(crate) fn validate_silence_team(
+    pub(crate) async fn write_silence<T: Into<crate::silences::SilenceEnd> + Send + 'static>(
+        &self,
         config: &Config,
-        input: &SilenceInput,
-    ) -> Result<(), SilenceError> {
+        input: SilenceInput<T>,
+        expected: Option<DateTime<Utc>>,
+    ) -> Result<uuid::Uuid, SilenceError> {
         // Removed teams keep their silences until expiry. Only creation needs a live owner.
         if input.id.is_none()
             && let crate::team::Scope::Team(id) = &input.team
@@ -149,7 +150,7 @@ impl App {
         {
             return Err(SilenceError::Invalid(format!("team: unknown team {id}")));
         }
-        Ok(())
+        self.silences().set_if_current(input, expected).await
     }
 
     pub(crate) fn silences(&self) -> &Silences {

@@ -46,9 +46,13 @@ pub struct SilenceRequest<T> {
     pub expected_updated_at: Option<T>,
     pub selector: String,
     pub starts_at: Option<T>,
-    pub ends_at: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     #[serde(default)]
     pub created_by: String,
+    #[serde(default)]
     pub comment: String,
 }
 

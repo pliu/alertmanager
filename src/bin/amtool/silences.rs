@@ -102,7 +102,8 @@ pub(super) async fn run(
                     expected_updated_at: None,
                     selector,
                     starts_at: start.map(|time| time.to_rfc3339()),
-                    ends_at: end,
+                    ends_at: Some(end),
+                    duration_ms: None,
                     created_by: author,
                     comment,
                 })
@@ -151,7 +152,8 @@ pub(super) async fn run(
                     expected_updated_at: Some(silence.updated_at),
                     selector: silence.selector,
                     starts_at: Some(start.into()),
-                    ends_at: end,
+                    ends_at: Some(end),
+                    duration_ms: None,
                     created_by: silence.created_by,
                     comment,
                 })
