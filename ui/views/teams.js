@@ -100,10 +100,10 @@ export function Teams({ synthetic }) {
   const groups = useApiResource(path);
   const stats = groups.loadedPath === path ? groups.data?.stats : null;
   const silences = useApiResource("silences?active=true&pending=false&expired=false");
-  const status = useApiResource("status");
+  const status = useApiResource("status?format=routes");
   const config = status.data?.config;
   const [search, setSearch] = useState("");
-  const details = useTeamConfiguration(config?.original);
+  const details = useTeamConfiguration(config);
 
   const overview = useMemo(() => teamOverview(teams.data ?? [], stats, silences.data),
     [teams.data, stats, silences.data]);

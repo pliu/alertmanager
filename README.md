@@ -241,4 +241,4 @@ See the [architecture overview](docs/architecture.md) for module contracts and [
 
 This project is licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`).
 
-The bundled [HTM](ui/vendor/LICENSE-HTM), [Preact](ui/vendor/LICENSE-Preact) and [js-yaml](ui/vendor/LICENSE-js-yaml) libraries retain their own licenses.
+The bundled [HTM](ui/vendor/LICENSE-HTM) and [Preact](ui/vendor/LICENSE-Preact) libraries retain their own licenses.

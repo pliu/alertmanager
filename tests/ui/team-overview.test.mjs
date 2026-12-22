@@ -42,21 +42,14 @@ test("missing collections remain unknown while other counts are available", () =
   assert.deepEqual(teamOverview([], {}, []).rows.map(row => row.id), ["shared"]);
 });
 
-test("effective configuration exposes owner groups and idle destinations, excluding team roots", async () => {
-  const config = await teamConfiguration(`
-owner_groups: [oncall]
-route: {name: default, receivers: {slack: '#fallback'}, routes: []}
-teams:
-  payments:
-    owner_groups: [003, "pay: ops"]
-    name: root
-    routes:
-      - name: checkout
-        receivers: {pagerduty: 'payments'}
-        routes:
-          - {name: idle, receivers: {}, routes: []}
-  platform: {name: defaults, routes: []}
-`);
+test("effective configuration exposes owner groups and idle destinations, excluding team roots", () => {
+  const config = teamConfiguration([
+    { team: "payments", owners: ["003", "pay: ops"], branches: [
+      { name: "checkout", receivers: { pagerduty: "payments" }, routes: [{ name: "idle", receivers: {}, routes: [] }] },
+    ] },
+    { team: "platform", branches: [] },
+    { team: "shared", owners: ["oncall"], branches: [{ name: "default", receivers: { slack: "#fallback" }, routes: [] }] },
+  ]);
   assert.deepEqual(config.get("shared").owners, ["oncall"]);
   assert.equal(config.get("shared").nodes[0].name, "default");
   const { owners, nodes, branches } = config.get("payments");
@@ -66,26 +59,16 @@ teams:
   assert.deepEqual(branches, [nodes[0]]);
   assert.equal(branches[0].routes[0], nodes[1]);
   assert.deepEqual(config.get("platform").nodes, []);
-  await assert.rejects(teamConfiguration("teams: ["));
 });
 
-test("scoped trees preserve effective settings without adding a fallback", async () => {
-  const config = await teamConfiguration(`
-teams:
-  payments:
-    name: defaults
-    routes:
-      - name: checkout
-        selector: 'labels.service == "pay"'
-        continue: false
-        group_by: ['...']
-        group_wait: 3s
-        receivers: {channel: '007'}
-        routes: []
-`);
+test("scoped trees preserve effective settings without adding a fallback", () => {
+  const config = teamConfiguration([{ team: "payments", branches: [
+    { name: "checkout", selector: 'labels.service == "pay"', continue: false, group_by: ["..."],
+      group_wait: "3s", receivers: { channel: "007" }, routes: [] },
+  ] }]);
   assert.deepEqual([...config.keys()], ["payments"]);
   const [node] = config.get("payments").branches;
-  assert.equal(node.continue, "false");
+  assert.equal(node.continue, false);
   assert.deepEqual(node.group_by, ["..."]);
   assert.equal(node.receivers.channel, "007");
   assert.equal(node.selector, 'labels.service == "pay"');

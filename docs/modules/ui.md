@@ -39,7 +39,7 @@ An empty fragment opens `#/alerts`. An unknown one shows "Not found" with a link
 
 ### Technology
 
-Plain HTML, CSS and JavaScript modules, with bundled Preact and HTM. Teams and Routing load the bundled js-yaml parser on demand to read the effective configuration. There is no frontend build step, and Node.js is not needed. The page loads nothing from other servers.
+Plain HTML, CSS and JavaScript modules, with bundled Preact and HTM. Teams and Routing read effective destination trees from `/api/v2/status?format=routes`. The optional `team` filter scopes those trees. The default status response keeps the operator-facing YAML. There is no frontend build step, and Node.js is not needed. The page loads nothing from other servers.
 
 `app.js` handles navigation and `api.js` handles requests. Pages live in `views/` and share the team picker in `components/team-select.js`. The modules `routes.js`, `time.js`, `duration.js` and `selector.js` provide links, timestamp display, duration arithmetic and selector construction.
 

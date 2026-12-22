@@ -116,13 +116,24 @@ async fn status(
 ) -> Result<Json<Value>, ApiError> {
     let filter = query::team_filter(query.as_deref())?;
     let (active, rejection) = app.config_status().await;
-    let yaml = active.redacted_yaml_for(&filter).ok_or_else(|| {
+    let missing = || {
         ApiError::new(
             StatusCode::NOT_FOUND,
             "This team has no active configuration.",
         )
-    })?;
-    let mut config = json!({"original":yaml, "teams":active.report});
+    };
+    let structured = url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
+        .any(|(key, value)| key == "format" && value == "routes");
+    let mut config = if structured {
+        let routing = model::RouteTree::selected(&active, &filter);
+        if routing.is_empty() {
+            return Err(missing());
+        }
+        json!({"routing":routing, "teams":active.report})
+    } else {
+        let yaml = active.redacted_yaml_for(&filter).ok_or_else(missing)?;
+        json!({"original":yaml, "teams":active.report})
+    };
     if let Some(errors) = rejection {
         config["rejectedReloadErrors"] = json!(errors);
     }

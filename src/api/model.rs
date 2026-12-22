@@ -169,3 +169,38 @@ pub struct SilenceView {
     pub updated_at: String,
     pub status: SilenceStatus,
 }
+
+/// Effective destination trees. Team roots only provide inherited defaults.
+#[derive(Serialize)]
+pub(super) struct RouteTree<'a> {
+    pub team: crate::team::Scope,
+    pub owners: Option<&'a std::collections::BTreeSet<String>>,
+    pub branches: &'a [std::sync::Arc<crate::config::RouteConfig>],
+}
+
+impl<'a> RouteTree<'a> {
+    pub fn selected(
+        config: &'a crate::config::Config,
+        filter: &crate::team::TeamFilter,
+    ) -> Vec<Self> {
+        use crate::team::Scope;
+        let mut trees = config
+            .teams
+            .iter()
+            .filter(|(id, _)| filter.matches(Some(id)))
+            .map(|(id, team)| Self {
+                team: Scope::Team(id.clone()),
+                owners: team.owner_groups(),
+                branches: &team.root.routes,
+            })
+            .collect::<Vec<_>>();
+        if filter.matches(None) {
+            trees.push(Self {
+                team: Scope::Shared,
+                owners: config.owner_groups.as_ref(),
+                branches: std::slice::from_ref(&config.route),
+            });
+        }
+        trees
+    }
+}

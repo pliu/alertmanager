@@ -80,7 +80,7 @@ function NodeDetails({ team, route }) {
         <h3>CEL selector</h3>
         <pre><code>${route.selector}</code></pre>
         <p>${route.routes.length > 0 && "This node receives the group if no child matches. "}
-          ${route.continue === "true" ? "Continue checking siblings on match." : "Stop checking siblings on match."}</p>
+          ${route.continue ? "Continue checking siblings on match." : "Stop checking siblings on match."}</p>
       `}
       <dl>
         <dt>Receivers</dt><dd><${RouteFields} values=${route.receivers} empty="None configured" /></dd>
@@ -108,9 +108,9 @@ function useRoutingResource(path) {
 
 export function Routing({ team, node, synthetic, fingerprint }) {
   const scope = new URLSearchParams(team ? { team } : {});
-  const status = useRoutingResource(team ? "status?" + scope : "status");
+  const status = useRoutingResource("status?format=routes" + (team ? "&" + scope : ""));
   const groups = useRoutingResource("alerts/groups?limit=1&overview=true&synthetic=" + synthetic + (team ? "&" + scope : ""));
-  const { data: config, error } = useTeamConfiguration(status.data?.config.original);
+  const { data: config, error } = useTeamConfiguration(status.data?.config);
   const [testing, setTesting] = useState(Boolean(fingerprint));
   const byNode = groups.data ? groups.data.stats.nodeGroups ?? {} : null;
 

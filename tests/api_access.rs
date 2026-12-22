@@ -255,3 +255,34 @@ async fn standalone_scrapes_follow_reloaded_ownership() {
         }
     }
 }
+
+#[tokio::test]
+async fn structured_status_preserves_effective_settings_and_team_scope() {
+    let site = Site::new();
+    let status = site.read("status?format=routes&team=ops").await;
+    let config = &status["config"];
+    assert!(config.get("original").is_none());
+    let trees = config["routing"].as_array().unwrap();
+    assert_eq!(trees.len(), 1);
+    assert_eq!(trees[0]["team"], "ops");
+    assert_eq!(trees[0]["owners"], json!(["operators"]));
+    let route = &trees[0]["branches"][0];
+    assert_eq!(route["name"], "page");
+    assert_eq!(route["group_wait"], "1h");
+    assert_eq!(route["continue"], false);
+    assert_eq!(route["group_by"], json!([]));
+    let shared = site.read("status?format=routes&team=shared").await;
+    assert_eq!(
+        shared["config"]["routing"][0]["branches"][0]["name"],
+        "fallback"
+    );
+    assert_eq!(shared["config"]["routing"].as_array().unwrap().len(), 1);
+    site.ask(
+        None,
+        "GET",
+        "/api/v2/status?format=routes&team=missing",
+        Value::Null,
+        404,
+    )
+    .await;
+}
