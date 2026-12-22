@@ -734,3 +734,36 @@ async fn group_targets_are_shared_across_batches_and_retired_with_cached_routes(
     planner.retain_routes(&Default::default());
     assert!(weak.upgrade().is_none());
 }
+
+#[tokio::test]
+async fn cleanup_shrinks_sparse_route_and_target_caches_and_releases_empty_ones() {
+    let mut root = route(30, 60);
+    root.options.group_by = GroupBy::Labels(BTreeSet::from(["alertname".into()]));
+    let (dispatcher, _, _) = staged(root, []);
+    let planner = &dispatcher.planner;
+    let alerts: Vec<_> = (1..=256).map(|n| alert(&n.to_string(), n, 0, 60)).collect();
+    let batch = planner.route(alerts.iter().cloned());
+    planner.cache_routes(&batch, EPOCH);
+    let first = Arc::downgrade(&batch[0].1);
+    drop(batch);
+
+    let peak = planner.cache_capacities();
+    let (live, expired) = alerts.split_at(8);
+    let existing = live.iter().map(|a| a.labels.fingerprint()).collect();
+    dispatcher.collect(expired, &existing);
+    let reduced = planner.cache_capacities();
+    for (before, after) in peak.into_iter().zip(reduced) {
+        assert!(after < before);
+        assert!(after >= 2 * live.len());
+    }
+    assert_eq!(planner.cached_count(), live.len());
+    assert!(Arc::ptr_eq(
+        &first.upgrade().unwrap(),
+        &planner.route([live[0].clone()])[0].1
+    ));
+
+    dispatcher.collect(&[], &existing);
+    assert_eq!(planner.cache_capacities(), reduced);
+    dispatcher.collect(live, &Default::default());
+    assert_eq!(planner.cache_capacities(), [0, 0]);
+}

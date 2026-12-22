@@ -231,6 +231,8 @@ impl Dispatcher {
                 let plan = plans.get(&alert.labels.fingerprint())?;
                 Some((alert, &plan.sources, false))
             }));
+        // Release expired matches before the target pool checks for live references.
+        drop(plans);
         self.planner.retain_routes(existing);
     }
 

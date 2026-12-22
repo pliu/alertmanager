@@ -33,6 +33,14 @@ fn large_plans_leave_the_runtime_even_on_one_cpu() {
 
 pub(crate) type MatchMap = HashMap<Fingerprint, Arc<Matches>>;
 
+// Reclaim space after a burst, leaving room for growth between cleanups.
+fn shrink_if_sparse<K: Eq + std::hash::Hash, V>(cache: &mut HashMap<K, V>) {
+    let len = cache.len();
+    if cache.capacity() > len.saturating_mul(4) {
+        cache.shrink_to(2 * len);
+    }
+}
+
 // A pool belongs to one planner (one configuration generation). The group
 // key includes the route ID. Only cached matches keep a target alive.
 #[derive(Default)]
@@ -151,6 +159,13 @@ impl Planner {
         self.routes.read().unwrap().len()
     }
 
+    #[cfg(test)]
+    pub(super) fn cache_capacities(&self) -> [usize; 2] {
+        let routes = self.routes.read().unwrap().capacity();
+        let targets = self.pool.0.lock().unwrap().capacity();
+        [routes, targets]
+    }
+
     pub(super) fn matches_for<'a>(&self, alerts: impl Iterator<Item = &'a Arc<Alert>>) -> MatchMap {
         let routes = self.routes.read().unwrap();
         let mut result = MatchMap::new();
@@ -166,15 +181,14 @@ impl Planner {
     }
 
     pub(super) fn retain_routes(&self, existing: &HashSet<Fingerprint>) {
-        self.routes
-            .write()
-            .unwrap()
-            .retain(|fp, _| existing.contains(fp));
-        self.pool
-            .0
-            .lock()
-            .unwrap()
-            .retain(|_, target| target.strong_count() > 0);
+        {
+            let mut routes = self.routes.write().unwrap();
+            routes.retain(|fp, _| existing.contains(fp));
+            shrink_if_sparse(&mut routes);
+        }
+        let mut targets = self.pool.0.lock().unwrap();
+        targets.retain(|_, target| target.strong_count() > 0);
+        shrink_if_sparse(&mut targets);
     }
 
     // Only snapshot cache hits under the lock. Never hold it across CEL work.
